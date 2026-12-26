@@ -1,0 +1,563 @@
+import type { ControlInput, TouchControlElements, WeaponType } from '../types';
+
+const STICK_MAX_RADIUS = 52;
+
+type HoldAction = 'firePrimary' | 'fireSecondary' | 'boost' | 'brake';
+
+interface ListenerCleanup {
+  target: EventTarget;
+  type: string;
+  listener: EventListener;
+  options?: AddEventListenerOptions | boolean;
+}
+
+export class InputManager {
+  // Keyboard state
+  private readonly keysDown = new Set<string>();
+
+  // Mouse fire state (desktop left-click on canvas)
+  private mouseFirePrimary = false;
+  private mouseFirePointerId: number | null = null;
+
+  // Floating touch thumbstick state
+  private stickPointerId: number | null = null;
+  private stickOriginX = 0;
+  private stickOriginY = 0;
+  private touchStickX = 0;
+  private touchStickY = 0;
+
+  // Multi-touch continuous hold buttons (tracked per pointerId)
+  private readonly holdPointers: Record<HoldAction, Set<number>> = {
+    firePrimary: new Set<number>(),
+    fireSecondary: new Set<number>(),
+    boost: new Set<number>(),
+    brake: new Set<number>(),
+  };
+  private readonly oneShotPointerSets: Set<number>[] = [];
+
+  // One-shot triggers (cleared via consumeOneShots)
+  private pendingLoop = false;
+  private pendingRoll = false;
+  private rollDir: -1 | 1 = 1;
+  private lastAutoRollDir: -1 | 1 = -1;
+  private pendingCycleWeapon = false;
+  private pendingSelectWeapon: WeaponType | null = null;
+
+  // UI & device state
+  private tuningOpen = false;
+  private detectedTouch = false;
+  private touchElements: TouchControlElements | null = null;
+
+  private readonly globalListeners: ListenerCleanup[] = [];
+  private readonly touchListeners: ListenerCleanup[] = [];
+
+  public constructor() {
+    this.detectedTouch = this.detectInitialTouchSupport();
+    this.bindGlobalListeners();
+  }
+
+  public bindTouchControls(elements: TouchControlElements): void {
+    this.unbindTouchListeners();
+    this.resetTouchState();
+    this.touchElements = elements;
+
+    // Bind dynamic floating left thumbstick
+    this.bindThumbstick(elements);
+
+    // Bind continuous hold buttons
+    this.bindHoldButton(elements.fireBtn, 'firePrimary');
+    this.bindHoldButton(elements.secondaryBtn, 'fireSecondary');
+    this.bindHoldButton(elements.boostBtn, 'boost');
+    this.bindHoldButton(elements.brakeBtn, 'brake');
+
+    // Bind one-shot maneuver & weapon selector buttons
+    this.bindOneShotButton(elements.loopBtn, () => {
+      this.pendingLoop = true;
+    });
+    this.bindOneShotButton(elements.rollBtn, () => {
+      this.triggerRollWithDirection();
+    });
+    this.bindOneShotButton(elements.weaponLaserBtn, () => {
+      this.pendingSelectWeapon = 'laser';
+    });
+    this.bindOneShotButton(elements.weaponMissileBtn, () => {
+      this.pendingSelectWeapon = 'missile';
+    });
+    this.bindOneShotButton(elements.weaponBombBtn, () => {
+      this.pendingSelectWeapon = 'bomb';
+    });
+  }
+
+  public getInput(): ControlInput {
+    if (this.tuningOpen) {
+      return {
+        stickX: 0,
+        stickY: 0,
+        firePrimary: false,
+        fireSecondary: false,
+        boost: false,
+        brake: false,
+        triggerLoop: false,
+        triggerRoll: false,
+        rollDir: this.rollDir,
+        cycleWeapon: false,
+        selectWeapon: null,
+      };
+    }
+
+    // Keyboard axes: stickX (-1 left / +1 right), stickY (+1 UP / -1 DOWN)
+    let kbX = 0;
+    let kbY = 0;
+    if (this.keysDown.has('KeyA') || this.keysDown.has('ArrowLeft')) kbX -= 1;
+    if (this.keysDown.has('KeyD') || this.keysDown.has('ArrowRight')) kbX += 1;
+    if (this.keysDown.has('KeyW') || this.keysDown.has('ArrowUp')) kbY += 1;
+    if (this.keysDown.has('KeyS') || this.keysDown.has('ArrowDown')) kbY -= 1;
+
+    // Normalize diagonal keyboard input onto the unit circle
+    if (kbX !== 0 && kbY !== 0) {
+      const invSqrt2 = Math.SQRT1_2;
+      kbX *= invSqrt2;
+      kbY *= invSqrt2;
+    }
+
+    // Combine touch stick and keyboard seamlessly
+    let stickX: number;
+    let stickY: number;
+    if (this.stickPointerId !== null) {
+      stickX = Math.max(-1, Math.min(1, this.touchStickX + kbX));
+      stickY = Math.max(-1, Math.min(1, this.touchStickY + kbY));
+    } else {
+      stickX = kbX;
+      stickY = kbY;
+    }
+
+    const kbFirePrimary = this.keysDown.has('Space');
+    const kbFireSecondary = this.keysDown.has('KeyF') || this.keysDown.has('Enter');
+    const kbBoost = this.keysDown.has('ShiftLeft') || this.keysDown.has('ShiftRight');
+    const kbBrake =
+      this.keysDown.has('KeyC') ||
+      this.keysDown.has('ControlLeft') ||
+      this.keysDown.has('ControlRight');
+
+    return {
+      stickX,
+      stickY,
+      firePrimary: kbFirePrimary || this.mouseFirePrimary || this.holdPointers.firePrimary.size > 0,
+      fireSecondary: kbFireSecondary || this.holdPointers.fireSecondary.size > 0,
+      boost: kbBoost || this.holdPointers.boost.size > 0,
+      brake: kbBrake || this.holdPointers.brake.size > 0,
+      triggerLoop: this.pendingLoop,
+      triggerRoll: this.pendingRoll,
+      rollDir: this.rollDir,
+      cycleWeapon: this.pendingCycleWeapon,
+      selectWeapon: this.pendingSelectWeapon,
+    };
+  }
+
+  public consumeOneShots(): void {
+    this.pendingLoop = false;
+    this.pendingRoll = false;
+    this.pendingCycleWeapon = false;
+    this.pendingSelectWeapon = null;
+  }
+
+  public setTuningOpen(open: boolean): void {
+    this.tuningOpen = open;
+    if (open) {
+      this.clearAllActiveInputs();
+    }
+  }
+
+  public isTouchDevice(): boolean {
+    return this.detectedTouch;
+  }
+
+  public destroy(): void {
+    this.unbindTouchListeners();
+    this.unbindGlobalListeners();
+    this.clearAllActiveInputs();
+    this.touchElements = null;
+  }
+
+  private detectInitialTouchSupport(): boolean {
+    if (typeof window === 'undefined') return false;
+    const hasTouch =
+      'ontouchstart' in window ||
+      (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0);
+    const coarsePointer =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches;
+    return hasTouch || coarsePointer;
+  }
+
+  private addGlobalListener(
+    target: EventTarget,
+    type: string,
+    listener: EventListener,
+    options?: AddEventListenerOptions | boolean,
+  ): void {
+    target.addEventListener(type, listener, options);
+    this.globalListeners.push({ target, type, listener, options });
+  }
+
+  private addTouchListener(
+    target: EventTarget,
+    type: string,
+    listener: EventListener,
+    options?: AddEventListenerOptions | boolean,
+  ): void {
+    target.addEventListener(type, listener, options);
+    this.touchListeners.push({ target, type, listener, options });
+  }
+
+  private unbindGlobalListeners(): void {
+    for (const entry of this.globalListeners) {
+      entry.target.removeEventListener(entry.type, entry.listener, entry.options);
+    }
+    this.globalListeners.length = 0;
+  }
+
+  private unbindTouchListeners(): void {
+    for (const entry of this.touchListeners) {
+      entry.target.removeEventListener(entry.type, entry.listener, entry.options);
+    }
+    this.touchListeners.length = 0;
+    this.oneShotPointerSets.length = 0;
+  }
+
+  private bindGlobalListeners(): void {
+    const onKeyDown = (event: Event): void => {
+      const e = event as KeyboardEvent;
+      if (this.tuningOpen || this.isEditableTarget(e.target)) return;
+
+      const code = e.code;
+
+      if (
+        code === 'Space' ||
+        code === 'ArrowUp' ||
+        code === 'ArrowDown' ||
+        code === 'ArrowLeft' ||
+        code === 'ArrowRight' ||
+        code === 'Tab'
+      ) {
+        e.preventDefault();
+      }
+
+      this.keysDown.add(code);
+
+      if (!e.repeat) {
+        switch (code) {
+          case 'KeyQ':
+            this.pendingLoop = true;
+            break;
+          case 'KeyE':
+            this.triggerRollWithDirection();
+            break;
+          case 'Digit1':
+            this.pendingSelectWeapon = 'laser';
+            break;
+          case 'Digit2':
+            this.pendingSelectWeapon = 'missile';
+            break;
+          case 'Digit3':
+            this.pendingSelectWeapon = 'bomb';
+            break;
+          case 'Tab':
+            this.pendingCycleWeapon = true;
+            break;
+          default:
+            break;
+        }
+      }
+    };
+
+    const onKeyUp = (event: Event): void => {
+      const e = event as KeyboardEvent;
+      this.keysDown.delete(e.code);
+    };
+
+    const onPointerDown = (event: Event): void => {
+      const e = event as PointerEvent;
+      if (e.pointerType === 'touch') {
+        this.detectedTouch = true;
+      }
+      if (this.tuningOpen) return;
+      if (e.pointerType === 'mouse' && e.button === 0 && e.target instanceof HTMLCanvasElement) {
+        this.mouseFirePrimary = true;
+        this.mouseFirePointerId = e.pointerId;
+      }
+    };
+
+    const onPointerUp = (event: Event): void => {
+      const e = event as PointerEvent;
+      if (this.mouseFirePointerId !== null && e.pointerId === this.mouseFirePointerId) {
+        this.mouseFirePrimary = false;
+        this.mouseFirePointerId = null;
+      }
+    };
+
+    const onBlur = (): void => {
+      this.clearAllActiveInputs();
+    };
+
+    const onVisibilityChange = (): void => {
+      if (document.hidden) {
+        this.clearAllActiveInputs();
+      }
+    };
+
+    this.addGlobalListener(window, 'keydown', onKeyDown, { passive: false });
+    this.addGlobalListener(window, 'keyup', onKeyUp);
+    this.addGlobalListener(window, 'pointerdown', onPointerDown);
+    this.addGlobalListener(window, 'pointerup', onPointerUp);
+    this.addGlobalListener(window, 'pointercancel', onPointerUp);
+    this.addGlobalListener(window, 'blur', onBlur);
+    this.addGlobalListener(document, 'visibilitychange', onVisibilityChange);
+  }
+
+  private bindThumbstick(elements: TouchControlElements): void {
+    const { stickZone, stickBase, stickNub } = elements;
+
+    const releaseStick = (pointerId: number): void => {
+      if (this.stickPointerId !== pointerId) return;
+      this.stickPointerId = null;
+      this.touchStickX = 0;
+      this.touchStickY = 0;
+
+      stickZone.classList.remove('active');
+      stickBase.classList.remove('active');
+      stickBase.style.left = '';
+      stickBase.style.top = '';
+      stickBase.style.right = '';
+      stickBase.style.bottom = '';
+      stickBase.style.transform = '';
+
+      stickNub.style.transition = 'translate 120ms ease-out';
+      stickNub.style.translate = '0px 0px';
+    };
+
+    const onDown = (event: Event): void => {
+      const e = event as PointerEvent;
+      if (e.pointerType === 'touch') this.detectedTouch = true;
+      if (this.tuningOpen) return;
+
+      e.preventDefault();
+      if (this.stickPointerId !== null) return;
+
+      this.stickPointerId = e.pointerId;
+      this.stickOriginX = e.clientX;
+      this.stickOriginY = e.clientY;
+      this.touchStickX = 0;
+      this.touchStickY = 0;
+
+      try {
+        stickZone.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if synthetic event or unsupported capture
+      }
+
+      const rect = stickZone.getBoundingClientRect();
+      const pad = Math.min(36, rect.width * 0.25, rect.height * 0.25);
+      const localX = Math.max(pad, Math.min(rect.width - pad, e.clientX - rect.left));
+      const localY = Math.max(pad, Math.min(rect.height - pad, e.clientY - rect.top));
+
+      stickZone.classList.add('active');
+      stickBase.classList.add('active');
+      stickBase.style.right = 'auto';
+      stickBase.style.bottom = 'auto';
+      stickBase.style.left = `${localX.toFixed(1)}px`;
+      stickBase.style.top = `${localY.toFixed(1)}px`;
+      stickBase.style.transform = 'translate(-50%, -50%)';
+
+      stickNub.style.transition = 'none';
+      stickNub.style.translate = '0px 0px';
+    };
+
+    const onMove = (event: Event): void => {
+      const e = event as PointerEvent;
+      if (e.pointerId !== this.stickPointerId) return;
+      e.preventDefault();
+
+      const dx = e.clientX - this.stickOriginX;
+      const dy = e.clientY - this.stickOriginY;
+      const dist = Math.hypot(dx, dy);
+
+      let clampedX = dx;
+      let clampedY = dy;
+      if (dist > STICK_MAX_RADIUS) {
+        const scale = STICK_MAX_RADIUS / dist;
+        clampedX = dx * scale;
+        clampedY = dy * scale;
+      }
+
+      // Standardized: stickX (-1 left / +1 right), stickY (+1 UP / -1 DOWN)
+      this.touchStickX = clampedX / STICK_MAX_RADIUS;
+      this.touchStickY = -clampedY / STICK_MAX_RADIUS;
+
+      stickNub.style.translate = `${clampedX.toFixed(1)}px ${clampedY.toFixed(1)}px`;
+    };
+
+    const onUp = (event: Event): void => {
+      const e = event as PointerEvent;
+      releaseStick(e.pointerId);
+    };
+
+    const suppressDefault = (event: Event): void => {
+      event.preventDefault();
+    };
+
+    this.addTouchListener(stickZone, 'pointerdown', onDown, { passive: false });
+    this.addTouchListener(stickZone, 'pointermove', onMove, { passive: false });
+    this.addTouchListener(stickZone, 'pointerup', onUp);
+    this.addTouchListener(stickZone, 'pointercancel', onUp);
+    this.addTouchListener(stickZone, 'lostpointercapture', onUp);
+    this.addTouchListener(stickZone, 'contextmenu', suppressDefault, { passive: false });
+  }
+
+  private bindHoldButton(element: HTMLElement, action: HoldAction): void {
+    const pointerSet = this.holdPointers[action];
+
+    const onDown = (event: Event): void => {
+      const e = event as PointerEvent;
+      if (e.pointerType === 'touch') this.detectedTouch = true;
+      if (this.tuningOpen) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      pointerSet.add(e.pointerId);
+      element.classList.add('active');
+
+      try {
+        element.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if capture is unavailable
+      }
+    };
+
+    const onUp = (event: Event): void => {
+      const e = event as PointerEvent;
+      if (!pointerSet.delete(e.pointerId)) return;
+      if (pointerSet.size === 0) {
+        element.classList.remove('active');
+      }
+    };
+
+    const suppressDefault = (event: Event): void => {
+      event.preventDefault();
+    };
+
+    this.addTouchListener(element, 'pointerdown', onDown, { passive: false });
+    this.addTouchListener(element, 'pointerup', onUp);
+    this.addTouchListener(element, 'pointercancel', onUp);
+    this.addTouchListener(element, 'lostpointercapture', onUp);
+    this.addTouchListener(element, 'contextmenu', suppressDefault, { passive: false });
+  }
+
+  private bindOneShotButton(element: HTMLElement, onTrigger: () => void): void {
+    const activePointers = new Set<number>();
+    this.oneShotPointerSets.push(activePointers);
+
+    const onDown = (event: Event): void => {
+      const e = event as PointerEvent;
+      if (e.pointerType === 'touch') this.detectedTouch = true;
+      if (this.tuningOpen) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      activePointers.add(e.pointerId);
+      element.classList.add('active');
+      onTrigger();
+
+      try {
+        element.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore if capture is unavailable
+      }
+    };
+
+    const onUp = (event: Event): void => {
+      const e = event as PointerEvent;
+      if (!activePointers.delete(e.pointerId)) return;
+      if (activePointers.size === 0) {
+        element.classList.remove('active');
+      }
+    };
+
+    const suppressDefault = (event: Event): void => {
+      event.preventDefault();
+    };
+
+    this.addTouchListener(element, 'pointerdown', onDown, { passive: false });
+    this.addTouchListener(element, 'pointerup', onUp);
+    this.addTouchListener(element, 'pointercancel', onUp);
+    this.addTouchListener(element, 'lostpointercapture', onUp);
+    this.addTouchListener(element, 'contextmenu', suppressDefault, { passive: false });
+  }
+
+  private triggerRollWithDirection(): void {
+    let dirX = this.stickPointerId !== null ? this.touchStickX : 0;
+    if (this.keysDown.has('KeyA') || this.keysDown.has('ArrowLeft')) dirX -= 1;
+    if (this.keysDown.has('KeyD') || this.keysDown.has('ArrowRight')) dirX += 1;
+
+    if (dirX < -0.15) {
+      this.rollDir = -1;
+    } else if (dirX > 0.15) {
+      this.rollDir = 1;
+    } else {
+      // Alternate roll direction on neutral taps for crisp left/right evasive weaving
+      this.lastAutoRollDir = this.lastAutoRollDir === 1 ? -1 : 1;
+      this.rollDir = this.lastAutoRollDir;
+    }
+    this.pendingRoll = true;
+  }
+
+  private resetTouchState(): void {
+    this.stickPointerId = null;
+    this.touchStickX = 0;
+    this.touchStickY = 0;
+
+    for (const key of Object.keys(this.holdPointers) as HoldAction[]) {
+      this.holdPointers[key].clear();
+    }
+    for (const pointerSet of this.oneShotPointerSets) {
+      pointerSet.clear();
+    }
+
+    if (this.touchElements) {
+      const el = this.touchElements;
+      el.stickZone.classList.remove('active');
+      el.stickBase.classList.remove('active');
+      el.stickBase.style.left = '';
+      el.stickBase.style.top = '';
+      el.stickBase.style.right = '';
+      el.stickBase.style.bottom = '';
+      el.stickBase.style.transform = '';
+      el.stickNub.style.transition = '';
+      el.stickNub.style.translate = '0px 0px';
+
+      el.fireBtn.classList.remove('active');
+      el.secondaryBtn.classList.remove('active');
+      el.boostBtn.classList.remove('active');
+      el.brakeBtn.classList.remove('active');
+      el.loopBtn.classList.remove('active');
+      el.rollBtn.classList.remove('active');
+      el.weaponLaserBtn.classList.remove('active');
+      el.weaponMissileBtn.classList.remove('active');
+      el.weaponBombBtn.classList.remove('active');
+    }
+  }
+
+  private clearAllActiveInputs(): void {
+    this.keysDown.clear();
+    this.mouseFirePrimary = false;
+    this.mouseFirePointerId = null;
+    this.consumeOneShots();
+    this.resetTouchState();
+  }
+
+  private isEditableTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    const tag = target.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+  }
+}
