@@ -144,6 +144,12 @@ export interface PlayerState {
   enemyLockProgress: number;        // 0..1 RWR warning while an enemy Ace is locking onto you
   incomingMissileDist: number;      // meters to closest chasing enemy missile (-1 if none)
   incomingMissileEvadeNow: boolean; // true inside critical last-second flare/roll break window
+  incomingMissileProgress: number;  // 0..1 smooth progress along parry timing bar
+  incomingMissileZone: 'none' | 'approach' | 'good' | 'perfect';
+  incomingMissileTti: number;       // seconds to impact (-1 if none)
+  parryFeedback: 'none' | 'perfect' | 'good' | 'early';
+  parryFeedbackTimer: number;       // seconds to hold result stamp on gauge
+  parryFeedbackPos: number;         // 0..1 frozen cursor position at moment of input
   calloutText: string;
   calloutColor: 'cyan' | 'amber' | 'emerald' | 'crimson';
   calloutTimer: number;

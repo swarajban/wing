@@ -96,6 +96,8 @@ interface Projectile {
   wobbleAmp?: number;
   wobbleRollDir?: number;
   nozzleJitterPhase?: number;
+  parryCuePlayed?: boolean;
+  parryApproachSmooth?: number;
 }
 
 interface PendingSalvoMissile {
@@ -236,7 +238,12 @@ const DEFLECT_QUIPS = [
 const PLAYER_LASER_SPEED = 460;
 const ENEMY_LASER_SPEED = 215;
 const ENEMY_TORPEDO_SPEED = 135;
-const ENEMY_MISSILE_SPEED = 178;
+const ENEMY_MISSILE_SPEED = 136;
+const ENEMY_MISSILE_TURN_RATE = 3.25;
+const PARRY_TRACK_DURATION = 2.8;  // seconds (tti = 2.8s -> 0.0, tti = 0.0s -> 1.0)
+const PARRY_GOOD_START = 0.66;     // tti <= 0.95s
+const PARRY_PERFECT_START = 0.80;  // tti <= 0.56s
+const PARRY_PERFECT_END = 0.94;    // tti >= 0.17s (390ms Expedition-33 sweet spot)
 const DEFLECT_COUNTER_SPEED = 420;
 const CRUISER_FLAK_SPEED = 360;
 const MISSILE_SPEED = 295;
@@ -1969,6 +1976,12 @@ export class CombatSystem {
     player.enemyLockProgress = 0;
     player.incomingMissileDist = -1;
     player.incomingMissileEvadeNow = false;
+    player.incomingMissileProgress = 0;
+    player.incomingMissileZone = 'none';
+    player.incomingMissileTti = -1;
+    player.parryFeedback = 'none';
+    player.parryFeedbackTimer = 0;
+    player.parryFeedbackPos = 0;
     player.calloutText = '';
     player.calloutColor = 'cyan';
     player.calloutTimer = 0;
@@ -2159,6 +2172,12 @@ export class CombatSystem {
       player.enemyLockProgress = 0;
       player.incomingMissileDist = -1;
       player.incomingMissileEvadeNow = false;
+      player.incomingMissileProgress = 0;
+      player.incomingMissileZone = 'none';
+      player.incomingMissileTti = -1;
+      player.parryFeedback = 'none';
+      player.parryFeedbackTimer = 0;
+      player.parryFeedbackPos = 0;
       this.updateProjectiles(step, realStep, player, tuning, cruiser, mission, false, terrainPushout);
       this.updateIonSparks(realStep);
       this.updatePickups(step, time, player, mission, false);
@@ -2283,7 +2302,7 @@ export class CombatSystem {
     );
   }
 
-  public clear(): void {
+  public clear(player?: PlayerState): void {
     for (const enemy of this.enemies) {
       if (enemy.limpetMesh) {
         enemy.rig.group.remove(enemy.limpetMesh);
@@ -2328,6 +2347,19 @@ export class CombatSystem {
     this.announcedThreatIds.clear();
     this.pendingRadio = null;
     this.vfx.clear();
+
+    if (player) {
+      player.threatIncoming = false;
+      player.enemyLockProgress = 0;
+      player.incomingMissileDist = -1;
+      player.incomingMissileEvadeNow = false;
+      player.incomingMissileProgress = 0;
+      player.incomingMissileZone = 'none';
+      player.incomingMissileTti = -1;
+      player.parryFeedback = 'none';
+      player.parryFeedbackTimer = 0;
+      player.parryFeedbackPos = 0;
+    }
   }
 
   private handleManeuverTracking(
@@ -2373,59 +2405,89 @@ export class CombatSystem {
     }
   }
 
+  private computeMissileTimeToImpact(
+    p: Projectile,
+    player: PlayerState,
+  ): { dist: number; tti: number } {
+    this.tmpVecA.subVectors(player.position, p.position);
+    const dist = this.tmpVecA.length();
+    if (dist <= 0.1) {
+      return { dist: 0, tti: 0 };
+    }
+    const toPlayerDir = this.tmpVecA.multiplyScalar(1 / dist);
+    const relClosing =
+      (p.velocity.x - player.velocity.x) * toPlayerDir.x +
+      (p.velocity.y - player.velocity.y) * toPlayerDir.y +
+      (p.velocity.z - player.velocity.z) * toPlayerDir.z;
+    const effectiveClosing = Math.max(45, relClosing);
+    const surfaceDist = Math.max(0, dist - 7.5);
+
+    const missileSpeed = p.velocity.length();
+    const alignment =
+      missileSpeed > 0.1
+        ? THREE.MathUtils.clamp(p.velocity.dot(toPlayerDir) / missileSpeed, -1, 1)
+        : 1;
+    const turnAngle = Math.acos(alignment);
+    const turnDelay =
+      turnAngle > 0.25 ? (turnAngle - 0.25) / ENEMY_MISSILE_TURN_RATE : 0;
+    const stunDelay = p.spoofStunTimer && p.spoofStunTimer > 0 ? p.spoofStunTimer : 0;
+
+    const tti = surfaceDist / effectiveClosing + stunDelay + turnDelay;
+    return { dist, tti };
+  }
+
   private handleEnemyMissileEvasion(
     player: PlayerState,
     valkyrie: ValkyrieRig,
   ): void {
-    // Find all active non-spoofed enemy hunter missiles within 420m
+    // Find all active non-spoofed enemy hunter missiles
     const chasingMissiles: Projectile[] = [];
+    let closestTti = Infinity;
     for (let i = 0; i < this.projectiles.length; i++) {
       const p = this.projectiles[i];
       if (p.kind !== 'enemy_missile' || p.spoofed) continue;
-      if (p.position.distanceTo(player.position) <= 420) {
-        chasingMissiles.push(p);
+      chasingMissiles.push(p);
+      const { tti } = this.computeMissileTimeToImpact(p, player);
+      if (tti < closestTti) {
+        closestTti = tti;
       }
     }
     if (chasingMissiles.length === 0) return;
 
-    // Pop 5 blazing magnesium decoy flares arcing left/right/down off the Valkyrie!
+    // Evaluate both live progress and HUD-shown progress so what you SEE on the bar matches what you GET 100% faithfully
+    const liveProgress = THREE.MathUtils.clamp(
+      1 - closestTti / PARRY_TRACK_DURATION,
+      0,
+      1,
+    );
+    const hasShownProgress = player.incomingMissileDist >= 0;
+    const shownProgress = hasShownProgress ? player.incomingMissileProgress : liveProgress;
+
+    const shownInPerfect =
+      shownProgress >= PARRY_PERFECT_START && shownProgress <= PARRY_PERFECT_END;
+    const liveInPerfect =
+      liveProgress >= PARRY_PERFECT_START && liveProgress <= PARRY_PERFECT_END;
+    const shownInGood = shownProgress >= PARRY_GOOD_START;
+    const liveInGood = liveProgress >= PARRY_GOOD_START;
+
+    let outcome: 'perfect' | 'good' | 'early';
+    let progress: number;
+    if (shownInPerfect || liveInPerfect) {
+      outcome = 'perfect';
+      progress = shownInPerfect ? shownProgress : liveProgress;
+    } else if (shownInGood || liveInGood) {
+      outcome = 'good';
+      progress = shownInGood ? shownProgress : liveProgress;
+    } else {
+      outcome = 'early';
+      progress = shownProgress;
+    }
+
     const shipQuat = valkyrie.group.quaternion;
     const right = this.tmpRight.set(1, 0, 0).applyQuaternion(shipQuat).normalize();
     const up = this.tmpUp.set(0, 1, 0).applyQuaternion(shipQuat).normalize();
     const fwd = this.tmpForward.set(0, 0, -1).applyQuaternion(shipQuat).normalize();
 
-    const flareOffsets: Array<[number, number, number]> = [
-      [-36, -12, -16],
-      [36, -12, -16],
-      [-54, -22, -26],
-      [54, -22, -26],
-      [0, -34, -22],
-    ];
-    for (let f = 0; f < flareOffsets.length; f++) {
-      const [latSpeed, downSpeed, aftSpeed] = flareOffsets[f];
-      const lateralOffset = f === 4 ? 0 : f % 2 === 0 ? -2.0 : 2.0;
-      const flareOrigin = player.position
-        .clone()
-        .addScaledVector(fwd, -3.8)
-        .addScaledVector(right, lateralOffset)
-        .addScaledVector(up, -1.1);
-      const flareVel = player.velocity
-        .clone()
-        .multiplyScalar(0.45)
-        .addScaledVector(right, latSpeed)
-        .addScaledVector(up, downSpeed)
-        .addScaledVector(fwd, aftSpeed);
-      this.vfx.spawnFlareDecoy(flareOrigin, flareVel);
-    }
-    this.vfx.spawnImpactSparks(
-      player.position.clone().addScaledVector(fwd, -4.0),
-      0xffe6a8,
-      12,
-    );
-    this.audio.playFlarePop();
-
-    let evadedAny = false;
-    let loopedBackAny = false;
     const breakSide =
       player.activeManeuver === 'roll_left'
         ? 1
@@ -2435,17 +2497,86 @@ export class CombatSystem {
             ? 1
             : -1;
 
-    for (let i = 0; i < chasingMissiles.length; i++) {
-      const p = chasingMissiles[i];
-      this.tmpVecA.subVectors(player.position, p.position);
-      const dist = this.tmpVecA.length();
-      const closingSpeed =
-        dist > 0.1 ? p.velocity.dot(this.tmpVecA) / dist : ENEMY_MISSILE_SPEED;
-      const tti =
-        closingSpeed > 18 ? dist / closingSpeed : dist / ENEMY_MISSILE_SPEED;
+    const spawnFlarePattern = (offsets: Array<[number, number, number]>) => {
+      for (let f = 0; f < offsets.length; f++) {
+        const [latSpeed, downSpeed, aftSpeed] = offsets[f];
+        const lateralOffset = latSpeed === 0 ? 0 : latSpeed < 0 ? -2.0 : 2.0;
+        const flareOrigin = player.position
+          .clone()
+          .addScaledVector(fwd, -3.8)
+          .addScaledVector(right, lateralOffset)
+          .addScaledVector(up, -1.1);
+        const flareVel = player.velocity
+          .clone()
+          .multiplyScalar(0.45)
+          .addScaledVector(right, latSpeed)
+          .addScaledVector(up, downSpeed)
+          .addScaledVector(fwd, aftSpeed);
+        this.vfx.spawnFlareDecoy(flareOrigin, flareVel);
+      }
+    };
 
-      if (dist < 145 || tti < 1.15) {
-        // HEROIC LAST-SECOND BREAK! Kick velocity slightly off-axis so it visibly rockets past your wingtip!
+    if (outcome === 'perfect') {
+      // TIER 1 — EXPEDITION 33 PERFECT PARRY! Blazing golden shockwave + overcharge surge!
+      this.vfx.spawnDeflectRing(player.position, fwd);
+      spawnFlarePattern([
+        [-40, -10, -14],
+        [40, -10, -14],
+        [-58, -22, -24],
+        [58, -22, -24],
+        [-24, 16, -20],
+        [24, 16, -20],
+      ]);
+      this.vfx.spawnImpactSparks(player.position, 0xffe066, 26);
+
+      for (let i = 0; i < chasingMissiles.length; i++) {
+        const p = chasingMissiles[i];
+        p.spoofed = true;
+        p.spoofStunTimer = 0;
+        p.flybyPlayed = true;
+        p.lifetime = Math.min(p.lifetime, p.age + 0.35);
+
+        const dir = this.tmpVecB.copy(p.velocity).normalize();
+        const sideSign = i % 2 === 0 ? breakSide : -breakSide;
+        dir
+          .addScaledVector(right, sideSign * 0.62)
+          .addScaledVector(up, 0.24)
+          .normalize();
+        p.velocity.copy(dir).multiplyScalar(ENEMY_MISSILE_SPEED * 1.25);
+      }
+
+      // 55ms crisp Expedition-33 micro-hitstop + huge skill reward
+      player.hitstopTimer = Math.max(player.hitstopTimer, 0.055);
+      player.boostEnergy = Math.min(100, player.boostEnergy + 50);
+      player.shieldRegenDelay = 0;
+      player.shield = Math.min(player.maxShield, player.shield + 28);
+      player.overchargeTimer = Math.max(player.overchargeTimer, 4.0);
+
+      player.parryFeedback = 'perfect';
+      player.parryFeedbackTimer = 1.35;
+      player.parryFeedbackPos = progress;
+
+      this.audio.playPerfectParry();
+      this.onHaptic?.('evade');
+      this.onCameraShake(0.42);
+      this.triggerCallout(player, '★ PERFECT PARRY · OVERCHARGE ★', 'amber', 1.45);
+    } else if (outcome === 'good') {
+      // TIER 2 — GOOD EVADE · Clean flare break past your wingtip!
+      spawnFlarePattern([
+        [-36, -12, -16],
+        [36, -12, -16],
+        [-54, -22, -26],
+        [54, -22, -26],
+        [0, -34, -22],
+      ]);
+      this.vfx.spawnImpactSparks(
+        player.position.clone().addScaledVector(fwd, -4.0),
+        0xffe6a8,
+        12,
+      );
+
+      for (let i = 0; i < chasingMissiles.length; i++) {
+        const p = chasingMissiles[i];
         p.spoofed = true;
         p.spoofStunTimer = 0;
         p.lifetime = Math.min(p.lifetime, p.age + 1.8);
@@ -2458,36 +2589,54 @@ export class CombatSystem {
           .addScaledVector(up, -0.14)
           .normalize();
         p.velocity.copy(dir).multiplyScalar(ENEMY_MISSILE_SPEED * 1.12);
-        evadedAny = true;
-      } else if (dist >= 145 && (p.loopBackCount ?? 0) < 1) {
-        // TOO EARLY — BEHIND ENEMY LINES LOOP-BACK! Veers toward flares for 0.72s then re-locks!
-        p.spoofStunTimer = 0.72;
-        p.loopBackCount = 1;
+      }
+
+      player.boostEnergy = Math.min(100, player.boostEnergy + 20);
+      player.parryFeedback = 'good';
+      player.parryFeedbackTimer = 1.05;
+      player.parryFeedbackPos = progress;
+
+      this.audio.playGoodEvade();
+      this.audio.playMissileFlyby();
+      this.onHaptic?.('evade');
+      this.onCameraShake(0.2);
+      this.triggerCallout(player, 'GOOD EVADE · FLARE BREAK', 'cyan', 1.05);
+    } else {
+      // TIER 3 — EARLY · Weak decoy puff, missile veers briefly & loops back for a clean second pass!
+      spawnFlarePattern([
+        [-28, -14, -18],
+        [28, -14, -18],
+      ]);
+      this.vfx.spawnImpactSparks(
+        player.position.clone().addScaledVector(fwd, -4.0),
+        0xffd28a,
+        6,
+      );
+
+      for (let i = 0; i < chasingMissiles.length; i++) {
+        const p = chasingMissiles[i];
+        p.spoofStunTimer = 0.85;
+        p.parryCuePlayed = false;
+        p.loopBackCount = (p.loopBackCount ?? 0) + 1;
+        if (p.loopBackCount === 1) {
+          p.lifetime = Math.max(p.lifetime, p.age + 3.4);
+        }
 
         const dir = this.tmpVecB.copy(p.velocity).normalize();
         const sideSign = i % 2 === 0 ? breakSide : -breakSide;
         dir
           .addScaledVector(right, sideSign * 0.48)
-          .addScaledVector(up, -0.34)
+          .addScaledVector(up, -0.32)
           .normalize();
         p.velocity.copy(dir).multiplyScalar(ENEMY_MISSILE_SPEED);
-        loopedBackAny = true;
       }
-    }
 
-    if (evadedAny) {
-      this.audio.playMissileFlyby();
-      this.onHaptic?.('evade');
-      this.onCameraShake(0.32);
-      player.boostEnergy = Math.min(100, player.boostEnergy + 35);
-      this.triggerCallout(player, 'MISSILE EVADED! +BOOST', 'emerald', 1.45);
-    } else if (loopedBackAny) {
-      this.triggerCallout(
-        player,
-        'TOO EARLY — MISSILE LOOPING BACK!',
-        'amber',
-        1.45,
-      );
+      player.parryFeedback = 'early';
+      player.parryFeedbackTimer = 0.95;
+      player.parryFeedbackPos = progress;
+
+      this.audio.playFlarePop();
+      this.triggerCallout(player, 'TOO EARLY · WAIT FOR GOLD!', 'amber', 0.95);
     }
   }
 
@@ -2556,12 +2705,9 @@ export class CombatSystem {
     tuning: FlightTuning,
     mission: MissionState,
   ): void {
-    // Overcharge decay
+    // Overcharge decay (earned via Active Thermal Vent OR Perfect Missile Parry)
     if (player.overchargeTimer > 0) {
       player.overchargeTimer = Math.max(0, player.overchargeTimer - realDt);
-      if (!tuning.mechanics.activeVent) {
-        player.overchargeTimer = 0;
-      }
     }
 
     if (!tuning.mechanics.activeVent) {
@@ -3040,7 +3186,11 @@ export class CombatSystem {
         this.spawnPlayerLaser(player.position, targetPoint, overcharged);
       }
 
-      this.audio.playLaser();
+      if (overcharged) {
+        this.audio.playOverchargeLaser();
+      } else {
+        this.audio.playLaser();
+      }
       this.onHaptic?.('laser');
       this.primaryCooldown = overcharged ? 0.135 : 0.18;
       if (tuning.mechanics.activeVent) {
@@ -3519,6 +3669,7 @@ export class CombatSystem {
     origin: THREE.Vector3,
     dir: THREE.Vector3,
     ownerEnemyId: string,
+    initialArcTimer = 0,
   ): void {
     // Sculpted PBR dark-stealth & crimson-accented hunter seeker + unique Mach plume variant
     const group = new THREE.Group();
@@ -3621,9 +3772,10 @@ export class CombatSystem {
       flareGroup,
       ribbon,
       spoofed: false,
-      spoofStunTimer: 0,
+      spoofStunTimer: initialArcTimer,
       loopBackCount: 0,
       flybyPlayed: false,
+      parryCuePlayed: false,
       wobblePhase: Math.random() * Math.PI * 2,
       wobbleFreq: 5.5 + Math.random() * 3.7,
       wobbleAmp: 0.08 + Math.random() * 0.1,
@@ -4804,7 +4956,7 @@ export class CombatSystem {
         !this.isLineOfSightOccluded(enemy.position, player.position, terrainPushout);
 
       if (hasClearBead) {
-        enemy.lockOnPlayer = Math.min(1, enemy.lockOnPlayer + dt / 1.35);
+        enemy.lockOnPlayer = Math.min(1, enemy.lockOnPlayer + dt / 2.35);
         if (enemy.lockOnPlayer >= 1.0) {
           enemy.lockOnPlayer = 0;
           enemy.hunterMissileCooldown = enemy.isAceDuel
@@ -4812,8 +4964,30 @@ export class CombatSystem {
             : 9.0 + Math.random() * 3.0;
           const muzzle = enemy.rig.getMuzzleWorldPosition();
           const launchDir = this.tmpVecC.subVectors(player.position, muzzle).normalize();
+
+          // Ensure readable initial flight arc — if the Ace is super close (<150u), launch strongly outward so the player NEVER gets an unreactable point-blank hit!
+          let initialArcTimer = 0;
+          if (distPlayer < 220) {
+            const refUp = Math.abs(launchDir.y) > 0.92 ? this.unitX : this.worldUp;
+            const sideVec = this.tmpRight.crossVectors(launchDir, refUp).normalize();
+            const sideSign = Math.random() < 0.5 ? 1 : -1;
+            if (distPlayer < 150) {
+              launchDir
+                .addScaledVector(sideVec, sideSign * 1.15)
+                .addScaledVector(refUp, 0.36)
+                .normalize();
+              initialArcTimer = 0.38;
+            } else {
+              launchDir
+                .addScaledVector(sideVec, sideSign * 0.42)
+                .addScaledVector(refUp, 0.16)
+                .normalize();
+              initialArcTimer = 0.14;
+            }
+          }
+
           enemy.rig.triggerMuzzleFlash();
-          this.spawnEnemyHunterMissile(muzzle, launchDir, enemy.id);
+          this.spawnEnemyHunterMissile(muzzle, launchDir, enemy.id, initialArcTimer);
           this.audio.playMissileLaunch(0);
         }
       } else {
@@ -4992,6 +5166,10 @@ export class CombatSystem {
       if (p.age >= p.lifetime) {
         if (p.kind === 'bomb' && resolveHits) {
           this.detonateBomb(p.position, player, mission);
+        } else if (p.kind === 'enemy_missile' && p.spoofed && resolveHits) {
+          this.vfx.spawnExplosion(p.position, 1.55, 0xffc844);
+          this.vfx.spawnImpactSparks(p.position, 0xffe066, 14);
+          this.audio.playExplosion(0.95);
         }
         this.announcedThreatIds.delete(p.id);
         this.removeProjectile(i);
@@ -5171,7 +5349,7 @@ export class CombatSystem {
         }
       }
 
-      // Relentless Screaming Enemy Hunter Missile (Behind Enemy Lines: 178 u/s, 3.95 rad/s homing, loop-back & last-second break!)
+      // Readable, Skillful Enemy Hunter Missile (136 u/s, 3.25 rad/s homing, Expedition-33 parry timing & loop-back!)
       if (p.kind === 'enemy_missile') {
         const distToPlayer = p.position.distanceTo(player.position);
         if (p.spoofStunTimer && p.spoofStunTimer > 0) {
@@ -5181,7 +5359,7 @@ export class CombatSystem {
           const currentDir = this.tmpVecC.copy(p.velocity).normalize();
           const dot = THREE.MathUtils.clamp(currentDir.dot(desiredDir), -1, 1);
           const ang = Math.acos(dot);
-          const maxTurn = 3.95 * pDt;
+          const maxTurn = ENEMY_MISSILE_TURN_RATE * pDt;
           if (ang > 0.001) {
             currentDir.lerp(desiredDir, Math.min(1, maxTurn / ang)).normalize();
           }
@@ -5958,23 +6136,33 @@ export class CombatSystem {
   }
 
   private updateIncomingThreats(realDt: number, player: PlayerState): void {
+    // Tick down held parry result stamp timer on HUD gauge
+    if (player.parryFeedbackTimer > 0) {
+      player.parryFeedbackTimer = Math.max(0, player.parryFeedbackTimer - realDt);
+      if (player.parryFeedbackTimer <= 0) {
+        player.parryFeedback = 'none';
+      }
+    }
+
+    const prevMissileDist = player.incomingMissileDist;
     this.incomingThreats.length = 0;
     let hasDeflectable = false;
+    let closestMissile: Projectile | null = null;
     let closestMissileDist = Infinity;
-    let closestMissileEvadeNow = false;
+    let closestMissileTti = Infinity;
 
     for (let i = 0; i < this.projectiles.length; i++) {
       const p = this.projectiles[i];
 
       if (p.kind === 'enemy_missile') {
         if (p.spoofed) continue;
-        this.tmpVecA.subVectors(player.position, p.position);
-        const dist = this.tmpVecA.length();
-        const closingSpeed =
-          dist > 0.1 ? p.velocity.dot(this.tmpVecA) / dist : ENEMY_MISSILE_SPEED;
-        const timeToImpact =
-          closingSpeed > 18 ? dist / closingSpeed : dist / ENEMY_MISSILE_SPEED;
-        const evadeNow = dist < 140 || timeToImpact < 1.1;
+        const { dist, tti: timeToImpact } = this.computeMissileTimeToImpact(p, player);
+        const rawProg = THREE.MathUtils.clamp(
+          1 - timeToImpact / PARRY_TRACK_DURATION,
+          0,
+          1,
+        );
+        const evadeNow = rawProg >= PARRY_GOOD_START;
 
         this.incomingThreats.push({
           id: p.id,
@@ -5986,9 +6174,13 @@ export class CombatSystem {
           deflectable: false,
         });
 
-        if (dist < closestMissileDist) {
+        if (
+          timeToImpact < closestMissileTti ||
+          (timeToImpact === closestMissileTti && dist < closestMissileDist)
+        ) {
+          closestMissile = p;
           closestMissileDist = dist;
-          closestMissileEvadeNow = evadeNow;
+          closestMissileTti = timeToImpact;
         }
         continue;
       }
@@ -6030,9 +6222,50 @@ export class CombatSystem {
     }
 
     player.threatIncoming = hasDeflectable;
-    player.incomingMissileDist =
-      closestMissileDist < Infinity ? closestMissileDist : -1;
-    player.incomingMissileEvadeNow = closestMissileEvadeNow;
+
+    if (closestMissile !== null) {
+      const rawProgress = THREE.MathUtils.clamp(
+        1 - closestMissileTti / PARRY_TRACK_DURATION,
+        0,
+        1,
+      );
+      const progress =
+        prevMissileDist < 0
+          ? rawProgress
+          : THREE.MathUtils.lerp(
+              player.incomingMissileProgress,
+              rawProgress,
+              1 - Math.exp(-14 * realDt),
+            );
+      closestMissile.parryApproachSmooth = progress;
+
+      let zone: 'approach' | 'good' | 'perfect';
+      if (progress >= PARRY_PERFECT_START && progress <= PARRY_PERFECT_END) {
+        zone = 'perfect';
+      } else if (progress >= PARRY_GOOD_START) {
+        zone = 'good';
+      } else {
+        zone = 'approach';
+      }
+
+      player.incomingMissileDist = closestMissileDist;
+      player.incomingMissileProgress = progress;
+      player.incomingMissileTti = closestMissileTti;
+      player.incomingMissileZone = zone;
+      player.incomingMissileEvadeNow = zone === 'good' || zone === 'perfect';
+
+      // Expedition 33 Signature Sweet-Spot Cue
+      if (zone === 'perfect' && !closestMissile.parryCuePlayed) {
+        closestMissile.parryCuePlayed = true;
+        this.audio.playParryCue();
+      }
+    } else {
+      player.incomingMissileDist = -1;
+      player.incomingMissileProgress = 0;
+      player.incomingMissileZone = 'none';
+      player.incomingMissileTti = -1;
+      player.incomingMissileEvadeNow = false;
+    }
 
     if (player.incomingMissileDist > 0) {
       const urgency = THREE.MathUtils.clamp(

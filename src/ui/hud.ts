@@ -142,7 +142,10 @@ export class TacticalHUD {
   private readonly lowAltWarningEl: HTMLElement;
   private readonly rwrWarningEl: HTMLElement;
   private readonly rwrTextEl: HTMLElement;
+  private readonly rwrSubEl: HTMLElement;
   private readonly rwrFillEl: HTMLElement;
+  private readonly parryTrailEl: HTMLElement;
+  private readonly parryCursorEl: HTMLElement;
 
   // Top-right buttons
   private readonly audioBtn: HTMLButtonElement;
@@ -235,8 +238,18 @@ export class TacticalHUD {
   private lastRadioVisible = false;
   private lastOobVisible = false;
   private lastLowAltVisible = false;
-  private lastRwrMode: 'none' | 'tracking' | 'missile' | 'evade' = 'none';
+  private lastRwrMode:
+    | 'none'
+    | 'tracking'
+    | 'missile-approach'
+    | 'missile-good'
+    | 'missile-perfect'
+    | 'feedback-perfect'
+    | 'feedback-good'
+    | 'feedback-early' = 'none';
   private lastRwrText = '';
+  private lastRwrSub = '';
+  private lastParryCursorPct = -1;
   private gStrainSmooth = 0;
   private animClock = 0;
   private paintRingSmooth = 0;
@@ -310,7 +323,10 @@ export class TacticalHUD {
     this.lowAltWarningEl = this.q<HTMLElement>('.hud-lowalt-warning');
     this.rwrWarningEl = this.q<HTMLElement>('.hud-rwr-warning');
     this.rwrTextEl = this.q<HTMLElement>('.hud-rwr-text');
+    this.rwrSubEl = this.q<HTMLElement>('.hud-rwr-sub');
     this.rwrFillEl = this.q<HTMLElement>('.hud-rwr-fill');
+    this.parryTrailEl = this.q<HTMLElement>('.hud-parry-trail');
+    this.parryCursorEl = this.q<HTMLElement>('.hud-parry-cursor');
 
     // Top-right buttons
     const tuneBtn = this.q<HTMLButtonElement>('.hud-btn-tune');
@@ -621,10 +637,24 @@ export class TacticalHUD {
       if (this.lastRwrMode !== 'none') {
         this.lastRwrMode = 'none';
         this.lastRwrText = '';
-        this.rwrWarningEl.classList.remove('is-visible', 'is-evade-now', 'is-missile', 'is-tracking');
+        this.lastRwrSub = '';
+        this.lastParryCursorPct = -1;
+        this.rwrWarningEl.classList.remove(
+          'is-visible',
+          'is-tracking',
+          'is-parry-active',
+          'is-missile',
+          'is-evade-good',
+          'is-evade-perfect',
+          'is-evade-now',
+          'is-feedback-perfect',
+          'is-feedback-good',
+          'is-feedback-early',
+        );
       }
-      this.touchElements.rollBtn.classList.remove('is-evade-now');
-      this.touchElements.loopBtn.classList.remove('is-evade-now');
+      this.touchElements.rollBtn.classList.remove('is-evade-now', 'is-evade-good', 'is-evade-perfect');
+      this.touchElements.loopBtn.classList.remove('is-evade-now', 'is-evade-good', 'is-evade-perfect');
+      this.touchElements.fireBtn.classList.remove('is-overcharged');
       this.overlayCtx.clearRect(0, 0, this.overlayW, this.overlayH);
       return;
     }
@@ -886,41 +916,114 @@ export class TacticalHUD {
       this.lowAltWarningEl.classList.toggle('is-visible', showLowAlt);
     }
 
-    // Top Gun / Behind Enemy Lines RWR Missile Alarm & Lock Warning
-    let rwrMode: 'none' | 'tracking' | 'missile' | 'evade' = 'none';
+    // Expedition 33 Parry + Gears Active Reload RWR Timing Gauge
+    const activeMissile = player.incomingMissileDist > 0;
+    const missileZone: 'none' | 'approach' | 'good' | 'perfect' = activeMissile
+      ? player.incomingMissileZone !== 'none'
+        ? player.incomingMissileZone
+        : player.incomingMissileEvadeNow
+          ? 'perfect'
+          : 'approach'
+      : 'none';
+    const anotherMissileUrgent =
+      activeMissile && (missileZone === 'good' || missileZone === 'perfect');
+    const showFeedbackStamp =
+      player.parryFeedbackTimer > 0 &&
+      player.parryFeedback !== 'none' &&
+      !anotherMissileUrgent;
+
+    let rwrMode:
+      | 'none'
+      | 'tracking'
+      | 'missile-approach'
+      | 'missile-good'
+      | 'missile-perfect'
+      | 'feedback-perfect'
+      | 'feedback-good'
+      | 'feedback-early' = 'none';
     let rwrText = '';
-    if (player.incomingMissileEvadeNow) {
-      rwrMode = 'evade';
+    let rwrSub = '';
+    let parryPos = -1;
+
+    if (showFeedbackStamp) {
+      parryPos = clamp(player.parryFeedbackPos, 0, 1);
+      if (player.parryFeedback === 'perfect') {
+        rwrMode = 'feedback-perfect';
+        rwrText = '★ PERFECT PARRY · OVERCHARGE ★';
+      } else if (player.parryFeedback === 'good') {
+        rwrMode = 'feedback-good';
+        rwrText = '✓ GOOD EVADE · FLARE BREAK';
+      } else {
+        rwrMode = 'feedback-early';
+        rwrText = '✕ TOO EARLY · HOLD FOR GOLD';
+      }
+    } else if (activeMissile) {
       const distM = Math.max(0, Math.round(player.incomingMissileDist));
-      rwrText =
-        player.incomingMissileDist > 0
-          ? `⚡ EVADE NOW · ROLL / LOOP · ${distM}m ⚡`
-          : '⚡ EVADE NOW · ROLL / LOOP ⚡';
-    } else if (player.incomingMissileDist > 0) {
-      rwrMode = 'missile';
-      const distM = Math.max(0, Math.round(player.incomingMissileDist));
-      rwrText = `▲ MISSILE INBOUND · ${distM}m ▲`;
-    } else if (player.enemyLockProgress > 0.15) {
+      parryPos = clamp(player.incomingMissileProgress, 0, 1);
+      if (missileZone === 'perfect') {
+        rwrMode = 'missile-perfect';
+        rwrText = '✦ PARRY NOW! · ROLL / LOOP ✦';
+        rwrSub = 'OVERCHARGE';
+      } else if (missileZone === 'good') {
+        rwrMode = 'missile-good';
+        rwrText = '⚡ TAP ROLL / LOOP · GOOD ⚡';
+        rwrSub = `${distM}m`;
+      } else {
+        rwrMode = 'missile-approach';
+        rwrText = `MISSILE INBOUND · ${distM}m`;
+        rwrSub = 'WAIT FOR ZONE';
+      }
+    } else if (player.enemyLockProgress > 0.12) {
       rwrMode = 'tracking';
-      rwrText = '⚠ RWR LOCK WARNING';
+      rwrText = '⚠ RADAR LOCK · PREPARE EVADE';
+      rwrSub = 'ROLL / LOOP';
     }
 
     if (rwrMode !== this.lastRwrMode) {
       this.lastRwrMode = rwrMode;
+      const showParryGauge =
+        rwrMode === 'missile-approach' ||
+        rwrMode === 'missile-good' ||
+        rwrMode === 'missile-perfect' ||
+        rwrMode === 'feedback-perfect' ||
+        rwrMode === 'feedback-good' ||
+        rwrMode === 'feedback-early';
       this.rwrWarningEl.classList.toggle('is-visible', rwrMode !== 'none');
-      this.rwrWarningEl.classList.toggle('is-evade-now', rwrMode === 'evade');
-      this.rwrWarningEl.classList.toggle('is-missile', rwrMode === 'missile');
       this.rwrWarningEl.classList.toggle('is-tracking', rwrMode === 'tracking');
+      this.rwrWarningEl.classList.toggle('is-parry-active', showParryGauge);
+      this.rwrWarningEl.classList.toggle('is-missile', rwrMode === 'missile-approach');
+      this.rwrWarningEl.classList.toggle('is-evade-good', rwrMode === 'missile-good');
+      this.rwrWarningEl.classList.toggle('is-evade-perfect', rwrMode === 'missile-perfect');
+      this.rwrWarningEl.classList.toggle('is-evade-now', rwrMode === 'missile-perfect');
+      this.rwrWarningEl.classList.toggle('is-feedback-perfect', rwrMode === 'feedback-perfect');
+      this.rwrWarningEl.classList.toggle('is-feedback-good', rwrMode === 'feedback-good');
+      this.rwrWarningEl.classList.toggle('is-feedback-early', rwrMode === 'feedback-early');
+      if (rwrMode === 'none') {
+        this.lastParryCursorPct = -1;
+      }
     }
 
-    if (rwrMode !== 'none' && rwrText !== this.lastRwrText) {
-      this.lastRwrText = rwrText;
-      this.rwrTextEl.textContent = rwrText;
+    if (rwrMode !== 'none') {
+      if (rwrText !== this.lastRwrText) {
+        this.lastRwrText = rwrText;
+        this.rwrTextEl.textContent = rwrText;
+      }
+      if (rwrSub !== this.lastRwrSub) {
+        this.lastRwrSub = rwrSub;
+        this.rwrSubEl.textContent = rwrSub;
+      }
     }
 
     if (rwrMode === 'tracking') {
       const lockFill = clamp(player.enemyLockProgress, 0, 1);
       this.rwrFillEl.style.transform = `scaleX(${lockFill.toFixed(3)})`;
+    } else if (parryPos >= 0) {
+      const pct = parryPos * 100;
+      if (Math.abs(pct - this.lastParryCursorPct) > 0.05) {
+        this.lastParryCursorPct = pct;
+        this.parryCursorEl.style.transform = `translateX(${pct.toFixed(2)}%)`;
+        this.parryTrailEl.style.transform = `scaleX(${parryPos.toFixed(4)})`;
+      }
     }
   }
 
@@ -1063,10 +1166,11 @@ export class TacticalHUD {
       this.missileHintEl.textContent = isPainting ? 'SCAN' : missilesInFlight ? 'LIVE' : 'HOLD';
     }
 
-    // Primary FIRE button (Active Vent + Overcharge + Overheat states)
+    // Primary FIRE button (Active Vent + Overcharge + Parry Overcharge + Overheat states)
     const ventEnabled = this.mechanics.activeVent;
     const isOvercharge = ventEnabled && player.overchargeTimer > 0.01;
     const isVentWindow = ventEnabled && player.ventWindowActive && !isOvercharge;
+    const isOvercharged = player.overchargeTimer > 0.01;
     this.touchElements.fireBtn.classList.toggle('is-pressed', input.firePrimary);
     this.touchElements.fireBtn.classList.toggle(
       'is-overheat',
@@ -1074,7 +1178,8 @@ export class TacticalHUD {
     );
     this.touchElements.fireBtn.classList.toggle('is-vent-window', isVentWindow);
     this.touchElements.fireBtn.classList.toggle('is-overcharge', isOvercharge);
-    this.fireLabelEl.textContent = isOvercharge ? 'OVRG' : isVentWindow ? 'VENT' : 'FIRE';
+    this.touchElements.fireBtn.classList.toggle('is-overcharged', isOvercharged);
+    this.fireLabelEl.textContent = isOvercharged ? 'OVRG' : isVentWindow ? 'VENT' : 'FIRE';
 
     // Special / Boost / Drift / Loop / Roll buttons
     this.touchElements.specialBtn.classList.toggle('is-pressed', input.fireSpecial);
@@ -1090,8 +1195,22 @@ export class TacticalHUD {
       'is-threat-alert',
       this.mechanics.perfectDeflect && player.threatIncoming,
     );
-    this.touchElements.rollBtn.classList.toggle('is-evade-now', player.incomingMissileEvadeNow);
-    this.touchElements.loopBtn.classList.toggle('is-evade-now', player.incomingMissileEvadeNow);
+    const activeMissileZone =
+      player.incomingMissileDist > 0
+        ? player.incomingMissileZone !== 'none'
+          ? player.incomingMissileZone
+          : player.incomingMissileEvadeNow
+            ? 'perfect'
+            : 'approach'
+        : 'none';
+    const isEvadeGood = activeMissileZone === 'good';
+    const isEvadePerfect = activeMissileZone === 'perfect';
+    this.touchElements.rollBtn.classList.toggle('is-evade-good', isEvadeGood);
+    this.touchElements.loopBtn.classList.toggle('is-evade-good', isEvadeGood);
+    this.touchElements.rollBtn.classList.toggle('is-evade-perfect', isEvadePerfect);
+    this.touchElements.loopBtn.classList.toggle('is-evade-perfect', isEvadePerfect);
+    this.touchElements.rollBtn.classList.toggle('is-evade-now', isEvadePerfect);
+    this.touchElements.loopBtn.classList.toggle('is-evade-now', isEvadePerfect);
 
     // Mind Grid-Time button
     if (this.mechanics.gridTime) {
@@ -3270,11 +3389,28 @@ export class TacticalHUD {
           <span>PULL UP // LOW ALT</span>
         </div>
 
-        <!-- Top Gun / Behind Enemy Lines RWR Missile Alarm & Lock Warning -->
+        <!-- Expedition 33 Parry + Gears Active Reload RWR Timing Gauge -->
         <div class="hud-rwr-warning" role="alert" aria-live="assertive">
-          <div class="hud-rwr-text hud-mono">⚠ RWR LOCK WARNING</div>
+          <div class="hud-rwr-header">
+            <span class="hud-rwr-text hud-mono">⚠ RADAR LOCK · PREPARE EVADE</span>
+            <span class="hud-rwr-sub hud-mono"></span>
+          </div>
           <div class="hud-rwr-track" aria-hidden="true">
             <div class="hud-rwr-fill"></div>
+          </div>
+          <div class="hud-parry-gauge" aria-hidden="true">
+            <div class="hud-parry-lane">
+              <div class="hud-parry-zone-good"></div>
+              <div class="hud-parry-zone-perfect"></div>
+              <div class="hud-parry-trail"></div>
+              <div class="hud-parry-burst"></div>
+              <div class="hud-parry-cursor"></div>
+            </div>
+            <div class="hud-parry-legend hud-mono">
+              <span class="hud-parry-lbl-wait">WAIT</span>
+              <span class="hud-parry-lbl-good">GOOD</span>
+              <span class="hud-parry-lbl-perfect">★ PARRY</span>
+            </div>
           </div>
         </div>
 

@@ -149,6 +149,12 @@ export function createInitialPlayerState(): PlayerState {
     enemyLockProgress: 0,
     incomingMissileDist: -1,
     incomingMissileEvadeNow: false,
+    incomingMissileProgress: 0,
+    incomingMissileZone: 'none',
+    incomingMissileTti: -1,
+    parryFeedback: 'none',
+    parryFeedbackTimer: 0,
+    parryFeedbackPos: 0,
     calloutText: '',
     calloutColor: 'cyan',
     calloutTimer: 0,
@@ -236,6 +242,12 @@ export class FlightController {
     state.enemyLockProgress = 0;
     state.incomingMissileDist = -1;
     state.incomingMissileEvadeNow = false;
+    state.incomingMissileProgress = 0;
+    state.incomingMissileZone = 'none';
+    state.incomingMissileTti = -1;
+    state.parryFeedback = 'none';
+    state.parryFeedbackTimer = 0;
+    state.parryFeedbackPos = 0;
   }
 
   public update(
