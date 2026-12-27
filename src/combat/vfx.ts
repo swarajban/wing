@@ -12,6 +12,27 @@ interface FlashParticle {
   hdrGain: number;
 }
 
+interface BlastLight {
+  light: THREE.PointLight;
+  active: boolean;
+  age: number;
+  lifetime: number;
+  peakIntensity: number;
+  baseColor: THREE.Color;
+  flickerFreq: number;
+  flickerAmp: number;
+  seed: number;
+}
+
+interface CookoffEvent {
+  active: boolean;
+  delay: number;
+  position: THREE.Vector3;
+  scale: number;
+  color: number;
+  archetype: number;
+}
+
 interface AnamorphicFlareParticle {
   sprite: THREE.Sprite;
   material: THREE.SpriteMaterial;
@@ -29,6 +50,7 @@ interface AnamorphicFlareParticle {
 interface FireballParticle {
   mesh: THREE.Mesh<THREE.IcosahedronGeometry, THREE.ShaderMaterial>;
   active: boolean;
+  delay: number;
   age: number;
   lifetime: number;
   startScale: number;
@@ -96,6 +118,9 @@ interface DebrisInstance {
   spinSpeed: number;
   scale: THREE.Vector3;
   drag: number;
+  initialHeat: number;
+  smokeTrailing: boolean;
+  smokeTimer: number;
 }
 
 interface HexShardInstance {
@@ -110,6 +135,7 @@ interface HexShardInstance {
   scale: number;
   drag: number;
   baseColor: THREE.Color;
+  crackleTimer: number;
 }
 
 interface FlareDecoyParticle {
@@ -151,16 +177,19 @@ interface EmpBeamEffect {
   seed: number;
 }
 
-const MAX_FLASHES = 28;
-const MAX_ANAMORPHIC_FLARES = 28;
-const MAX_FIREBALLS = 48;
-const MAX_SHOCKWAVES = 28;
-const MAX_SHIELD_RIPPLES = 16;
-const MAX_TRAILS = 160;
-const MAX_SMOKE_TRAILS = 280;
-const MAX_SPARKS = 420;
-const MAX_DEBRIS = 160;
-const MAX_HEX_SHARDS = 80;
+const MAX_POINT_LIGHTS = 4;
+const MAX_COOKOFFS = 32;
+const MAX_FLASHES = 36;
+const MAX_ANAMORPHIC_FLARES = 36;
+const MAX_FIREBALLS = 80;
+const MAX_SHOCKWAVES = 48;
+const MAX_SHIELD_RIPPLES = 20;
+const MAX_TRAILS = 180;
+const MAX_SMOKE_TRAILS = 360;
+const MAX_SPARKS = 540;
+const DEBRIS_TYPE_COUNT = 3;
+const DEBRIS_PER_TYPE = 60;
+const MAX_HEX_SHARDS = 120;
 const MAX_FLARES = 24;
 const MAX_DEFLECT_RINGS = 8;
 const MAX_EMP_BEAMS = 6;
@@ -275,6 +304,7 @@ const FIREBALL_FRAG = /* glsl */ `
   uniform float uProgress;
   uniform float uSeed;
   uniform vec3 uColor;
+  uniform vec3 uCoreTint;
   uniform float uOpacity;
 
   varying vec3 vObjPos;
@@ -337,7 +367,7 @@ const FIREBALL_FRAG = /* glsl */ `
     float fresnel = pow(1.0 - ndotv, 2.25);
 
     // Phase envelopes:
-    // 0.00 - 0.22: Incandescent HDR white-gold thermonuclear core + Fresnel plasma edge
+    // 0.00 - 0.22: Incandescent HDR white-gold / reactor cyan-white thermonuclear core
     // 0.22 - 0.60: Churning molten plasma fissures cracking through volcanic soot ridges
     // 0.60 - 1.00: Billowing dark-charcoal smoke with fading ember veins & organic dissolve
     float corePhase = 1.0 - smoothstep(0.06, 0.26, p);
@@ -348,15 +378,16 @@ const FIREBALL_FRAG = /* glsl */ `
     float fissures = 1.0 - smoothstep(0.24, 0.64 - p * 0.14, n);
     float hotVeins = pow(1.0 - smoothstep(0.16, 0.48, n), 2.1);
 
-    // Respect blue/cyan plasma explosions while keeping classic orange blasts pure white-gold
+    // Respect blue/cyan reactor breaches & per-lobe color temperature tint
     float blueBias = clamp(uColor.b - uColor.r, 0.0, 1.0);
-    vec3 thermonuclearCore = mix(
-      vec3(2.8, 2.5, 1.9),
-      vec3(2.0, 2.75, 3.1),
-      blueBias * 0.72
+    vec3 baseCore = mix(
+      vec3(2.85, 2.52, 1.92),
+      vec3(1.95, 2.82, 3.25),
+      blueBias * 0.78
     );
+    vec3 thermonuclearCore = baseCore * uCoreTint;
 
-    vec3 moltenFissure = uColor * 1.95 + mix(vec3(0.65, 0.32, 0.08), vec3(0.35, 0.85, 1.1), blueBias) * hotVeins;
+    vec3 moltenFissure = uColor * 2.0 + mix(vec3(0.68, 0.32, 0.08), vec3(0.35, 0.88, 1.15), blueBias) * hotVeins;
 
     // Sculpted dark-charcoal explosion smoke with directional lighting
     float sunDot = dot(normalize(vWorldNormal), normalize(vec3(0.45, 0.78, 0.42)));
@@ -369,14 +400,14 @@ const FIREBALL_FRAG = /* glsl */ `
     col = mix(col, moltenFissure, moltenMask);
 
     // Glowing dying ember veins through the dark smoke (0.60 - 1.00)
-    col += uColor * 1.55 * hotVeins * emberPhase * (1.0 - corePhase) * 0.52;
+    col += uColor * 1.58 * hotVeins * emberPhase * (1.0 - corePhase) * 0.54;
 
     // Early blazing thermonuclear core (0.00 - 0.22)
     col = mix(col, thermonuclearCore * (0.88 + 0.32 * fissures), corePhase);
 
     // Hot Fresnel plasma rim during early/mid expansion
     float rimFade = 1.0 - smoothstep(0.16, 0.58, p);
-    col += mix(thermonuclearCore, uColor * 2.1, 0.45) * fresnel * rimFade * 0.68;
+    col += mix(thermonuclearCore, uColor * 2.15, 0.45) * fresnel * rimFade * 0.72;
 
     // Soft spherical silhouette + organic noise erosion dissolve
     float limbSoft = smoothstep(0.04, 0.40, ndotv);
@@ -402,6 +433,7 @@ const SHOCKWAVE_FRAG = /* glsl */ `
   uniform float uSeed;
   uniform vec3 uColor;
   uniform float uOpacity;
+  uniform float uSharpness;
 
   varying vec2 vUv;
 
@@ -445,21 +477,27 @@ const SHOCKWAVE_FRAG = /* glsl */ `
     float turb = fbm2(dir * 3.4 + vec2(r * 3.6 - uProgress * 4.2, uSeed));
     float fine = noise2(dir * 9.0 - vec2(uProgress * 6.0, uSeed * 1.7));
 
-    float warpedR = r + (turb - 0.5) * 0.13 * (0.45 + uProgress * 0.55);
-    float rimWidth = mix(0.095, 0.048, uProgress);
-    float leadingRim = exp(-pow((warpedR - 0.84) / rimWidth, 2.0));
+    float sharp = clamp(uSharpness, 0.0, 1.0);
+    float warpAmp = mix(0.145, 0.028, sharp);
+    float warpedR = r + (turb - 0.5) * warpAmp * (0.45 + uProgress * 0.55);
+
+    // Razor-thin Mach shock-ring when uSharpness -> 1, wide billowing plasma wave when -> 0
+    float rimWidth = mix(mix(0.10, 0.052, uProgress), mix(0.034, 0.017, uProgress), sharp);
+    float ringPos = mix(0.83, 0.89, sharp);
+    float leadingRim = exp(-pow((warpedR - ringPos) / rimWidth, 2.0));
 
     // Trailing turbulent plasma wisps behind the shock front
-    float innerWake = smoothstep(0.32, 0.84, warpedR)
-      * (1.0 - smoothstep(0.84, 0.98, warpedR))
+    float innerWake = smoothstep(mix(0.30, 0.64, sharp), ringPos, warpedR)
+      * (1.0 - smoothstep(ringPos, 0.99, warpedR))
       * (0.28 + 0.72 * turb * (0.65 + 0.35 * fine));
 
-    float outerMask = smoothstep(1.0, 0.88, r);
-    float fade = pow(1.0 - uProgress, 1.55) * uOpacity * outerMask;
+    float outerMask = smoothstep(1.0, mix(0.88, 0.94, sharp), r);
+    float fade = pow(1.0 - uProgress, mix(1.55, 1.35, sharp)) * uOpacity * outerMask;
 
-    vec3 hotCrest = mix(uColor * 2.25, vec3(2.6, 2.45, 2.15), pow(leadingRim, 2.0) * 0.58);
-    vec3 wakeCol = uColor * 1.55;
-    vec3 col = hotCrest * leadingRim + wakeCol * innerWake * 0.65;
+    vec3 machWhite = vec3(2.95, 2.85, 2.65);
+    vec3 hotCrest = mix(uColor * 2.35, machWhite, pow(leadingRim, 1.8) * mix(0.56, 0.86, sharp));
+    vec3 wakeCol = uColor * mix(1.62, 1.15, sharp);
+    vec3 col = hotCrest * leadingRim + wakeCol * innerWake * mix(0.72, 0.24, sharp);
     if (max(col.r, max(col.g, col.b)) * fade < 0.004) discard;
     gl_FragColor = vec4(col, clamp(fade, 0.0, 1.0));
   }
@@ -510,10 +548,12 @@ const SHIELD_RIPPLE_FRAG = /* glsl */ `
     float cs = cos(uSeed);
     float sn = sin(uSeed);
     vec2 rp = mat2(cs, -sn, sn, cs) * p;
+    float ang = atan(rp.y, rp.x);
 
-    vec2 hm = hexMetrics(rp * uHexScale);
+    vec2 seedShift = vec2(sin(uSeed * 2.13) * 3.7, cos(uSeed * 1.79) * 3.7);
+    vec2 hm = hexMetrics(rp * uHexScale + seedShift);
     float hexLine = smoothstep(0.39, 0.485, hm.x);
-    float hexCellPulse = 0.42 + 0.58 * sin(hm.y * 24.0 + uProgress * 18.0);
+    float hexCellPulse = 0.38 + 0.62 * sin(hm.y * 28.0 + uSeed * 4.3 + uProgress * 20.0);
 
     float ease = 1.0 - pow(1.0 - uProgress, 2.25);
     float w1 = mix(0.10, 0.90, ease);
@@ -527,6 +567,23 @@ const SHIELD_RIPPLE_FRAG = /* glsl */ `
     // Optional secondary concussive ring (missile / shield shatter)
     float w2 = max(0.04, w1 - 0.25);
     float ring2 = uDoubleRing * ringWave(r, w2, width1 * 1.25) * smoothstep(0.08, 0.26, uProgress);
+
+    // Seeded unique crystalline fracture rays radiating from impact epicenter (seamless integer harmonics)
+    float crackA = sin(ang * 5.0 + uSeed * 3.17 + sin(r * 9.5 + uSeed * 1.9) * 0.72);
+    float crackB = sin(ang * 8.0 - uSeed * 4.83 + cos(r * 13.5 - uSeed * 2.3) * 0.85);
+    float crackC = sin(ang * 3.0 + uSeed * 1.41 + r * 4.2);
+    float rayA = exp(-pow(crackA / 0.13, 2.0));
+    float rayB = exp(-pow(crackB / 0.11, 2.0)) * smoothstep(0.12, 0.42, r);
+    float rayC = exp(-pow(crackC / 0.15, 2.0)) * (1.0 - smoothstep(0.52, 0.90, r));
+    float fractureWindow = smoothstep(w1 + 0.06, w1 - 0.14, r) * (1.0 - smoothstep(0.10, 0.92, uProgress));
+    float fractureRays = clamp(rayA * 0.72 + rayB * 0.60 + rayC * 0.48, 0.0, 1.35) * fractureWindow * (0.45 + 0.85 * hexLine);
+
+    // Seeded crackling plasma arc branches leaping along the expanding wave crest
+    float arcWarp = sin(ang * 11.0 + uSeed * 6.7 + uProgress * 30.0) * 0.046
+                  + cos(ang * 19.0 - uSeed * 5.1 - uProgress * 38.0) * 0.026;
+    float arcCore = exp(-pow((r - (w1 - 0.03 + arcWarp)) / 0.019, 2.0));
+    float arcGate = smoothstep(0.28, 0.80, sin(ang * 4.0 + uSeed * 2.9 + uProgress * 14.0) * 0.5 + 0.5);
+    float arcBranches = arcCore * arcGate * (0.65 + 0.85 * hexLine);
 
     // Impact core flash right at contact point
     float coreHot = exp(-r * r * 14.0) * (1.0 - smoothstep(0.0, 0.34, uProgress));
@@ -544,11 +601,14 @@ const SHIELD_RIPPLE_FRAG = /* glsl */ `
       rBandG * mix(uColor.g, uEdgeColor.g, 0.35),
       rBandB * mix(uColor.b, uEdgeColor.b, 0.55)
     );
+    vec3 crystalWhite = mix(uEdgeColor, vec3(1.0, 0.99, 1.0), 0.76);
 
     vec3 col = (chromaticRim * 2.45
       + uColor * hexMask * 1.95
       + uEdgeColor * ring2 * (0.85 + 1.15 * hexLine) * 2.25
-      + mix(uEdgeColor, vec3(1.0, 0.98, 1.0), 0.72) * coreHot * 2.85) * uIntensity;
+      + crystalWhite * fractureRays * 1.95
+      + mix(uEdgeColor, vec3(1.0, 1.0, 1.0), 0.65) * arcBranches * 2.75
+      + crystalWhite * coreHot * 2.85) * uIntensity;
 
     if (max(col.r, max(col.g, col.b)) * fade < 0.004) discard;
     gl_FragColor = vec4(col, clamp(fade, 0.0, 1.0));
@@ -809,14 +869,18 @@ export class VFXSystem {
   private readonly beamCoreGeo = new THREE.CylinderGeometry(0.18, 0.18, 1, 8, 1, true);
   private readonly beamOuterGeo = new THREE.CylinderGeometry(0.66, 0.66, 1, 10, 1, true);
   private readonly sparkGeo = new THREE.BoxGeometry(1, 1, 1);
-  private readonly debrisGeo: THREE.BufferGeometry;
+  private readonly debrisGeos: THREE.BufferGeometry[] = [];
   private readonly hexShardGeo: THREE.CylinderGeometry;
 
   // Procedural canvas textures
   private readonly puffTexture: THREE.Texture;
-  private readonly smokeTexture: THREE.Texture;
+  private readonly smokeTextures: THREE.Texture[];
   private readonly anamorphicFlareTexture: THREE.Texture;
   private readonly moltenEdgeTexture: THREE.Texture;
+
+  // Real-time dynamic HDR blast point lights + delayed secondary cook-off queue
+  private readonly blastLights: BlastLight[] = [];
+  private readonly pendingCookoffs: CookoffEvent[] = [];
 
   // Pooled effect banks
   private readonly flashes: FlashParticle[] = [];
@@ -830,16 +894,17 @@ export class VFXSystem {
   private readonly deflectRings: DeflectRingParticle[] = [];
   private readonly empBeams: EmpBeamEffect[] = [];
 
-  // Single-draw-call InstancedMesh pools
+  // Single-draw-call InstancedMesh pools (including 3 sculpted metallic debris archetypes)
   private readonly sparkMesh: THREE.InstancedMesh;
   private readonly sparks: SparkInstance[] = [];
-  private readonly debrisMesh: THREE.InstancedMesh;
-  private readonly debris: DebrisInstance[] = [];
+  private readonly debrisMeshes: THREE.InstancedMesh[] = [];
+  private readonly debrisHeatAttrs: THREE.InstancedBufferAttribute[] = [];
+  private readonly debrisPools: DebrisInstance[][] = [];
+  private readonly debrisCursors: number[] = [0, 0, 0];
   private readonly hexShardMesh: THREE.InstancedMesh;
   private readonly hexShards: HexShardInstance[] = [];
 
   private sparkCursor = 0;
-  private debrisCursor = 0;
   private hexShardCursor = 0;
   private trailCursor = 0;
   private smokeTrailCursor = 0;
@@ -851,6 +916,8 @@ export class VFXSystem {
   private readonly tmpNormal = new THREE.Vector3();
   private readonly tmpTangentA = new THREE.Vector3();
   private readonly tmpTangentB = new THREE.Vector3();
+  private readonly tmpBlastAxis = new THREE.Vector3();
+  private readonly tmpOffset = new THREE.Vector3();
   private readonly tmpScale = new THREE.Vector3();
   private readonly tmpQuat = new THREE.Quaternion();
   private readonly tmpSpinQuat = new THREE.Quaternion();
@@ -866,13 +933,48 @@ export class VFXSystem {
     scene.add(this.root);
 
     this.puffTexture = this.createRadialGlowTexture();
-    this.smokeTexture = this.createSmokePuffTexture();
+    this.smokeTextures = this.createSmokeTextureSuite();
     this.anamorphicFlareTexture = this.createAnamorphicFlareTexture();
     this.moltenEdgeTexture = this.createMoltenEdgeEmissiveTexture();
 
-    this.debrisGeo = this.createDebrisShardGeometry();
+    // 3 distinct sculpted metallic debris archetypes
+    this.debrisGeos.push(
+      this.createArmorPlateDebrisGeometry(),
+      this.createWingSparDebrisGeometry(),
+      this.createReactorBlockDebrisGeometry(),
+    );
     this.hexShardGeo = new THREE.CylinderGeometry(0.95, 0.95, 0.08, 6);
     this.hexShardGeo.rotateX(Math.PI * 0.5);
+
+    // 0a. Pool 4 Real-Time Dynamic HDR Blast PointLights (zero allocations in combat)
+    for (let i = 0; i < MAX_POINT_LIGHTS; i++) {
+      const light = new THREE.PointLight(0xff8830, 0, 140, 1.25);
+      light.visible = false;
+      this.root.add(light);
+      this.blastLights.push({
+        light,
+        active: false,
+        age: 0,
+        lifetime: 0.4,
+        peakIntensity: 0,
+        baseColor: new THREE.Color(0xff8830),
+        flickerFreq: 42,
+        flickerAmp: 0.25,
+        seed: i * 17.3,
+      });
+    }
+
+    // 0b. Pre-allocate Delayed Secondary Cook-Off Queue
+    for (let i = 0; i < MAX_COOKOFFS; i++) {
+      this.pendingCookoffs.push({
+        active: false,
+        delay: 0,
+        position: new THREE.Vector3(),
+        scale: 1,
+        color: 0xff6b2b,
+        archetype: 0,
+      });
+    }
 
     // 1. Pool HDR volumetric core flash spheres
     for (let i = 0; i < MAX_FLASHES; i++) {
@@ -904,7 +1006,7 @@ export class VFXSystem {
       });
     }
 
-    // 2. Pool HDR anamorphic horizontal flash flares
+    // 2. Pool HDR anamorphic multi-angle flash flares
     for (let i = 0; i < MAX_ANAMORPHIC_FLARES; i++) {
       const material = new THREE.SpriteMaterial({
         map: this.anamorphicFlareTexture,
@@ -944,6 +1046,7 @@ export class VFXSystem {
           uProgress: { value: 0 },
           uSeed: { value: Math.random() * 100 },
           uColor: { value: new THREE.Color(0xff6b2b) },
+          uCoreTint: { value: new THREE.Color(0xffffff) },
           uOpacity: { value: 0.95 },
         },
         transparent: true,
@@ -959,6 +1062,7 @@ export class VFXSystem {
       this.fireballs.push({
         mesh,
         active: false,
+        delay: 0,
         age: 0,
         lifetime: 0.9,
         startScale: 1,
@@ -970,7 +1074,7 @@ export class VFXSystem {
       });
     }
 
-    // 4. Pool Textured Turbulent GLSL Plasma Shockwave Discs
+    // 4. Pool Textured Turbulent GLSL Plasma & Razor Mach Shockwave Discs
     for (let i = 0; i < MAX_SHOCKWAVES; i++) {
       const mat = new THREE.ShaderMaterial({
         vertexShader: SHOCKWAVE_VERT,
@@ -980,6 +1084,7 @@ export class VFXSystem {
           uSeed: { value: Math.random() * 100 },
           uColor: { value: new THREE.Color(0xffa854) },
           uOpacity: { value: 0.92 },
+          uSharpness: { value: 0.0 },
         },
         transparent: true,
         blending: THREE.AdditiveBlending,
@@ -1068,10 +1173,10 @@ export class VFXSystem {
       });
     }
 
-    // 7. Pool Painterly Rotated Cauliflower Smoke Puffs
+    // 7. Pool 4-Variant 256x256 Sculpted Smoke & Fire Cloud Puffs
     for (let i = 0; i < MAX_SMOKE_TRAILS; i++) {
       const material = new THREE.SpriteMaterial({
-        map: this.smokeTexture,
+        map: this.smokeTextures[i % this.smokeTextures.length],
         color: 0xfff0d8,
         transparent: true,
         opacity: 0,
@@ -1165,42 +1270,89 @@ export class VFXSystem {
     }
     this.root.add(this.sparkMesh);
 
-    // 10. Single Draw-Call Tumbling Metallic Hull Debris Shards with Molten Edges
+    // 10. 3 Distinct Sculpted Metallic Hull Debris Archetypes (60 each = 180 total)
+    //     with Per-Instance Blackbody Molten-Edge Cooling (white-orange -> cherry-red -> gunmetal)
     const debrisMat = new THREE.MeshStandardMaterial({
       color: 0x3a4048,
-      roughness: 0.48,
-      metalness: 0.84,
-      emissive: 0xff5a18,
+      roughness: 0.44,
+      metalness: 0.86,
+      emissive: 0xffffff,
       emissiveMap: this.moltenEdgeTexture,
-      emissiveIntensity: 1.5,
+      emissiveIntensity: 1.0,
     });
-    this.debrisMesh = new THREE.InstancedMesh(this.debrisGeo, debrisMat, MAX_DEBRIS);
-    this.debrisMesh.frustumCulled = false;
-    this.debrisMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    debrisMat.onBeforeCompile = (shader) => {
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          attribute float aHeat;
+          varying float vHeat;`,
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+          vHeat = aHeat;`,
+        );
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          varying float vHeat;`,
+        )
+        .replace(
+          '#include <emissivemap_fragment>',
+          `#include <emissivemap_fragment>
+          float heat = clamp(vHeat, 0.0, 1.0);
+          vec3 cherryCol = mix(vec3(0.0), vec3(1.25, 0.14, 0.02), smoothstep(0.04, 0.40, heat));
+          vec3 moltenCol = mix(cherryCol, vec3(2.85, 0.92, 0.16), smoothstep(0.36, 0.76, heat));
+          vec3 blazingCol = mix(moltenCol, vec3(3.55, 2.65, 1.45), smoothstep(0.74, 1.0, heat));
+          totalEmissiveRadiance *= blazingCol;`,
+        );
+    };
+    debrisMat.customProgramCacheKey = () => 'wing_debris_molten_cooling_v1';
 
-    const gunmetalTints = [0xffffff, 0xdce2ea, 0xc0c8d2, 0xeef2f7];
-    for (let i = 0; i < MAX_DEBRIS; i++) {
-      this.debrisMesh.setMatrixAt(i, this.hiddenMat);
-      this.tmpColor.setHex(gunmetalTints[i % gunmetalTints.length]);
-      this.debrisMesh.setColorAt(i, this.tmpColor);
-      this.debris.push({
-        active: false,
-        age: 0,
-        lifetime: 1.8,
-        position: new THREE.Vector3(),
-        velocity: new THREE.Vector3(),
-        quaternion: new THREE.Quaternion(),
-        spinAxis: new THREE.Vector3(0, 1, 0),
-        spinSpeed: 8,
-        scale: new THREE.Vector3(1, 1, 1),
-        drag: 0.65,
-      });
+    const gunmetalTints = [0xffffff, 0xdce2ea, 0xb8c2ce, 0xeef2f7, 0x9aa4b2, 0xcbd3dc];
+    for (let typeIdx = 0; typeIdx < DEBRIS_TYPE_COUNT; typeIdx++) {
+      const geo = this.debrisGeos[typeIdx];
+      const heatArray = new Float32Array(DEBRIS_PER_TYPE);
+      const heatAttr = new THREE.InstancedBufferAttribute(heatArray, 1);
+      heatAttr.setUsage(THREE.DynamicDrawUsage);
+      geo.setAttribute('aHeat', heatAttr);
+      this.debrisHeatAttrs.push(heatAttr);
+
+      const mesh = new THREE.InstancedMesh(geo, debrisMat, DEBRIS_PER_TYPE);
+      mesh.frustumCulled = false;
+      mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+
+      const pool: DebrisInstance[] = [];
+      for (let i = 0; i < DEBRIS_PER_TYPE; i++) {
+        mesh.setMatrixAt(i, this.hiddenMat);
+        this.tmpColor.setHex(gunmetalTints[(i + typeIdx * 2) % gunmetalTints.length]);
+        mesh.setColorAt(i, this.tmpColor);
+        pool.push({
+          active: false,
+          age: 0,
+          lifetime: 1.8,
+          position: new THREE.Vector3(),
+          velocity: new THREE.Vector3(),
+          quaternion: new THREE.Quaternion(),
+          spinAxis: new THREE.Vector3(0, 1, 0),
+          spinSpeed: 8,
+          scale: new THREE.Vector3(1, 1, 1),
+          drag: 0.65,
+          initialHeat: 1.0,
+          smokeTrailing: false,
+          smokeTimer: 0,
+        });
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) {
+        mesh.instanceColor.needsUpdate = true;
+      }
+      this.root.add(mesh);
+      this.debrisMeshes.push(mesh);
+      this.debrisPools.push(pool);
     }
-    this.debrisMesh.instanceMatrix.needsUpdate = true;
-    if (this.debrisMesh.instanceColor) {
-      this.debrisMesh.instanceColor.needsUpdate = true;
-    }
-    this.root.add(this.debrisMesh);
 
     // 11. Single Draw-Call Shield Shatter Hexagonal Energy-Glass Shards
     const hexShardMat = new THREE.ShaderMaterial({
@@ -1231,6 +1383,7 @@ export class VFXSystem {
         scale: 1,
         drag: 1.6,
         baseColor: new THREE.Color(0x38e8ff),
+        crackleTimer: 0,
       });
     }
     this.hexShardMesh.instanceMatrix.needsUpdate = true;
@@ -1372,122 +1525,316 @@ export class VFXSystem {
   public spawnExplosion(pos: THREE.Vector3, scale = 1, color = 0xff6b2b): void {
     const s = Math.max(0.35, scale);
 
-    // 1. Blazing HDR anamorphic horizontal flash flare + soft volumetric thermonuclear core flash
+    // Randomize explosion character archetype so no two blasts ever look identical:
+    // 0 = Fuel-Rich Billowing Inferno
+    // 1 = Reactor-Core Blue-White Flash Breach
+    // 2 = Asymmetric Directional Plasma Jet
+    // 3 = Fragmentation Shrapnel Burst
+    const inputIsCyan = (color & 0xff) > ((color >> 16) & 0xff) + 40;
+    const archetype = inputIsCyan && Math.random() < 0.65 ? 1 : Math.floor(Math.random() * 4);
+
+    // Pick a random primary blast axis for asymmetric lobes, jets, and tilted shockwaves
+    this.randomUnitVector(this.tmpBlastAxis);
+    const refAxis = Math.abs(this.tmpBlastAxis.y) < 0.9 ? this.unitY : this.unitX;
+    this.tmpTangentA.crossVectors(refAxis, this.tmpBlastAxis).normalize();
+    this.tmpTangentB.crossVectors(this.tmpBlastAxis, this.tmpTangentA).normalize();
+
+    const isReactor = archetype === 1;
+    const isJet = archetype === 2;
+    const isFrag = archetype === 3;
+
+    // 1. Real-Time Dynamic HDR Blast PointLight (flickering light onto wings, hulls & asteroids)
+    const lightColor = isReactor
+      ? (Math.random() < 0.55 ? 0x6eeeff : 0xa8d8ff)
+      : (archetype === 0 ? 0xff7a22 : 0xff8e34);
+    const blastLightIntensity = (22 + Math.random() * 4.5) * Math.min(1.65, Math.pow(s, 0.55));
+    this.activateBlastLight(
+      pos,
+      lightColor,
+      blastLightIntensity,
+      140,
+      0.62 + s * 0.16 + Math.random() * 0.14,
+      36 + Math.random() * 24,
+      0.28 + Math.random() * 0.12,
+    );
+
+    // 2. Multi-Angle Anamorphic Lens Flare + Soft Volumetric Thermonuclear Core Flash
+    const flareTilt = (Math.random() - 0.5) * (isJet ? 1.25 : 0.62);
+    const flareAspect = 0.85 + Math.random() * 0.42;
+    const flareColor = isReactor
+      ? (Math.random() < 0.5 ? 0x9cf8ff : 0xe4fcff)
+      : (color === 0xff6b2b ? (Math.random() < 0.5 ? 0xfff0cc : 0xffd594) : color);
     this.activateAnamorphicFlare(
       pos,
-      color === 0xff6b2b ? 0xfff0cc : color,
-      10 * s,
-      36 * s,
-      2.6 * s,
-      7.5 * s,
-      0.22 + s * 0.04,
-      2.75,
+      flareColor,
+      (9.5 + Math.random() * 3.0) * s * flareAspect,
+      (34 + Math.random() * 10) * s * flareAspect,
+      (2.2 + Math.random() * 0.9) * s,
+      (6.4 + Math.random() * 2.6) * s,
+      0.21 + s * 0.045 + Math.random() * 0.04,
+      isReactor || isFrag ? 2.95 : 2.75,
+      flareTilt,
     );
-    this.activateFlash(pos, 0xfff5d8, 1.5 * s, 9.2 * s, 0.2 + s * 0.03, 2.8);
-
-    // 2. Volumetric 3D-noise GLSL fireballs (thermonuclear core -> molten fissures -> billowing soot)
-    this.activateFireball(
+    // Subtle secondary angled anamorphic cross-glare on reactor breaches or large detonations
+    if (isReactor || s >= 1.45) {
+      this.activateAnamorphicFlare(
+        pos,
+        isReactor ? 0x68d4ff : 0xffb866,
+        5.5 * s,
+        20 * s,
+        1.4 * s,
+        4.2 * s,
+        0.16 + s * 0.03,
+        2.35,
+        flareTilt + (Math.random() < 0.5 ? 1 : -1) * (0.45 + Math.random() * 0.55),
+      );
+    }
+    this.activateFlash(
       pos,
-      color,
-      1.6 * s,
-      11.8 * s,
-      0.85 + s * 0.16,
-      0.98,
+      isReactor ? 0xd8fbff : 0xfff5d8,
+      (1.4 + Math.random() * 0.4) * s,
+      (isFrag ? 10.6 : 9.0 + Math.random() * 1.8) * s,
+      0.19 + s * 0.035,
+      isReactor ? 3.05 : 2.85,
     );
 
-    // Secondary offset billowing plume lobes for organic ILM depth
-    const extraLobes = s >= 1.4 ? 2 : 1;
-    for (let i = 0; i < extraLobes; i++) {
-      this.randomUnitVector(this.tmpDir);
-      this.tmpPos.copy(pos).addScaledVector(this.tmpDir, (1.1 + Math.random() * 1.6) * s);
+    // 3. Asymmetric 4-6 Lobe Staggered Volumetric 3D-Noise GLSL Fireball Cluster
+    const lobeCount = 4 + Math.floor(Math.random() * 3); // 4, 5, or 6 lobes
+    const warmPalette = [color, 0xff5418, 0xff8224, 0xd93a14, 0xffae38];
+    const reactorPalette = [0x4beeff, 0x8ef7ff, 0x389cff, 0xff9c38, color];
+    for (let i = 0; i < lobeCount; i++) {
+      const isPrimary = i === 0;
+      const scaleMult = isPrimary
+        ? 1.05 + Math.random() * 0.35
+        : 0.60 + Math.random() * 0.78;
+
+      // Directional asymmetric offset & ejection velocity along random blastAxis
+      if (isPrimary) {
+        this.tmpPos.copy(pos);
+        this.tmpDir.copy(this.tmpBlastAxis).multiplyScalar((Math.random() - 0.5) * 3.5);
+      } else {
+        const axialSign = isJet ? (i % 2 === 0 ? 1 : -0.65) : (Math.random() < 0.5 ? 1 : -1);
+        const axialMag = isJet ? (1.6 + Math.random() * 3.2) : (0.55 + Math.random() * 2.1);
+        const radialAng = Math.random() * Math.PI * 2;
+        const radialMag = (isJet ? 0.55 + Math.random() * 1.15 : 0.9 + Math.random() * 2.1) * s;
+
+        this.tmpOffset
+          .set(0, 0, 0)
+          .addScaledVector(this.tmpBlastAxis, axialSign * axialMag * s)
+          .addScaledVector(this.tmpTangentA, Math.cos(radialAng) * radialMag)
+          .addScaledVector(this.tmpTangentB, Math.sin(radialAng) * radialMag);
+        this.tmpPos.copy(pos).add(this.tmpOffset);
+
+        const ejectSpeed = (isJet ? 9.5 + Math.random() * 11.5 : 3.2 + Math.random() * 6.8) * Math.sqrt(s);
+        this.tmpDir.copy(this.tmpOffset).normalize().multiplyScalar(ejectSpeed);
+        this.tmpDir.y += 1.2 + Math.random() * 1.8;
+      }
+
+      // Per-lobe color-temperature shifts
+      let lobeColor: number;
+      let coreTintHex: number;
+      if (isReactor && (isPrimary || i <= 2)) {
+        lobeColor = reactorPalette[i % reactorPalette.length];
+        coreTintHex = i === 0 ? 0xc8fbff : 0xe4fdff;
+      } else if (archetype === 0) {
+        // Fuel-rich deep crimson-orange -> warm white-gold inferno
+        lobeColor = warmPalette[i % warmPalette.length];
+        coreTintHex = i % 2 === 0 ? 0xffe4b8 : 0xffb88c;
+      } else {
+        lobeColor = i === 0 ? color : warmPalette[(i + Math.floor(Math.random() * 3)) % warmPalette.length];
+        coreTintHex = i % 3 === 0 ? 0xfff6dd : i % 3 === 1 ? 0xffd2a8 : 0xffe8c2;
+      }
+
+      const startDelay = isPrimary ? 0 : (0.015 + i * 0.018 + Math.random() * 0.025);
+      const baseEnd = (archetype === 0 ? 11.8 : isFrag ? 9.2 : 10.6) * scaleMult * s;
+      const life = (archetype === 0 ? 0.92 : isFrag ? 0.68 : 0.80) + s * 0.14 + Math.random() * 0.24;
+
       this.activateFireball(
         this.tmpPos,
-        color,
-        1.25 * s,
-        (8.8 + Math.random() * 2.4) * s,
-        0.74 + s * 0.14 + Math.random() * 0.14,
-        0.88,
+        this.jitterColorHex(lobeColor, (Math.random() - 0.5) * 0.14, 0.06),
+        (1.25 + Math.random() * 0.55) * scaleMult * s,
+        baseEnd,
+        life,
+        isPrimary ? 0.98 : 0.80 + Math.random() * 0.15,
+        this.tmpDir,
+        startDelay,
+        coreTintHex,
       );
     }
 
-    // 3. Textured turbulent GLSL plasma shockwave disc
-    this.activateShockwave(pos, color, 1.5 * s, 23 * s, 0.56 + s * 0.12, 0.96);
+    // 4. Dual Asymmetric Shockwaves:
+    //    (A) Crisp razor-thin white-hot Mach shock-ring
+    const machColor = isReactor ? 0xc8f8ff : 0xfff2d6;
+    this.activateShockwave(
+      pos,
+      machColor,
+      (1.3 + Math.random() * 0.5) * s,
+      (23 + Math.random() * 8.5) * s,
+      (0.32 + s * 0.075 + Math.random() * 0.08),
+      0.98,
+      0.95,
+    );
+    //    (B) Slower, differently-tilted turbulent amber/cyan-plasma pressure wave
+    const waveColor = isReactor ? 0x38e2ff : (archetype === 0 ? 0xff7b28 : color);
+    this.activateShockwave(
+      pos,
+      this.jitterColorHex(waveColor, (Math.random() - 0.5) * 0.12, 0.05),
+      (1.5 + Math.random() * 0.6) * s,
+      (16.5 + Math.random() * 6.5) * s,
+      (0.58 + s * 0.14 + Math.random() * 0.14),
+      0.92,
+      0.08 + Math.random() * 0.16,
+    );
 
-    // 4. Tumbling metallic hull debris shards with glowing molten edges
-    const debrisCount = Math.min(28, Math.max(8, Math.round(10 + s * 7)));
+    // 5. 3-Archetype Sculpted Metallic Hull Debris + 3-5 Smoke-Trailing Hero Wreckage Shards
+    const baseDebris = isFrag ? 16 + s * 9 : 11 + s * 7;
+    const debrisCount = Math.min(34, Math.max(9, Math.round(baseDebris)));
+    const heroSmokeCount = s >= 0.7 ? 3 + Math.floor(Math.random() * 3) : 1; // 3-5 hero shards on real blasts
+
     for (let i = 0; i < debrisCount; i++) {
-      this.randomUnitVector(this.tmpDir);
-      const speed = (22 + Math.random() * 62) * Math.sqrt(s);
-      const baseSize = (0.42 + Math.random() * 0.72) * Math.min(2.1, Math.pow(s, 0.75));
+      const isHero = i < heroSmokeCount;
+      if (isJet && i % 2 === 0) {
+        // Biased directional shrapnel jet along blastAxis
+        this.hemisphereVector(
+          this.tmpBlastAxis,
+          this.tmpTangentA,
+          this.tmpTangentB,
+          0.35 + Math.random() * 0.45,
+          this.tmpDir,
+        );
+        if (Math.random() < 0.35) this.tmpDir.negate();
+      } else {
+        this.randomUnitVector(this.tmpDir);
+      }
+
+      const speedMult = isFrag ? 1.25 : isHero ? 0.88 : 1.0;
+      const speed = (22 + Math.random() * 62) * Math.sqrt(s) * speedMult;
+      const baseSize = (isHero ? 0.68 + Math.random() * 0.62 : 0.36 + Math.random() * 0.66)
+        * Math.min(2.1, Math.pow(s, 0.72));
+      const shapeIdx = i % DEBRIS_TYPE_COUNT;
+
+      // Shape-tailored proportions (0=curved armor plate, 1=snapped wing-spar beam, 2=chunky reactor block)
+      let sx = baseSize;
+      let sy = baseSize;
+      let sz = baseSize;
+      if (shapeIdx === 0) {
+        sx = baseSize * (0.9 + Math.random() * 0.65);
+        sy = baseSize * (0.55 + Math.random() * 0.35);
+        sz = baseSize * (0.8 + Math.random() * 0.6);
+      } else if (shapeIdx === 1) {
+        sx = baseSize * (1.15 + Math.random() * 0.85);
+        sy = baseSize * (0.48 + Math.random() * 0.32);
+        sz = baseSize * (0.52 + Math.random() * 0.32);
+      } else {
+        sx = baseSize * (0.72 + Math.random() * 0.55);
+        sy = baseSize * (0.68 + Math.random() * 0.52);
+        sz = baseSize * (0.72 + Math.random() * 0.55);
+      }
+
       this.activateDebris(
         pos,
         this.tmpDir.x * speed,
         this.tmpDir.y * speed,
         this.tmpDir.z * speed,
-        baseSize * (0.85 + Math.random() * 0.7),
-        baseSize * (0.55 + Math.random() * 0.4),
-        baseSize * (0.75 + Math.random() * 0.65),
-        1.25 + Math.random() * 1.35,
-        0.48 + Math.random() * 0.45,
+        sx,
+        sy,
+        sz,
+        (isHero ? 1.85 + Math.random() * 1.15 : 1.15 + Math.random() * 1.25),
+        isHero ? 0.34 + Math.random() * 0.22 : 0.48 + Math.random() * 0.45,
+        shapeIdx,
+        isHero,
+        isHero ? 1.0 : 0.78 + Math.random() * 0.22,
       );
     }
 
-    // 5. High-velocity HDR incandescent plasma sparks
-    const sparkCount = Math.min(28, Math.max(16, Math.round(16 + s * 6)));
+    // 6. High-Velocity HDR Incandescent Plasma Sparks
+    const sparkCount = Math.min(36, Math.max(16, Math.round((isFrag ? 24 : 18) + s * 7)));
     for (let i = 0; i < sparkCount; i++) {
-      this.randomUnitVector(this.tmpDir);
-      const speed = (32 + Math.random() * 78) * Math.sqrt(s);
-      const sparkColor = i % 3 === 0 ? 0xfff4cf : i % 4 === 0 ? 0xffb347 : color;
+      if (isJet && i < sparkCount * 0.6) {
+        this.hemisphereVector(this.tmpBlastAxis, this.tmpTangentA, this.tmpTangentB, 0.42, this.tmpDir);
+        if (i % 3 === 0) this.tmpDir.negate();
+      } else {
+        this.randomUnitVector(this.tmpDir);
+      }
+      const speed = (isFrag ? 42 + Math.random() * 92 : 30 + Math.random() * 78) * Math.sqrt(s);
+      const sparkColor = isReactor
+        ? (i % 3 === 0 ? 0xffffff : i % 2 === 0 ? 0x62f2ff : 0x8d82ff)
+        : (i % 3 === 0 ? 0xfff4cf : i % 4 === 0 ? 0xffb347 : color);
       this.activateSpark(
         pos,
         this.tmpDir.x * speed,
         this.tmpDir.y * speed,
         this.tmpDir.z * speed,
-        (2.4 + Math.random() * 4.2) * Math.min(2.0, s),
-        (0.18 + Math.random() * 0.22) * Math.min(1.8, s),
-        0.48 + Math.random() * 0.55,
-        1.45,
+        (2.2 + Math.random() * (isFrag ? 5.2 : 4.2)) * Math.min(2.0, s),
+        (0.14 + Math.random() * 0.22) * Math.min(1.8, s),
+        0.44 + Math.random() * 0.58,
+        1.25 + Math.random() * 0.65,
         sparkColor,
       );
     }
 
-    // 6. Billowing post-explosion dark-warm charcoal smoke puffs rising/drifting from blast center
-    const smokeCount = Math.min(7, Math.max(4, Math.round(3.5 + s * 1.5)));
+    // 7. Billowing 4-Variant Post-Explosion Sculpted Smoke Puffs
+    const smokeCount = Math.min(10, Math.max(5, Math.round((archetype === 0 ? 6 : 4) + s * 1.8)));
     for (let i = 0; i < smokeCount; i++) {
       this.randomUnitVector(this.tmpDir);
-      this.tmpPos.copy(pos).addScaledVector(this.tmpDir, (1.4 + Math.random() * 2.8) * s);
-      const smokeTone = i % 2 === 0 ? 0x2b2523 : 0x3f3530;
+      this.tmpPos.copy(pos).addScaledVector(this.tmpDir, (1.2 + Math.random() * 3.0) * s);
+      const smokeTone = i % 3 === 0 ? 0x26201f : i % 3 === 1 ? 0x3b322e : 0x4b423d;
+      const variant = i === 0 ? 0 : i === 1 ? 3 : -1;
       this.activateSmokeTrail(
         this.tmpPos,
         smokeTone,
-        3.6 * s,
-        (11.5 + Math.random() * 4.5) * s,
-        1.35 + Math.random() * 0.65,
-        0.78,
-        this.tmpDir.x * 7.5 * s,
-        this.tmpDir.y * 7.5 * s + 3.2 * s,
-        this.tmpDir.z * 7.5 * s,
-        1.15,
+        (3.2 + Math.random() * 1.2) * s,
+        (11.0 + Math.random() * 5.8) * s,
+        1.30 + Math.random() * 0.78,
+        archetype === 0 ? 0.86 : 0.76,
+        this.tmpDir.x * (6.5 + Math.random() * 4.5) * s,
+        this.tmpDir.y * (6.5 + Math.random() * 4.0) * s + (2.5 + Math.random() * 2.5) * s,
+        this.tmpDir.z * (6.5 + Math.random() * 4.5) * s,
+        1.05 + Math.random() * 0.35,
+        variant,
       );
     }
 
-    // 7. Residual incandescent ember glow wisps
-    const glowCount = Math.min(4, Math.max(2, Math.round(2 * s)));
+    // 8. Residual Incandescent Ember Glow Wisps
+    const glowCount = Math.min(5, Math.max(2, Math.round(2.4 * s)));
     for (let i = 0; i < glowCount; i++) {
       this.randomUnitVector(this.tmpDir);
-      this.tmpPos.copy(pos).addScaledVector(this.tmpDir, (1.2 + Math.random() * 2.2) * s);
+      this.tmpPos.copy(pos).addScaledVector(this.tmpDir, (1.1 + Math.random() * 2.5) * s);
       this.activateTrail(
         this.tmpPos,
-        color,
-        3.8 * s,
-        10.5 * s,
-        0.45 + Math.random() * 0.22,
-        0.55,
-        this.tmpDir.x * 8 * s,
-        this.tmpDir.y * 8 * s,
-        this.tmpDir.z * 8 * s,
-        1.6,
+        isReactor && i % 2 === 0 ? 0x56ecff : color,
+        (3.4 + Math.random() * 1.2) * s,
+        (9.5 + Math.random() * 3.2) * s,
+        0.42 + Math.random() * 0.26,
+        0.56,
+        this.tmpDir.x * 8.5 * s,
+        this.tmpDir.y * 8.5 * s,
+        this.tmpDir.z * 8.5 * s,
+        1.65,
       );
+    }
+
+    // 9. Delayed Secondary Cook-Off Micro-Detonations (fuel / ordnance cooking off 0.14s-0.42s later!)
+    if (s >= 0.9) {
+      const cookoffCount = s >= 1.85
+        ? 2 + (Math.random() < 0.65 ? 1 : 0)
+        : 1 + (Math.random() < 0.62 ? 1 : 0);
+      for (let i = 0; i < cookoffCount; i++) {
+        this.randomUnitVector(this.tmpDir);
+        const offsetDist = (2.1 + Math.random() * 4.0) * Math.min(2.2, s);
+        this.tmpPos.copy(pos).addScaledVector(this.tmpDir, offsetDist);
+        const delay = 0.14 + i * 0.095 + Math.random() * 0.09;
+        const cookColor = isReactor && i === 0
+          ? 0x58eeff
+          : (i % 2 === 0 ? 0xff7824 : 0xffaa38);
+        this.scheduleCookoff(
+          this.tmpPos,
+          delay,
+          (0.42 + Math.random() * 0.28) * Math.min(1.65, s),
+          cookColor,
+          archetype,
+        );
+      }
     }
   }
 
@@ -1495,122 +1842,240 @@ export class VFXSystem {
     const n = Math.max(4, Math.min(26, count));
 
     // Crisp HDR volumetric flash pop on hit
-    this.activateFlash(pos, color, 0.65, 3.4, 0.12, 2.5);
+    this.activateFlash(pos, color, 0.55 + Math.random() * 0.25, 3.0 + Math.random() * 1.0, 0.11 + Math.random() * 0.03, 2.55);
+
+    if (n >= 14) {
+      this.activateBlastLight(pos, color, 6.8 + Math.random() * 2.2, 42, 0.18 + Math.random() * 0.06, 48, 0.22);
+    }
+
+    // Biased ricochet hemisphere so sparks fan organically
+    this.randomUnitVector(this.tmpNormal);
+    const refAxis = Math.abs(this.tmpNormal.y) < 0.9 ? this.unitY : this.unitX;
+    this.tmpTangentA.crossVectors(refAxis, this.tmpNormal).normalize();
+    this.tmpTangentB.crossVectors(this.tmpNormal, this.tmpTangentA).normalize();
 
     for (let i = 0; i < n; i++) {
-      this.randomUnitVector(this.tmpDir);
-      const speed = 24 + Math.random() * 54;
-      const col = i % 4 === 0 ? 0xffffff : color;
+      if (i % 3 !== 0) {
+        this.hemisphereVector(this.tmpNormal, this.tmpTangentA, this.tmpTangentB, 0.08, this.tmpDir);
+      } else {
+        this.randomUnitVector(this.tmpDir);
+      }
+      const speed = 22 + Math.random() * 58;
+      const col = i % 4 === 0 ? 0xffffff : this.jitterColorHex(color, (Math.random() - 0.5) * 0.15, 0.06);
       this.activateSpark(
         pos,
         this.tmpDir.x * speed,
         this.tmpDir.y * speed,
         this.tmpDir.z * speed,
-        1.5 + Math.random() * 2.3,
-        0.13 + Math.random() * 0.12,
-        0.22 + Math.random() * 0.25,
-        2.4,
+        1.3 + Math.random() * 2.6,
+        0.10 + Math.random() * 0.14,
+        0.20 + Math.random() * 0.26,
+        1.9 + Math.random() * 1.0,
         col,
       );
     }
 
-    // Heavy impacts kick off a few hot metallic debris chips
+    // Heavy impacts kick off a few hot cooling metallic debris chips across all 3 archetypes
     if (n >= 16) {
       for (let i = 0; i < 4; i++) {
         this.randomUnitVector(this.tmpDir);
-        const speed = 18 + Math.random() * 34;
-        const sz = 0.28 + Math.random() * 0.34;
+        const speed = 18 + Math.random() * 36;
+        const sz = 0.26 + Math.random() * 0.36;
         this.activateDebris(
           pos,
           this.tmpDir.x * speed,
           this.tmpDir.y * speed,
           this.tmpDir.z * speed,
-          sz * 1.1,
-          sz * 0.6,
-          sz * 0.9,
-          0.9 + Math.random() * 0.65,
-          0.7,
+          sz * (0.9 + Math.random() * 0.45),
+          sz * (0.5 + Math.random() * 0.35),
+          sz * (0.75 + Math.random() * 0.45),
+          0.85 + Math.random() * 0.72,
+          0.65 + Math.random() * 0.25,
+          -1,
+          false,
+          0.65 + Math.random() * 0.35,
         );
       }
     }
   }
 
   public spawnLaserImpact(pos: THREE.Vector3, color = 0x38e8ff, isShieldHit = false): void {
-    const flareColor = isShieldHit ? color : 0xfff0c4;
+    // Build a unique random ricochet fan axis so rapid bursts never look copy-pasted
+    this.randomUnitVector(this.tmpNormal);
+    const refAxis = Math.abs(this.tmpNormal.y) < 0.9 ? this.unitY : this.unitX;
+    this.tmpTangentA.crossVectors(refAxis, this.tmpNormal).normalize();
+    this.tmpTangentB.crossVectors(this.tmpNormal, this.tmpTangentA).normalize();
 
-    // 1. Crisp HDR directional plasma flash star + tight core pop
-    this.activateAnamorphicFlare(pos, flareColor, 2.2, 8.8, 0.65, 2.1, 0.14, 2.65);
-    this.activateFlash(pos, isShieldHit ? 0xc2ffff : 0xfff4d6, 0.55, 2.9, 0.11, 2.65);
+    const tempRoll = Math.random();
+    const flareColor = isShieldHit
+      ? (tempRoll < 0.45 ? 0x8cf4ff : tempRoll < 0.78 ? color : 0xb596ff)
+      : (tempRoll < 0.5 ? 0xfff0c4 : 0xffca72);
 
-    // 2. Tight mini shock-ring
-    this.activateShockwave(pos, isShieldHit ? color : 0xffb84d, 0.55, 3.8, 0.21, 0.88);
+    // 1. Dynamic real-time PointLight flicker on nearby armor/wings/asteroids
+    const lightCol = isShieldHit
+      ? (tempRoll < 0.5 ? 0x4ee6ff : 0x8670ff)
+      : (tempRoll < 0.5 ? 0xffb242 : 0xff8c2e);
+    this.activateBlastLight(
+      pos,
+      lightCol,
+      7.4 + Math.random() * 2.2,
+      38,
+      0.15 + Math.random() * 0.07,
+      54 + Math.random() * 28,
+      0.32,
+    );
 
-    // 3. 8-12 high-velocity HDR sparks + hit-type signature
-    const sparkCount = 9 + Math.floor(Math.random() * 4);
+    // 2. Randomized-angle HDR anamorphic glint + tight volumetric flash pop
+    const flareScale = 0.82 + Math.random() * 0.44;
+    this.activateAnamorphicFlare(
+      pos,
+      flareColor,
+      2.0 * flareScale,
+      (7.5 + Math.random() * 4.2) * flareScale,
+      (0.55 + Math.random() * 0.32) * flareScale,
+      (1.7 + Math.random() * 1.1) * flareScale,
+      0.12 + Math.random() * 0.05,
+      2.55 + Math.random() * 0.3,
+      (Math.random() - 0.5) * 1.15,
+    );
+    this.activateFlash(
+      pos,
+      isShieldHit ? 0xc8ffff : 0xfff4d6,
+      0.45 + Math.random() * 0.25,
+      2.4 + Math.random() * 1.2,
+      0.09 + Math.random() * 0.04,
+      2.65,
+    );
+
+    // 3. Tilted mini plasma-spatter shock-ring with randomized sharpness & scale
+    this.activateShockwave(
+      pos,
+      isShieldHit ? this.jitterColorHex(color, (Math.random() - 0.5) * 0.25, 0.05) : (Math.random() < 0.5 ? 0xffb84d : 0xff8232),
+      0.42 + Math.random() * 0.3,
+      3.0 + Math.random() * 2.1,
+      0.17 + Math.random() * 0.09,
+      0.86,
+      0.35 + Math.random() * 0.6,
+    );
+
+    // 4. Biased ricochet cone spray of 10-16 HDR velocity-stretched sparks with varied geometry & color temp
+    const sparkCount = 10 + Math.floor(Math.random() * 7); // 10-16 sparks
+    const coneBias = 0.22 + Math.random() * 0.42;
+
     if (isShieldHit) {
-      // Electric cyan-prism mini hex ripple
-      this.randomUnitVector(this.tmpNormal);
+      // Unique seeded mini electric cyan/violet hex ripple
       this.activateShieldRipple(
         pos,
         this.tmpNormal,
         color,
-        0xa8ffff,
-        0.65,
-        3.6,
-        0.22,
-        1.15,
-        6.0,
+        tempRoll < 0.5 ? 0xa8ffff : 0xc0a0ff,
+        0.55 + Math.random() * 0.22,
+        3.2 + Math.random() * 1.2,
+        0.19 + Math.random() * 0.08,
+        1.18,
+        5.4 + Math.random() * 2.0,
         0.0,
       );
 
       for (let i = 0; i < sparkCount; i++) {
-        this.randomUnitVector(this.tmpDir);
-        const speed = 26 + Math.random() * 52;
-        const col = i % 3 === 0 ? 0xffffff : i % 4 === 0 ? 0x9cf8ff : color;
+        this.hemisphereVector(this.tmpNormal, this.tmpTangentA, this.tmpTangentB, coneBias * 0.7, this.tmpDir);
+        const speed = 24 + Math.random() * 58;
+        const r = Math.random();
+        const col = r < 0.24 ? 0xffffff
+          : r < 0.52 ? 0x9cf8ff
+          : r < 0.74 ? 0x8b72ff
+          : this.jitterColorHex(color, (Math.random() - 0.5) * 0.18, 0.06);
         this.activateSpark(
           pos,
           this.tmpDir.x * speed,
           this.tmpDir.y * speed,
           this.tmpDir.z * speed,
-          1.4 + Math.random() * 2.2,
-          0.12 + Math.random() * 0.1,
-          0.18 + Math.random() * 0.18,
-          2.6,
+          1.15 + Math.random() * 2.6,
+          0.08 + Math.random() * 0.13,
+          0.15 + Math.random() * 0.22,
+          2.0 + Math.random() * 1.3,
           col,
         );
       }
     } else {
-      // Hot molten gold-white hull spark shower + dark micro-smoke puff
+      // Hull hit: ricochet fan of blue-violet <-> cyan-white <-> molten-gold sparks
       for (let i = 0; i < sparkCount; i++) {
-        this.randomUnitVector(this.tmpDir);
-        const speed = 24 + Math.random() * 58;
-        const col = i % 3 === 0 ? 0xfff6d8 : i % 2 === 0 ? 0xffb43b : color;
+        this.hemisphereVector(this.tmpNormal, this.tmpTangentA, this.tmpTangentB, coneBias, this.tmpDir);
+        const speed = 22 + Math.random() * 62;
+        const r = Math.random();
+        const col = r < 0.26 ? 0xfff6d8
+          : r < 0.62 ? 0xffb43b
+          : r < 0.82 ? 0xff7b28
+          : (r < 0.92 ? 0xaef6ff : color);
         this.activateSpark(
           pos,
           this.tmpDir.x * speed,
           this.tmpDir.y * speed,
           this.tmpDir.z * speed,
-          1.5 + Math.random() * 2.4,
-          0.13 + Math.random() * 0.1,
-          0.22 + Math.random() * 0.22,
-          2.1,
+          1.2 + Math.random() * 2.8,
+          0.09 + Math.random() * 0.13,
+          0.18 + Math.random() * 0.26,
+          1.6 + Math.random() * 1.2,
           col,
         );
       }
 
-      // Dark charred micro-smoke puff at hull impact point
-      this.activateSmokeTrail(
-        pos,
-        0x2b2624,
-        0.95,
-        3.6,
-        0.48 + Math.random() * 0.16,
-        0.72,
-        (Math.random() - 0.5) * 4.2,
-        1.5 + Math.random() * 2.4,
-        (Math.random() - 0.5) * 4.2,
-        1.3,
-      );
+      // Randomized glowing micro-slag droplets (heavier, stubbier, lower drag molten beads)
+      const slagCount = 2 + Math.floor(Math.random() * 3);
+      for (let i = 0; i < slagCount; i++) {
+        this.hemisphereVector(this.tmpNormal, this.tmpTangentA, this.tmpTangentB, 0.15, this.tmpDir);
+        const speed = 11 + Math.random() * 19;
+        this.activateSpark(
+          pos,
+          this.tmpDir.x * speed,
+          this.tmpDir.y * speed - 3.5,
+          this.tmpDir.z * speed,
+          0.55 + Math.random() * 0.65,
+          0.18 + Math.random() * 0.10,
+          0.32 + Math.random() * 0.26,
+          0.85 + Math.random() * 0.35,
+          i === 0 ? 0xffe49e : 0xff6e18,
+        );
+      }
+
+      // Occasional tiny molten hull armor micro-chip peeling off
+      if (Math.random() < 0.52) {
+        this.hemisphereVector(this.tmpNormal, this.tmpTangentA, this.tmpTangentB, 0.2, this.tmpDir);
+        const chipSp = 15 + Math.random() * 24;
+        const sz = 0.18 + Math.random() * 0.22;
+        this.activateDebris(
+          pos,
+          this.tmpDir.x * chipSp,
+          this.tmpDir.y * chipSp,
+          this.tmpDir.z * chipSp,
+          sz * 1.15,
+          sz * 0.55,
+          sz * 0.9,
+          0.65 + Math.random() * 0.45,
+          0.65,
+          -1,
+          false,
+          0.88,
+        );
+      }
+
+      // Occasional scorched armor smoke puff drifting off the impact site
+      if (Math.random() < 0.78) {
+        const smokeVariant = Math.random() < 0.55 ? 1 : 3;
+        this.activateSmokeTrail(
+          pos,
+          Math.random() < 0.5 ? 0x262120 : 0x38302c,
+          0.75 + Math.random() * 0.55,
+          2.9 + Math.random() * 1.9,
+          0.42 + Math.random() * 0.26,
+          0.68 + Math.random() * 0.12,
+          this.tmpNormal.x * 3.8 + (Math.random() - 0.5) * 3.2,
+          this.tmpNormal.y * 3.8 + 1.2 + Math.random() * 2.2,
+          this.tmpNormal.z * 3.8 + (Math.random() - 0.5) * 3.2,
+          1.25 + Math.random() * 0.35,
+          smokeVariant,
+        );
+      }
     }
   }
 
@@ -1633,22 +2098,25 @@ export class VFXSystem {
     this.tmpTangentA.crossVectors(refAxis, this.tmpNormal).normalize();
     this.tmpTangentB.crossVectors(this.tmpNormal, this.tmpTangentA).normalize();
 
-    // Weapon-tailored oriented 3D hex-ripple disc, flash & spark burst
+    const scaleJitter = 0.9 + Math.random() * 0.22;
+    const hexJitter = 0.88 + Math.random() * 0.24;
+
+    // Weapon-tailored oriented 3D hex-ripple disc, dynamic light, flash & spark burst
     if (kind === 'missile') {
-      // Massive concussive double-ring hex-shockwave with golden-amber molten strain edge
+      this.activateBlastLight(pos, 0xffaa38, 13.5, 65, 0.38, 48, 0.26);
       this.activateShieldRipple(
         pos,
         this.tmpNormal,
         color,
         0xffaa33,
-        2.0,
-        12.5,
+        2.0 * scaleJitter,
+        12.5 * scaleJitter,
         0.55,
         1.48,
-        9.0,
+        9.0 * hexJitter,
         1.0,
       );
-      this.activateAnamorphicFlare(pos, 0xffd27a, 6.5, 24.0, 1.8, 5.2, 0.24, 2.75);
+      this.activateAnamorphicFlare(pos, 0xffd27a, 6.5, 24.0, 1.8, 5.2, 0.24, 2.75, (Math.random() - 0.5) * 0.55);
       this.activateFlash(pos, 0xffe4a8, 1.2, 6.2, 0.19, 2.75);
 
       for (let i = 0; i < 22; i++) {
@@ -1668,20 +2136,20 @@ export class VFXSystem {
         );
       }
     } else if (kind === 'emp') {
-      // Crackling electric-violet / cyan hex-ripple + jagged electric stun arcs
+      this.activateBlastLight(pos, 0x9866ff, 14.0, 65, 0.42, 64, 0.34);
       this.activateShieldRipple(
         pos,
         this.tmpNormal,
         color,
         0xb45cff,
-        1.5,
-        9.5,
+        1.5 * scaleJitter,
+        9.5 * scaleJitter,
         0.52,
         1.38,
-        8.2,
+        8.2 * hexJitter,
         0.55,
       );
-      this.activateAnamorphicFlare(pos, 0x9cf0ff, 5.0, 18.0, 1.3, 3.8, 0.2, 2.65);
+      this.activateAnamorphicFlare(pos, 0x9cf0ff, 5.0, 18.0, 1.3, 3.8, 0.2, 2.65, (Math.random() - 0.5) * 0.7);
       this.activateFlash(pos, 0xb894ff, 1.0, 5.0, 0.17, 2.6);
       this.spawnStunSparks(pos);
 
@@ -1702,20 +2170,20 @@ export class VFXSystem {
         );
       }
     } else if (kind === 'torpedo') {
-      // Heavy crimson-magenta plasma splash ripple + hot plasma embers
+      this.activateBlastLight(pos, 0xff3b78, 13.0, 65, 0.36, 46, 0.24);
       this.activateShieldRipple(
         pos,
         this.tmpNormal,
         color,
         0xff2b75,
-        1.45,
-        8.5,
+        1.45 * scaleJitter,
+        8.5 * scaleJitter,
         0.45,
         1.35,
-        7.5,
+        7.5 * hexJitter,
         0.45,
       );
-      this.activateAnamorphicFlare(pos, 0xff5a96, 4.8, 17.5, 1.4, 4.2, 0.2, 2.7);
+      this.activateAnamorphicFlare(pos, 0xff5a96, 4.8, 17.5, 1.4, 4.2, 0.2, 2.7, (Math.random() - 0.5) * 0.6);
       this.activateFlash(pos, 0xff70a8, 0.95, 4.8, 0.16, 2.65);
 
       for (let i = 0; i < 16; i++) {
@@ -1735,93 +2203,122 @@ export class VFXSystem {
         );
       }
     } else {
-      // 'laser': crisp surgical small-to-medium fast hex-ripple + tight bright spark spray
+      // 'laser': crisp surgical fast hex-ripple + tight bright spark spray + quick electric light pop
+      this.activateBlastLight(pos, color, 7.8, 42, 0.18, 52, 0.25);
       this.activateShieldRipple(
         pos,
         this.tmpNormal,
         color,
         0xb8ffff,
-        0.95,
-        4.8,
+        0.95 * scaleJitter,
+        4.8 * scaleJitter,
         0.28,
         1.22,
-        6.0,
+        6.0 * hexJitter,
         0.0,
       );
       this.activateFlash(pos, 0xc8ffff, 0.6, 2.8, 0.11, 2.55);
 
-      for (let i = 0; i < 10; i++) {
-        this.hemisphereVector(this.tmpNormal, this.tmpTangentA, this.tmpTangentB, 0.35, this.tmpDir);
-        const speed = 24 + Math.random() * 48;
-        const col = i % 3 === 0 ? 0xffffff : color;
+      for (let i = 0; i < 12; i++) {
+        this.hemisphereVector(this.tmpNormal, this.tmpTangentA, this.tmpTangentB, 0.32, this.tmpDir);
+        const speed = 24 + Math.random() * 52;
+        const col = i % 3 === 0 ? 0xffffff : i % 5 === 0 ? 0x9cf0ff : color;
         this.activateSpark(
           pos,
           this.tmpDir.x * speed,
           this.tmpDir.y * speed,
           this.tmpDir.z * speed,
-          1.3 + Math.random() * 1.9,
-          0.11 + Math.random() * 0.09,
-          0.18 + Math.random() * 0.16,
-          2.8,
+          1.3 + Math.random() * 2.1,
+          0.10 + Math.random() * 0.10,
+          0.17 + Math.random() * 0.18,
+          2.6,
           col,
         );
       }
     }
 
-    // SHIELD BROKEN! Full hexagonal energy-glass shatter cascade regardless of weapon type
+    // SHIELD BROKEN! Blinding dynamic light shatter flash + 28 varied-size holographic hex-glass shards
     if (isBreak) {
-      // Large violent prism shock-ring oriented on impact plane + secondary 3D shockwave
+      const isCrimsonShield = ((color >> 16) & 0xff) > (color & 0xff) + 40;
+      const shatterLightColor = isCrimsonShield ? 0xff2c5c : 0x4ef2ff;
+      this.activateBlastLight(pos, shatterLightColor, 16.5, 72, 0.52, 68, 0.35);
+
+      // Large violent prism shock-ring oriented on impact plane + dual 3D shockwaves
       this.activateShieldRipple(
         pos,
         this.tmpNormal,
         color,
-        0xe8ffff,
+        isCrimsonShield ? 0xffa8c2 : 0xe8ffff,
         2.4,
-        16.8,
-        0.64,
-        1.78,
-        9.5,
+        17.5,
+        0.66,
+        1.82,
+        9.5 * hexJitter,
         1.0,
       );
-      this.activateShockwave(pos, color, 1.8, 22.0, 0.56, 0.96);
-      this.activateAnamorphicFlare(pos, 0xb8fbff, 9.5, 34.0, 2.4, 6.8, 0.28, 2.9);
-      this.activateFlash(pos, 0xffffff, 1.6, 8.8, 0.22, 2.95);
+      this.activateShockwave(pos, isCrimsonShield ? 0xff5a84 : 0xd0fbff, 1.6, 24.0, 0.42, 0.98, 0.92);
+      this.activateShockwave(pos, color, 1.9, 19.5, 0.60, 0.94, 0.15);
+      this.activateAnamorphicFlare(
+        pos,
+        isCrimsonShield ? 0xff8ab0 : 0xb8fbff,
+        10.0,
+        36.0,
+        2.5,
+        7.2,
+        0.30,
+        2.95,
+        (Math.random() - 0.5) * 0.65,
+      );
+      this.activateFlash(pos, 0xffffff, 1.6, 9.2, 0.24, 3.0);
 
-      // 22 glowing translucent hexagonal energy-glass shards spinning outward & dissolving
-      for (let i = 0; i < 22; i++) {
+      // 28 varied-size spinning holographic hex-glass shards dissolving with electric crackle sparks!
+      for (let i = 0; i < 28; i++) {
         this.randomUnitVector(this.tmpDir);
-        // Bias slightly outward from the impact normal while still bursting across the whole shield hull
-        this.tmpDir.addScaledVector(this.tmpNormal, 0.32).normalize();
-        this.tmpPos.copy(pos).addScaledVector(this.tmpDir, 0.8 + Math.random() * 2.2);
-        const speed = 18 + Math.random() * 44;
-        const shardCol = i % 4 === 0 ? 0xe8ffff : i % 5 === 0 ? 0x80a8ff : color;
+        this.tmpDir.addScaledVector(this.tmpNormal, 0.30).normalize();
+        this.tmpPos.copy(pos).addScaledVector(this.tmpDir, 0.7 + Math.random() * 2.6);
+        const speed = 15 + Math.random() * 48;
+        const sizeRoll = Math.random();
+        const shardScale = sizeRoll < 0.3
+          ? 0.42 + Math.random() * 0.32
+          : sizeRoll < 0.78
+            ? 0.78 + Math.random() * 0.62
+            : 1.42 + Math.random() * 0.55;
+        const shardCol = i % 4 === 0
+          ? 0xe8ffff
+          : i % 5 === 0
+            ? (isCrimsonShield ? 0xff6ea8 : 0x80a8ff)
+            : color;
         this.activateHexShard(
           this.tmpPos,
           this.tmpDir.x * speed,
           this.tmpDir.y * speed,
           this.tmpDir.z * speed,
-          0.75 + Math.random() * 1.15,
-          0.62 + Math.random() * 0.52,
-          1.35 + Math.random() * 0.65,
+          shardScale,
+          0.58 + Math.random() * 0.62,
+          1.25 + Math.random() * 0.75,
           shardCol,
         );
       }
 
       // Crackling stun arcs + violent electric shatter spark burst
       this.spawnStunSparks(pos);
-      for (let i = 0; i < 20; i++) {
+      for (let i = 0; i < 26; i++) {
         this.randomUnitVector(this.tmpDir);
-        const speed = 32 + Math.random() * 68;
-        const col = i % 3 === 0 ? 0xffffff : i % 4 === 0 ? 0x9c88ff : color;
+        const speed = 30 + Math.random() * 72;
+        const col = i % 3 === 0
+          ? 0xffffff
+          : i % 4 === 0
+            ? (isCrimsonShield ? 0xff4c78 : 0x9c88ff)
+            : color;
         this.activateSpark(
           pos,
           this.tmpDir.x * speed,
           this.tmpDir.y * speed,
           this.tmpDir.z * speed,
-          2.2 + Math.random() * 3.4,
-          0.15 + Math.random() * 0.14,
-          0.32 + Math.random() * 0.34,
-          2.1,
+          2.1 + Math.random() * 3.6,
+          0.13 + Math.random() * 0.15,
+          0.28 + Math.random() * 0.36,
+          2.0 + Math.random() * 0.6,
           col,
         );
       }
@@ -1873,6 +2370,7 @@ export class VFXSystem {
       velocity.y * 0.15 + (Math.random() - 0.5) * 3,
       velocity.z * 0.15 + (Math.random() - 0.5) * 3,
       1.4,
+      0,
     );
     for (let i = 0; i < 4; i++) {
       this.randomUnitVector(this.tmpDir);
@@ -1892,96 +2390,165 @@ export class VFXSystem {
   }
 
   public spawnHullDamagePlume(pos: THREE.Vector3, critical = false): void {
-    this.tmpPos.set(
-      pos.x + (Math.random() - 0.5) * 0.9,
-      pos.y + (Math.random() - 0.5) * 0.9,
-      pos.z + (Math.random() - 0.5) * 0.9,
-    );
+    // Organic Dunkirk burning-aircraft multi-layered hull damage plume
+    const windDriftX = (Math.random() - 0.5) * 5.6;
+    const windDriftZ = (Math.random() - 0.5) * 5.6;
 
-    // Thick billowing dark oil/charcoal hull smoke with organic cauliflower rotation
-    const smokeColor = critical
-      ? (Math.random() < 0.5 ? 0x1d1918 : 0x2c2420)
-      : (Math.random() < 0.5 ? 0x3c3734 : 0x524c48);
-    this.activateSmokeTrail(
-      this.tmpPos,
-      smokeColor,
-      critical ? 2.1 + Math.random() * 0.7 : 1.5 + Math.random() * 0.5,
-      critical ? 8.2 + Math.random() * 2.2 : 5.8 + Math.random() * 1.6,
-      critical ? 1.15 + Math.random() * 0.3 : 0.85 + Math.random() * 0.25,
-      critical ? 0.88 : 0.72,
-      (Math.random() - 0.5) * 5.0,
-      2.2 + Math.random() * 3.5,
-      (Math.random() - 0.5) * 5.0,
-      0.95,
-    );
-
-    if (critical) {
-      // Flickering HDR orange-amber engine/hull fire lick
-      this.activateTrail(
-        pos,
-        Math.random() < 0.35 ? 0xffc864 : 0xff6218,
-        1.65 + Math.random() * 0.55,
-        4.4 + Math.random() * 1.2,
-        0.24 + Math.random() * 0.1,
-        0.85,
-        (Math.random() - 0.5) * 4.5,
-        1.2 + Math.random() * 3.0,
-        (Math.random() - 0.5) * 4.5,
-        1.4,
+    // Layer 1: Thick dark-charcoal oily soot curls (rotating 4-variant smoke textures, favoring oil-soot & vortex)
+    const puffCount = critical && Math.random() < 0.42 ? 2 : 1;
+    for (let p = 0; p < puffCount; p++) {
+      this.tmpPos.set(
+        pos.x + (Math.random() - 0.5) * 1.1,
+        pos.y + (Math.random() - 0.5) * 1.1,
+        pos.z + (Math.random() - 0.5) * 1.1,
       );
+      const toneRoll = Math.random();
+      const smokeColor = critical
+        ? (toneRoll < 0.38 ? 0x171414 : toneRoll < 0.72 ? 0x261f1d : 0x352b26)
+        : (toneRoll < 0.38 ? 0x2f2b29 : toneRoll < 0.72 ? 0x453f3c : 0x57514c);
+      // Favor Variant 1 (wind-torn oil-soot curl) & Variant 2 (vortex plume), with 0 & 3 mixed in
+      const vRoll = Math.random();
+      const variant = vRoll < 0.42 ? 1 : vRoll < 0.72 ? 2 : (critical && vRoll < 0.9 ? 3 : 0);
+
+      this.activateSmokeTrail(
+        this.tmpPos,
+        smokeColor,
+        critical ? 1.9 + Math.random() * 0.9 : 1.35 + Math.random() * 0.65,
+        critical ? 7.6 + Math.random() * 3.0 : 5.4 + Math.random() * 2.2,
+        critical ? 1.10 + Math.random() * 0.42 : 0.80 + Math.random() * 0.34,
+        critical ? 0.86 + Math.random() * 0.08 : 0.68 + Math.random() * 0.12,
+        windDriftX + (Math.random() - 0.5) * 2.8,
+        2.0 + Math.random() * 4.2,
+        windDriftZ + (Math.random() - 0.5) * 2.8,
+        0.82 + Math.random() * 0.32,
+        variant,
+      );
+    }
+
+    // Layer 2: Flickering HDR orange-amber fire tongues & glowing embers when critical
+    if (critical) {
+      const fireLicks = Math.random() < 0.45 ? 2 : 1;
+      for (let f = 0; f < fireLicks; f++) {
+        const fireCol = Math.random() < 0.32 ? 0xffd068 : Math.random() < 0.68 ? 0xff6418 : 0xe83b12;
+        this.tmpPos.set(
+          pos.x + (Math.random() - 0.5) * 0.8,
+          pos.y + (Math.random() - 0.5) * 0.8,
+          pos.z + (Math.random() - 0.5) * 0.8,
+        );
+        this.activateTrail(
+          this.tmpPos,
+          fireCol,
+          1.45 + Math.random() * 0.75,
+          3.8 + Math.random() * 1.9,
+          0.20 + Math.random() * 0.13,
+          0.86,
+          windDriftX * 0.7 + (Math.random() - 0.5) * 4.2,
+          1.4 + Math.random() * 3.6,
+          windDriftZ * 0.7 + (Math.random() - 0.5) * 4.2,
+          1.55 + Math.random() * 0.35,
+        );
+      }
 
       // Sputtering molten embers
-      const embers = 2 + (Math.random() < 0.45 ? 1 : 0);
+      const embers = 2 + Math.floor(Math.random() * 3);
       for (let i = 0; i < embers; i++) {
         this.randomUnitVector(this.tmpDir);
-        const speed = 14 + Math.random() * 28;
+        const speed = 13 + Math.random() * 30;
         this.activateSpark(
           pos,
           this.tmpDir.x * speed,
-          this.tmpDir.y * speed + 4,
+          this.tmpDir.y * speed + 4.5,
           this.tmpDir.z * speed,
-          1.2 + Math.random() * 1.6,
-          0.11,
-          0.22 + Math.random() * 0.22,
-          1.9,
-          i === 0 ? 0xffe49e : 0xff6e1f,
+          1.1 + Math.random() * 1.8,
+          0.09 + Math.random() * 0.06,
+          0.20 + Math.random() * 0.26,
+          1.8 + Math.random() * 0.6,
+          i === 0 ? 0xffe49e : i === 1 ? 0xff6e1f : 0xffaa38,
         );
       }
-    } else if (Math.random() < 0.35) {
-      // Occasional faint warm ember inside non-critical damage smoke
+    } else if (Math.random() < 0.36) {
+      // Occasional faint warm ember lick inside non-critical damage smoke
       this.activateTrail(
         pos,
-        0xff7a24,
-        1.0,
-        2.6,
-        0.18,
+        Math.random() < 0.5 ? 0xff7a24 : 0xffaa44,
+        0.95 + Math.random() * 0.35,
+        2.5 + Math.random() * 0.9,
+        0.16 + Math.random() * 0.08,
         0.48,
-        (Math.random() - 0.5) * 3,
-        1.0,
-        (Math.random() - 0.5) * 3,
-        1.6,
+        (Math.random() - 0.5) * 3.2,
+        1.1 + Math.random() * 1.2,
+        (Math.random() - 0.5) * 3.2,
+        1.55,
       );
+    }
+
+    // Layer 3: Occasional sputtering electric blue-white short-circuit arc sparks!
+    if (Math.random() < (critical ? 0.38 : 0.18)) {
+      const arcCount = 2 + Math.floor(Math.random() * 4);
+      this.activateFlash(pos, 0x9cf4ff, 0.32, 1.65, 0.075, 2.5);
+      for (let i = 0; i < arcCount; i++) {
+        this.randomUnitVector(this.tmpDir);
+        const speed = 18 + Math.random() * 36;
+        const arcCol = i % 3 === 0 ? 0xffffff : i % 2 === 0 ? 0x58eeff : 0x9c7cff;
+        this.activateSpark(
+          pos,
+          this.tmpDir.x * speed,
+          this.tmpDir.y * speed,
+          this.tmpDir.z * speed,
+          1.6 + Math.random() * 2.2,
+          0.08 + Math.random() * 0.06,
+          0.10 + Math.random() * 0.10,
+          3.4,
+          arcCol,
+        );
+      }
+    }
+
+    // Layer 4: Spinning blackened armor micro-flakes tearing off the wounded ship!
+    if (Math.random() < (critical ? 0.34 : 0.13)) {
+      const flakeCount = critical && Math.random() < 0.35 ? 2 : 1;
+      for (let i = 0; i < flakeCount; i++) {
+        this.randomUnitVector(this.tmpDir);
+        const speed = 11 + Math.random() * 24;
+        const sz = 0.18 + Math.random() * 0.22;
+        this.activateDebris(
+          pos,
+          this.tmpDir.x * speed + windDriftX * 0.8,
+          this.tmpDir.y * speed - 2.0,
+          this.tmpDir.z * speed + windDriftZ * 0.8,
+          sz * 1.2,
+          sz * 0.42,
+          sz * 0.9,
+          0.85 + Math.random() * 0.65,
+          0.55 + Math.random() * 0.35,
+          Math.random() < 0.65 ? 0 : 1,
+          false,
+          critical ? 0.38 + Math.random() * 0.25 : 0.08 + Math.random() * 0.12,
+        );
+      }
     }
   }
 
   public spawnMissileTrail(pos: THREE.Vector3, color = 0xfff0d6): void {
-    // Rich rotated billowing cauliflower smoke cloud (pops against deep space & sunlit ocean!)
+    // Rich 4-variant rotated 256x256 billowing smoke cloud (pops against deep space & sunlit ocean!)
     this.tmpPos.set(
       pos.x + (Math.random() - 0.5) * 0.7,
       pos.y + (Math.random() - 0.5) * 0.7,
       pos.z + (Math.random() - 0.5) * 0.7,
     );
+    const variant = Math.random() < 0.5 ? 0 : (Math.random() < 0.65 ? 2 : 1);
     this.activateSmokeTrail(
       this.tmpPos,
       color,
-      2.2 + Math.random() * 0.55,
-      7.8 + Math.random() * 1.6,
-      0.92 + Math.random() * 0.18,
-      0.86,
-      (Math.random() - 0.5) * 4.5,
-      (Math.random() - 0.5) * 4.5,
-      (Math.random() - 0.5) * 4.5,
-      0.85,
+      2.1 + Math.random() * 0.65,
+      7.4 + Math.random() * 2.2,
+      0.88 + Math.random() * 0.24,
+      0.84,
+      (Math.random() - 0.5) * 4.8,
+      (Math.random() - 0.5) * 4.8,
+      (Math.random() - 0.5) * 4.8,
+      0.82 + Math.random() * 0.18,
+      variant,
     );
 
     // Hot luminous HDR rocket-core glow puff right along the exhaust spine
@@ -1989,14 +2556,14 @@ export class VFXSystem {
     this.activateTrail(
       pos,
       coreColor,
-      2.05 + Math.random() * 0.4,
-      4.9 + Math.random() * 1.1,
-      0.26 + Math.random() * 0.08,
+      1.95 + Math.random() * 0.48,
+      4.6 + Math.random() * 1.3,
+      0.24 + Math.random() * 0.09,
       0.82,
       (Math.random() - 0.5) * 2.5,
       (Math.random() - 0.5) * 2.5,
       (Math.random() - 0.5) * 2.5,
-      1.2,
+      1.25,
     );
   }
 
@@ -2036,8 +2603,9 @@ export class VFXSystem {
     slot.mesh.material.uniforms.uSeed.value = Math.random() * 20;
     slot.mesh.visible = true;
 
-    // Vivid HDR cyan anamorphic flare + core flash + radial plasma sparks
-    this.activateAnamorphicFlare(this.tmpPos, 0x8efcff, 6.0, 22.0, 1.5, 4.2, 0.2, 2.8);
+    // Real-time cyan prism flash light + HDR anamorphic flare + core flash + radial plasma sparks
+    this.activateBlastLight(this.tmpPos, 0x48f2ff, 12.5, 62, 0.32, 55, 0.22);
+    this.activateAnamorphicFlare(this.tmpPos, 0x8efcff, 6.0, 22.0, 1.5, 4.2, 0.2, 2.8, (Math.random() - 0.5) * 0.4);
     this.activateFlash(this.tmpPos, 0x70f8ff, 1.2, 6.4, 0.16, 2.8);
 
     for (let i = 0; i < 14; i++) {
@@ -2097,12 +2665,13 @@ export class VFXSystem {
     this.jitterEmpArcs(slot, 1.0, 0);
     slot.group.visible = true;
 
-    // Vivid HDR muzzle pop & electric-cyan impact burst
-    this.activateAnamorphicFlare(start, 0x8ef8ff, 3.8, 12.5, 1.0, 2.8, 0.16, 2.75);
+    // Real-time electric cyan-violet impact light + HDR muzzle pop & electric-cyan impact burst
+    this.activateBlastLight(end, 0x62e8ff, 15.0, 78, 0.34, 65, 0.32);
+    this.activateAnamorphicFlare(start, 0x8ef8ff, 3.8, 12.5, 1.0, 2.8, 0.16, 2.75, (Math.random() - 0.5) * 0.4);
     this.activateFlash(start, 0x7ef8ff, 0.9, 4.4, 0.14, 2.7);
-    this.activateAnamorphicFlare(end, 0xbefcff, 7.5, 26.0, 1.9, 5.2, 0.22, 2.9);
+    this.activateAnamorphicFlare(end, 0xbefcff, 7.5, 26.0, 1.9, 5.2, 0.22, 2.9, (Math.random() - 0.5) * 0.6);
     this.activateFlash(end, 0xffffff, 1.4, 8.2, 0.2, 2.9);
-    this.activateShockwave(end, 0x38efff, 1.2, 17.5, 0.38, 0.94);
+    this.activateShockwave(end, 0x38efff, 1.2, 17.5, 0.38, 0.94, 0.65);
     this.spawnStunSparks(end);
   }
 
@@ -2133,6 +2702,36 @@ export class VFXSystem {
     const step = Math.min(dt, 0.05);
     this.elapsedTime += step;
 
+    // 0a. Process Delayed Secondary Cook-Off Micro-Detonations
+    for (let i = 0; i < this.pendingCookoffs.length; i++) {
+      const co = this.pendingCookoffs[i];
+      if (!co.active) continue;
+      co.delay -= step;
+      if (co.delay <= 0) {
+        co.active = false;
+        this.triggerCookoff(co);
+      }
+    }
+
+    // 0b. Update Real-Time Dynamic HDR Blast PointLights (organic flickering exponential decay)
+    for (let i = 0; i < this.blastLights.length; i++) {
+      const bl = this.blastLights[i];
+      if (!bl.active) continue;
+      bl.age += step;
+      const t = bl.age / bl.lifetime;
+      if (t >= 1) {
+        bl.active = false;
+        bl.light.intensity = 0;
+        bl.light.visible = false;
+        continue;
+      }
+      const waveA = Math.sin(bl.age * bl.flickerFreq + bl.seed);
+      const waveB = Math.sin(bl.age * bl.flickerFreq * 1.73 + bl.seed * 2.1);
+      const flicker = 1 - bl.flickerAmp * 0.5 + bl.flickerAmp * (0.3 * waveA + 0.2 * waveB);
+      const decay = Math.pow(1 - t, 1.75);
+      bl.light.intensity = Math.max(0, bl.peakIntensity * decay * flicker);
+    }
+
     // 1. Update HDR volumetric flash spheres
     for (let i = 0; i < this.flashes.length; i++) {
       const f = this.flashes[i];
@@ -2151,7 +2750,7 @@ export class VFXSystem {
       f.mesh.material.uniforms.uHdrGain.value = f.hdrGain * (1 - t * 0.35);
     }
 
-    // 2. Update HDR anamorphic horizontal flash flares
+    // 2. Update HDR anamorphic multi-angle flash flares
     for (let i = 0; i < this.anamorphicFlares.length; i++) {
       const af = this.anamorphicFlares[i];
       if (!af.active) continue;
@@ -2171,10 +2770,15 @@ export class VFXSystem {
       af.material.color.copy(af.baseColor).multiplyScalar(af.hdrGain * (0.45 + 0.55 * fade));
     }
 
-    // 3. Update Volumetric 3D-Noise GLSL Fireballs
+    // 3. Update Volumetric 3D-Noise GLSL Fireballs (supports staggered lobe delays)
     for (let i = 0; i < this.fireballs.length; i++) {
       const fb = this.fireballs[i];
       if (!fb.active) continue;
+      if (fb.delay > 0) {
+        fb.delay -= step;
+        if (fb.delay > 0) continue;
+        fb.mesh.visible = true;
+      }
       fb.age += step;
       const t = fb.age / fb.lifetime;
       if (t >= 1) {
@@ -2430,38 +3034,90 @@ export class VFXSystem {
       }
     }
 
-    // 12. Update Tumbling Metallic Hull Debris Shards
-    let anyDebrisDirty = false;
-    for (let i = 0; i < MAX_DEBRIS; i++) {
-      const db = this.debris[i];
-      if (!db.active) continue;
-      anyDebrisDirty = true;
+    // 12. Update 3 Archetypes of Tumbling Metallic Hull Debris (Molten Cooling + Smoke-Trailing Hero Wreckage)
+    for (let typeIdx = 0; typeIdx < DEBRIS_TYPE_COUNT; typeIdx++) {
+      const pool = this.debrisPools[typeIdx];
+      const mesh = this.debrisMeshes[typeIdx];
+      const heatAttr = this.debrisHeatAttrs[typeIdx];
+      let anyDebrisDirty = false;
 
-      db.age += step;
-      const t = db.age / db.lifetime;
-      if (t >= 1) {
-        db.active = false;
-        this.debrisMesh.setMatrixAt(i, this.hiddenMat);
-        continue;
+      for (let i = 0; i < DEBRIS_PER_TYPE; i++) {
+        const db = pool[i];
+        if (!db.active) continue;
+        anyDebrisDirty = true;
+
+        db.age += step;
+        const t = db.age / db.lifetime;
+        if (t >= 1) {
+          db.active = false;
+          mesh.setMatrixAt(i, this.hiddenMat);
+          heatAttr.setX(i, 0);
+          continue;
+        }
+
+        db.velocity.multiplyScalar(Math.exp(-db.drag * step));
+        db.position.addScaledVector(db.velocity, step);
+        this.tmpSpinQuat.setFromAxisAngle(db.spinAxis, db.spinSpeed * step);
+        db.quaternion.premultiply(this.tmpSpinQuat);
+
+        // Smooth molten edge cooling: blazing white-orange -> cherry-red -> charred gunmetal
+        const coolFactor = Math.pow(Math.max(0, 1 - t * 1.18), 1.55);
+        const heat = db.initialHeat * coolFactor;
+        heatAttr.setX(i, heat);
+
+        // Hero wreckage shards physically emit thin curling dark-charcoal soot puffs as they tumble!
+        if (db.smokeTrailing && t < 0.86) {
+          db.smokeTimer += step;
+          if (db.smokeTimer >= 0.044) {
+            db.smokeTimer = 0;
+            const sootTone = Math.random() < 0.5 ? 0x1c1918 : 0x2d2724;
+            const sootVariant = Math.random() < 0.65 ? 1 : 2;
+            const baseScale = Math.max(0.75, (db.scale.x + db.scale.z) * 0.68);
+            this.activateSmokeTrail(
+              db.position,
+              sootTone,
+              baseScale * (0.85 + Math.random() * 0.3),
+              baseScale * (3.1 + Math.random() * 1.1),
+              0.72 + Math.random() * 0.34,
+              0.74 * (1 - t * 0.45),
+              db.velocity.x * 0.06 + (Math.random() - 0.5) * 2.4,
+              db.velocity.y * 0.06 + 0.8 + (Math.random() - 0.5) * 1.8,
+              db.velocity.z * 0.06 + (Math.random() - 0.5) * 2.4,
+              1.15,
+              sootVariant,
+            );
+            // Occasional hot ember spark shed while edges are still molten
+            if (heat > 0.35 && Math.random() < 0.35) {
+              this.randomUnitVector(this.tmpDir);
+              this.activateSpark(
+                db.position,
+                db.velocity.x * 0.25 + this.tmpDir.x * 12,
+                db.velocity.y * 0.25 + this.tmpDir.y * 12,
+                db.velocity.z * 0.25 + this.tmpDir.z * 12,
+                0.75 + Math.random() * 0.85,
+                0.08,
+                0.15 + Math.random() * 0.12,
+                2.2,
+                heat > 0.65 ? 0xffd27a : 0xff6a1a,
+              );
+            }
+          }
+        }
+
+        // Hold full size for most of flight, then shrink cleanly at the end
+        const shrink = t > 0.72 ? 1 - (t - 0.72) / 0.28 : 1;
+        this.tmpScale.copy(db.scale).multiplyScalar(Math.max(0.001, shrink));
+        this.tmpMat.compose(db.position, db.quaternion, this.tmpScale);
+        mesh.setMatrixAt(i, this.tmpMat);
       }
 
-      db.velocity.multiplyScalar(Math.exp(-db.drag * step));
-      db.position.addScaledVector(db.velocity, step);
-      this.tmpSpinQuat.setFromAxisAngle(db.spinAxis, db.spinSpeed * step);
-      db.quaternion.premultiply(this.tmpSpinQuat);
-
-      // Hold full size for most of flight, then shrink cleanly at the end
-      const shrink = t > 0.72 ? 1 - (t - 0.72) / 0.28 : 1;
-      this.tmpScale.copy(db.scale).multiplyScalar(Math.max(0.001, shrink));
-      this.tmpMat.compose(db.position, db.quaternion, this.tmpScale);
-      this.debrisMesh.setMatrixAt(i, this.tmpMat);
+      if (anyDebrisDirty) {
+        mesh.instanceMatrix.needsUpdate = true;
+        heatAttr.needsUpdate = true;
+      }
     }
 
-    if (anyDebrisDirty) {
-      this.debrisMesh.instanceMatrix.needsUpdate = true;
-    }
-
-    // 13. Update Shield Shatter Hexagonal Energy-Glass Shards
+    // 13. Update Shield Shatter Hexagonal Energy-Glass Shards (with electric crackle sparks)
     let anyHexDirty = false;
     for (let i = 0; i < MAX_HEX_SHARDS; i++) {
       const hs = this.hexShards[i];
@@ -2483,13 +3139,34 @@ export class VFXSystem {
       this.tmpSpinQuat.setFromAxisAngle(hs.spinAxis, hs.spinSpeed * step);
       hs.quaternion.premultiply(this.tmpSpinQuat);
 
+      // Occasional dissolving electric crackle spark leaping off tumbling hex-glass shards
+      if (t < 0.75) {
+        hs.crackleTimer -= step;
+        if (hs.crackleTimer <= 0) {
+          hs.crackleTimer = 0.22 + Math.random() * 0.28;
+          this.randomUnitVector(this.tmpDir);
+          const sp = 12 + Math.random() * 24;
+          this.activateSpark(
+            hs.position,
+            hs.velocity.x * 0.25 + this.tmpDir.x * sp,
+            hs.velocity.y * 0.25 + this.tmpDir.y * sp,
+            hs.velocity.z * 0.25 + this.tmpDir.z * sp,
+            0.9 + Math.random() * 1.4,
+            0.08,
+            0.09 + Math.random() * 0.08,
+            3.2,
+            Math.random() < 0.45 ? 0xffffff : hs.baseColor.getHex(),
+          );
+        }
+      }
+
       const scaleEase = hs.scale * (1 - t * 0.48);
       this.tmpScale.set(scaleEase, scaleEase, scaleEase);
       this.tmpMat.compose(hs.position, hs.quaternion, this.tmpScale);
       this.hexShardMesh.setMatrixAt(i, this.tmpMat);
 
       // Electric flicker as shards dissolve
-      const flicker = 0.78 + 0.22 * Math.sin(hs.age * 42 + i * 3.1);
+      const flicker = 0.76 + 0.24 * Math.sin(hs.age * 46 + i * 3.1);
       const fade = Math.pow(1 - t, 1.55) * flicker;
       this.tmpColor.copy(hs.baseColor).multiplyScalar(fade);
       this.hexShardMesh.setColorAt(i, this.tmpColor);
@@ -2504,6 +3181,16 @@ export class VFXSystem {
   }
 
   public clear(): void {
+    for (const bl of this.blastLights) {
+      bl.active = false;
+      bl.age = 0;
+      bl.light.intensity = 0;
+      bl.light.visible = false;
+    }
+    for (const co of this.pendingCookoffs) {
+      co.active = false;
+      co.delay = 0;
+    }
     for (const f of this.flashes) {
       f.active = false;
       f.mesh.visible = false;
@@ -2514,6 +3201,7 @@ export class VFXSystem {
     }
     for (const fb of this.fireballs) {
       fb.active = false;
+      fb.delay = 0;
       fb.mesh.visible = false;
     }
     for (const sw of this.shockwaves) {
@@ -2556,11 +3244,20 @@ export class VFXSystem {
       this.sparkMesh.instanceColor.needsUpdate = true;
     }
 
-    for (let i = 0; i < MAX_DEBRIS; i++) {
-      this.debris[i].active = false;
-      this.debrisMesh.setMatrixAt(i, this.hiddenMat);
+    for (let typeIdx = 0; typeIdx < DEBRIS_TYPE_COUNT; typeIdx++) {
+      const pool = this.debrisPools[typeIdx];
+      const mesh = this.debrisMeshes[typeIdx];
+      const heatAttr = this.debrisHeatAttrs[typeIdx];
+      for (let i = 0; i < DEBRIS_PER_TYPE; i++) {
+        pool[i].active = false;
+        pool[i].smokeTrailing = false;
+        mesh.setMatrixAt(i, this.hiddenMat);
+        heatAttr.setX(i, 0);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      heatAttr.needsUpdate = true;
+      this.debrisCursors[typeIdx] = 0;
     }
-    this.debrisMesh.instanceMatrix.needsUpdate = true;
 
     for (let i = 0; i < MAX_HEX_SHARDS; i++) {
       this.hexShards[i].active = false;
@@ -2573,7 +3270,6 @@ export class VFXSystem {
     }
 
     this.sparkCursor = 0;
-    this.debrisCursor = 0;
     this.hexShardCursor = 0;
     this.trailCursor = 0;
     this.smokeTrailCursor = 0;
@@ -2614,6 +3310,189 @@ export class VFXSystem {
     attrA.needsUpdate = true;
     const attrB = beam.arcLineB.geometry.getAttribute('position') as THREE.BufferAttribute;
     attrB.needsUpdate = true;
+  }
+
+  private activateBlastLight(
+    pos: THREE.Vector3,
+    colorHex: number,
+    peakIntensity: number,
+    distance: number,
+    lifetime: number,
+    flickerFreq = 44,
+    flickerAmp = 0.25,
+  ): void {
+    let slot: BlastLight | null = null;
+    let lowestRemaining = Infinity;
+    let lowestSlot: BlastLight = this.blastLights[0];
+
+    for (let i = 0; i < this.blastLights.length; i++) {
+      const bl = this.blastLights[i];
+      if (!bl.active) {
+        slot = bl;
+        break;
+      }
+      const remaining = bl.peakIntensity * Math.max(0, 1 - bl.age / bl.lifetime);
+      if (remaining < lowestRemaining) {
+        lowestRemaining = remaining;
+        lowestSlot = bl;
+      }
+    }
+
+    if (!slot) {
+      // Preserve brighter ongoing detonations over tiny laser pops
+      if (peakIntensity < lowestRemaining * 0.5) return;
+      slot = lowestSlot;
+    }
+
+    slot.active = true;
+    slot.age = 0;
+    slot.lifetime = lifetime;
+    slot.peakIntensity = peakIntensity;
+    slot.baseColor.setHex(colorHex);
+    slot.flickerFreq = flickerFreq;
+    slot.flickerAmp = flickerAmp;
+    slot.seed = Math.random() * 100;
+
+    slot.light.position.copy(pos);
+    slot.light.color.copy(slot.baseColor);
+    slot.light.distance = distance;
+    slot.light.intensity = peakIntensity;
+    slot.light.visible = true;
+  }
+
+  private scheduleCookoff(
+    pos: THREE.Vector3,
+    delay: number,
+    scale: number,
+    color: number,
+    archetype: number,
+  ): void {
+    let slot = this.pendingCookoffs[0];
+    for (let i = 0; i < this.pendingCookoffs.length; i++) {
+      if (!this.pendingCookoffs[i].active) {
+        slot = this.pendingCookoffs[i];
+        break;
+      }
+      if (this.pendingCookoffs[i].delay < slot.delay) {
+        slot = this.pendingCookoffs[i];
+      }
+    }
+
+    slot.active = true;
+    slot.delay = delay;
+    slot.position.copy(pos);
+    slot.scale = scale;
+    slot.color = color;
+    slot.archetype = archetype;
+  }
+
+  private triggerCookoff(co: CookoffEvent): void {
+    const cs = Math.max(0.35, co.scale);
+    const isReactor = co.archetype === 1;
+    const p = co.position;
+
+    // Sharp secondary dynamic PointLight spike
+    this.activateBlastLight(
+      p,
+      isReactor ? 0x74eeff : 0xff9438,
+      13.5 + Math.random() * 4.5,
+      95,
+      0.28 + Math.random() * 0.14,
+      52 + Math.random() * 24,
+      0.32,
+    );
+
+    // Tight crisp flash + angled anamorphic glint
+    this.activateFlash(p, isReactor ? 0xdcfbff : 0xfff3d4, 0.85 * cs, 5.8 * cs, 0.14 + Math.random() * 0.04, 2.85);
+    this.activateAnamorphicFlare(
+      p,
+      isReactor ? 0x9cf6ff : 0xffe4aa,
+      4.5 * cs,
+      17 * cs,
+      1.2 * cs,
+      3.8 * cs,
+      0.16 + Math.random() * 0.04,
+      2.75,
+      (Math.random() - 0.5) * 1.1,
+    );
+
+    // Sharp secondary volumetric fireball lobe
+    this.randomUnitVector(this.tmpDir);
+    this.tmpDir.multiplyScalar(4.5 * cs);
+    this.tmpDir.y += 1.8;
+    this.activateFireball(
+      p,
+      this.jitterColorHex(co.color, (Math.random() - 0.5) * 0.14, 0.05),
+      0.95 * cs,
+      (6.4 + Math.random() * 2.4) * cs,
+      0.54 + Math.random() * 0.2,
+      0.94,
+      this.tmpDir,
+      0,
+      isReactor ? 0xd2fbff : 0xfff0cc,
+    );
+
+    // Crisp micro Mach shock-ring
+    this.activateShockwave(p, isReactor ? 0x9ef6ff : 0xffd288, 0.8 * cs, 11.5 * cs, 0.28 + Math.random() * 0.08, 0.9, 0.85);
+
+    // Fresh directional spark fan
+    this.randomUnitVector(this.tmpNormal);
+    const refAxis = Math.abs(this.tmpNormal.y) < 0.9 ? this.unitY : this.unitX;
+    this.tmpTangentA.crossVectors(refAxis, this.tmpNormal).normalize();
+    this.tmpTangentB.crossVectors(this.tmpNormal, this.tmpTangentA).normalize();
+    const sparks = 10 + Math.floor(Math.random() * 6);
+    for (let i = 0; i < sparks; i++) {
+      this.hemisphereVector(this.tmpNormal, this.tmpTangentA, this.tmpTangentB, 0.12, this.tmpDir);
+      const sp = (26 + Math.random() * 58) * Math.sqrt(cs);
+      const col = isReactor
+        ? (i % 3 === 0 ? 0xffffff : 0x62f2ff)
+        : (i % 3 === 0 ? 0xfff5d4 : i % 2 === 0 ? 0xffae3c : co.color);
+      this.activateSpark(
+        p,
+        this.tmpDir.x * sp,
+        this.tmpDir.y * sp,
+        this.tmpDir.z * sp,
+        1.6 + Math.random() * 2.8,
+        0.12 + Math.random() * 0.14,
+        0.26 + Math.random() * 0.30,
+        1.7,
+        col,
+      );
+    }
+
+    // 2 fresh spinning molten shrapnel chunks + oily soot puff
+    for (let i = 0; i < 2; i++) {
+      this.randomUnitVector(this.tmpDir);
+      const sp = (20 + Math.random() * 38) * Math.sqrt(cs);
+      const sz = (0.34 + Math.random() * 0.34) * cs;
+      this.activateDebris(
+        p,
+        this.tmpDir.x * sp,
+        this.tmpDir.y * sp,
+        this.tmpDir.z * sp,
+        sz * 1.1,
+        sz * 0.6,
+        sz * 0.85,
+        1.0 + Math.random() * 0.75,
+        0.55,
+        -1,
+        i === 0,
+        1.0,
+      );
+    }
+    this.activateSmokeTrail(
+      p,
+      0x241e1c,
+      2.2 * cs,
+      7.4 * cs,
+      1.0 + Math.random() * 0.4,
+      0.78,
+      (Math.random() - 0.5) * 6,
+      2.5 + Math.random() * 3.0,
+      (Math.random() - 0.5) * 6,
+      1.1,
+      Math.random() < 0.5 ? 1 : 3,
+    );
   }
 
   private activateFlash(
@@ -2658,6 +3537,7 @@ export class VFXSystem {
     endHeight: number,
     lifetime: number,
     hdrGain = 2.7,
+    tiltRad = 0,
   ): void {
     let slot = this.anamorphicFlares[0];
     for (let i = 0; i < this.anamorphicFlares.length; i++) {
@@ -2683,6 +3563,7 @@ export class VFXSystem {
     slot.sprite.position.copy(pos);
     slot.sprite.scale.set(startWidth, startHeight, 1);
     slot.material.color.copy(slot.baseColor).multiplyScalar(hdrGain);
+    slot.material.rotation = tiltRad;
     slot.material.opacity = 1.0;
     slot.sprite.visible = true;
   }
@@ -2694,6 +3575,9 @@ export class VFXSystem {
     endScale: number,
     lifetime: number,
     baseOpacity: number,
+    velocity?: THREE.Vector3,
+    delay = 0,
+    coreTintHex = 0xffffff,
   ): void {
     let slot = this.fireballs[0];
     for (let i = 0; i < this.fireballs.length; i++) {
@@ -2707,18 +3591,23 @@ export class VFXSystem {
     }
 
     slot.active = true;
+    slot.delay = delay;
     slot.age = 0;
     slot.lifetime = lifetime;
     slot.startScale = startScale;
     slot.endScale = endScale;
     slot.baseOpacity = baseOpacity;
-    slot.velocity.set(
-      (Math.random() - 0.5) * 4.5,
-      (Math.random() - 0.5) * 4.5 + 1.0,
-      (Math.random() - 0.5) * 4.5,
-    );
+    if (velocity) {
+      slot.velocity.copy(velocity);
+    } else {
+      slot.velocity.set(
+        (Math.random() - 0.5) * 4.5,
+        (Math.random() - 0.5) * 4.5 + 1.0,
+        (Math.random() - 0.5) * 4.5,
+      );
+    }
     this.randomUnitVector(slot.spinAxis);
-    slot.spinSpeed = 0.25 + Math.random() * 0.55;
+    slot.spinSpeed = 0.25 + Math.random() * 0.65;
 
     slot.mesh.position.copy(pos);
     slot.mesh.rotation.set(
@@ -2728,10 +3617,11 @@ export class VFXSystem {
     );
     slot.mesh.scale.setScalar(startScale);
     slot.mesh.material.uniforms.uProgress.value = 0;
-    slot.mesh.material.uniforms.uSeed.value = Math.random() * 100;
+    slot.mesh.material.uniforms.uSeed.value = Math.random() * 1000;
     (slot.mesh.material.uniforms.uColor.value as THREE.Color).setHex(color);
+    (slot.mesh.material.uniforms.uCoreTint.value as THREE.Color).setHex(coreTintHex);
     slot.mesh.material.uniforms.uOpacity.value = baseOpacity;
-    slot.mesh.visible = true;
+    slot.mesh.visible = delay <= 0;
   }
 
   private activateShockwave(
@@ -2741,6 +3631,7 @@ export class VFXSystem {
     endScale: number,
     lifetime: number,
     baseOpacity: number,
+    sharpness = 0.0,
   ): void {
     let slot = this.shockwaves[0];
     for (let i = 0; i < this.shockwaves.length; i++) {
@@ -2760,17 +3651,18 @@ export class VFXSystem {
     slot.endScale = endScale;
     slot.baseOpacity = baseOpacity;
     slot.mesh.position.copy(pos);
-    // Slightly tilted horizontal blast plane so it reads vividly in 3D space
+    // Distinct random 3D tilted plane per shockwave so dual shockwaves visibly intersect in 3D space
     slot.mesh.rotation.set(
-      Math.PI * 0.5 + (Math.random() - 0.5) * 0.48,
-      (Math.random() - 0.5) * 0.48,
+      Math.PI * 0.5 + (Math.random() - 0.5) * 1.15,
+      (Math.random() - 0.5) * 1.15,
       Math.random() * Math.PI * 2,
     );
     slot.mesh.scale.setScalar(startScale);
     slot.mesh.material.uniforms.uProgress.value = 0;
-    slot.mesh.material.uniforms.uSeed.value = Math.random() * 100;
+    slot.mesh.material.uniforms.uSeed.value = Math.random() * 1000;
     (slot.mesh.material.uniforms.uColor.value as THREE.Color).setHex(color);
     slot.mesh.material.uniforms.uOpacity.value = baseOpacity;
+    slot.mesh.material.uniforms.uSharpness.value = sharpness;
     slot.mesh.visible = true;
   }
 
@@ -2811,7 +3703,8 @@ export class VFXSystem {
 
     const u = slot.mesh.material.uniforms;
     u.uProgress.value = 0;
-    u.uSeed.value = Math.random() * Math.PI * 2;
+    // Wide random seed guarantees unique crystalline fracture rays & plasma arc branches every impact
+    u.uSeed.value = Math.random() * 100.0;
     (u.uColor.value as THREE.Color).setHex(color);
     (u.uEdgeColor.value as THREE.Color).setHex(edgeColor);
     u.uIntensity.value = intensity;
@@ -2842,7 +3735,7 @@ export class VFXSystem {
     slot.endScale = endScale;
     slot.baseOpacity = baseOpacity;
     slot.velocity.set(vx, vy, vz);
-    slot.angularVelocity = (Math.random() - 0.5) * 1.4;
+    slot.angularVelocity = (Math.random() - 0.5) * 1.6;
     slot.drag = 0.85;
     slot.sprite.position.copy(pos);
     slot.sprite.scale.set(startScale, startScale, 1);
@@ -2863,9 +3756,15 @@ export class VFXSystem {
     vy: number,
     vz: number,
     drag = 0.9,
+    variantIndex = -1,
   ): void {
     const slot = this.smokeTrails[this.smokeTrailCursor];
     this.smokeTrailCursor = (this.smokeTrailCursor + 1) % MAX_SMOKE_TRAILS;
+
+    const texIdx = variantIndex >= 0 && variantIndex < this.smokeTextures.length
+      ? variantIndex
+      : Math.floor(Math.random() * this.smokeTextures.length);
+    slot.material.map = this.smokeTextures[texIdx];
 
     slot.active = true;
     slot.age = 0;
@@ -2874,11 +3773,12 @@ export class VFXSystem {
     slot.endScale = endScale;
     slot.baseOpacity = baseOpacity;
     slot.velocity.set(vx, vy, vz);
-    slot.angularVelocity = (Math.random() - 0.5) * 1.15;
+    const spinSign = Math.random() < 0.5 ? -1 : 1;
+    slot.angularVelocity = spinSign * (0.35 + Math.random() * 1.15);
     slot.drag = drag;
     slot.sprite.position.copy(pos);
     slot.sprite.scale.set(startScale, startScale, 1);
-    slot.material.color.setHex(color);
+    slot.material.color.setHex(this.jitterColorHex(color, (Math.random() - 0.5) * 0.12, 0.06));
     slot.material.rotation = Math.random() * Math.PI * 2;
     slot.material.opacity = baseOpacity * 0.25;
     slot.sprite.visible = true;
@@ -2920,11 +3820,17 @@ export class VFXSystem {
     sz: number,
     lifetime: number,
     drag: number,
+    archetype = -1,
+    smokeTrailing = false,
+    initialHeat = 1.0,
   ): void {
-    const idx = this.debrisCursor;
-    this.debrisCursor = (this.debrisCursor + 1) % MAX_DEBRIS;
+    const typeIdx = archetype >= 0 && archetype < DEBRIS_TYPE_COUNT
+      ? archetype
+      : Math.floor(Math.random() * DEBRIS_TYPE_COUNT);
+    const idx = this.debrisCursors[typeIdx];
+    this.debrisCursors[typeIdx] = (idx + 1) % DEBRIS_PER_TYPE;
 
-    const db = this.debris[idx];
+    const db = this.debrisPools[typeIdx][idx];
     db.active = true;
     db.age = 0;
     db.lifetime = lifetime;
@@ -2932,9 +3838,13 @@ export class VFXSystem {
     db.velocity.set(vx, vy, vz);
     db.scale.set(sx, sy, sz);
     db.drag = drag;
+    db.initialHeat = initialHeat;
+    db.smokeTrailing = smokeTrailing;
+    db.smokeTimer = 0.01 + Math.random() * 0.03;
     this.randomUnitVector(db.spinAxis);
-    db.spinSpeed = 5.0 + Math.random() * 11.5;
+    db.spinSpeed = 4.5 + Math.random() * 12.5;
     db.quaternion.setFromAxisAngle(db.spinAxis, Math.random() * Math.PI * 2);
+    this.debrisHeatAttrs[typeIdx].setX(idx, initialHeat);
   }
 
   private activateHexShard(
@@ -2959,12 +3869,23 @@ export class VFXSystem {
     hs.scale = scale;
     hs.drag = drag;
     hs.baseColor.setHex(colorHex);
+    hs.crackleTimer = 0.06 + Math.random() * 0.24;
     this.randomUnitVector(hs.spinAxis);
-    hs.spinSpeed = 6.0 + Math.random() * 12.0;
+    hs.spinSpeed = 6.0 + Math.random() * 12.5;
     hs.quaternion.setFromAxisAngle(hs.spinAxis, Math.random() * Math.PI * 2);
   }
 
   // ─── Math & Procedural Asset Builders ───
+
+  private jitterColorHex(baseHex: number, tempShift: number, lumJitter = 0.06): number {
+    this.tmpColor.setHex(baseHex);
+    const lum = 1 + (Math.random() - 0.5) * 2 * lumJitter;
+    const r = Math.min(1, Math.max(0, (this.tmpColor.r + tempShift * 0.55) * lum));
+    const g = Math.min(1, Math.max(0, (this.tmpColor.g + tempShift * 0.14) * lum));
+    const b = Math.min(1, Math.max(0, (this.tmpColor.b - tempShift * 0.55) * lum));
+    this.tmpColor.setRGB(r, g, b);
+    return this.tmpColor.getHex();
+  }
 
   private randomUnitVector(target: THREE.Vector3): THREE.Vector3 {
     const u = Math.random();
@@ -3000,16 +3921,13 @@ export class VFXSystem {
   }
 
   /**
-   * Builds a jagged faceted angular armor-plate BufferGeometry whose flat faces map to the
-   * center of the molten-edge emissive map (dark charred gunmetal) and sheared bevel perimeter
-   * maps to the outer rim (glowing molten orange-amber!).
+   * Debris Archetype 0: Bent/torn curved fuselage armor plate with sheared molten-cut perimeter bevels.
    */
-  private createDebrisShardGeometry(): THREE.BufferGeometry {
-    const sides = 6;
-    const radii = [1.08, 0.74, 1.15, 0.68, 0.96, 0.82];
-    const angleJitter = [0.0, 0.14, -0.11, 0.18, -0.09, 0.12];
-    const topY = [0.13, 0.09, 0.11, 0.08, 0.14, 0.1];
-    const botY = [-0.11, -0.14, -0.09, -0.12, -0.08, -0.13];
+  private createArmorPlateDebrisGeometry(): THREE.BufferGeometry {
+    const sides = 7;
+    const radii = [1.14, 0.78, 1.22, 0.72, 1.04, 0.85, 0.96];
+    const angleJitter = [0.0, 0.13, -0.10, 0.16, -0.08, 0.11, -0.06];
+    const thickness = [0.11, 0.08, 0.10, 0.07, 0.12, 0.09, 0.10];
 
     const topRing: [number, number, number][] = [];
     const botRing: [number, number, number][] = [];
@@ -3019,15 +3937,16 @@ export class VFXSystem {
       const a = (i / sides) * Math.PI * 2 + angleJitter[i];
       const r = radii[i];
       const x = Math.cos(a) * r;
-      const z = Math.sin(a) * r * 0.78;
-      topRing.push([x, topY[i], z]);
-      botRing.push([x * 0.92, botY[i], z * 0.92]);
+      const z = Math.sin(a) * r * 0.82;
+      // Curved fuselage bend + twisted torn lip along one edge
+      const bendY = 0.24 * (x * x - 0.36) + 0.11 * x * z + (i === 2 ? 0.16 : 0);
+      topRing.push([x, bendY + thickness[i], z]);
+      botRing.push([x * 0.93, bendY - thickness[i], z * 0.93]);
       rimUv.push([0.5 + 0.48 * Math.cos(a), 0.5 + 0.48 * Math.sin(a)]);
     }
 
     const positions: number[] = [];
     const uvs: number[] = [];
-
     const pushTri = (
       a: [number, number, number],
       b: [number, number, number],
@@ -3040,17 +3959,14 @@ export class VFXSystem {
       uvs.push(ua[0], ua[1], ub[0], ub[1], uc[0], uc[1]);
     };
 
-    const topCenter: [number, number, number] = [0.04, 0.16, -0.03];
-    const botCenter: [number, number, number] = [-0.04, -0.15, 0.03];
+    const topCenter: [number, number, number] = [0.02, -0.04, -0.02];
+    const botCenter: [number, number, number] = [-0.02, -0.22, 0.02];
     const centerUv: [number, number] = [0.5, 0.5];
 
     for (let i = 0; i < sides; i++) {
       const next = (i + 1) % sides;
-      // Top armor plate facet
       pushTri(topCenter, topRing[next], topRing[i], centerUv, rimUv[next], rimUv[i]);
-      // Bottom armor plate facet
       pushTri(botCenter, botRing[i], botRing[next], centerUv, rimUv[i], rimUv[next]);
-      // Molten sheared side bevel facets (UVs live right on the hot emissive border)
       pushTri(topRing[i], topRing[next], botRing[i], rimUv[i], rimUv[next], rimUv[i]);
       pushTri(topRing[next], botRing[next], botRing[i], rimUv[next], rimUv[next], rimUv[i]);
     }
@@ -3062,6 +3978,149 @@ export class VFXSystem {
     return geo;
   }
 
+  /**
+   * Debris Archetype 1: Jagged snapped structural wing-spar beam with glowing fractured ends.
+   */
+  private createWingSparDebrisGeometry(): THREE.BufferGeometry {
+    // 6-vertex flanged I-beam-like cross-section extruded along X with jagged diagonal snapped ends
+    const ringProfile: ReadonlyArray<[number, number, number]> = [
+      // [y, z, xSnapBias]
+      [0.24, 0.28, 0.14],
+      [0.24, -0.28, -0.08],
+      [0.04, -0.14, -0.20],
+      [-0.24, -0.28, 0.06],
+      [-0.24, 0.28, -0.12],
+      [-0.04, 0.14, 0.18],
+    ];
+    const n = ringProfile.length;
+    const leftRing: [number, number, number][] = [];
+    const rightRing: [number, number, number][] = [];
+
+    for (let i = 0; i < n; i++) {
+      const [y, z, bias] = ringProfile[i];
+      leftRing.push([-1.18 + bias * 0.9, y, z]);
+      rightRing.push([1.18 - bias * 1.05, y * 0.92, z * 0.94]);
+    }
+
+    const positions: number[] = [];
+    const uvs: number[] = [];
+    const pushTri = (
+      a: [number, number, number],
+      b: [number, number, number],
+      c: [number, number, number],
+      ua: [number, number],
+      ub: [number, number],
+      uc: [number, number],
+    ): void => {
+      positions.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+      uvs.push(ua[0], ua[1], ub[0], ub[1], uc[0], uc[1]);
+    };
+
+    const coolUv: [number, number] = [0.5, 0.5];
+    const hotUvA: [number, number] = [0.97, 0.5];
+    const hotUvB: [number, number] = [0.03, 0.5];
+
+    // Mid-span split ring so the middle of the beam stays dark charred metal while snapped ends glow hot!
+    const midRing: [number, number, number][] = [];
+    for (let i = 0; i < n; i++) {
+      const [y, z] = ringProfile[i];
+      midRing.push([0, y * 0.96, z * 0.96]);
+    }
+
+    const leftCapCenter: [number, number, number] = [-1.24, 0.02, -0.02];
+    const rightCapCenter: [number, number, number] = [1.22, -0.02, 0.03];
+
+    for (let i = 0; i < n; i++) {
+      const next = (i + 1) % n;
+      // Left half -> mid (hot snapped left end cooling toward cool center)
+      pushTri(leftRing[i], midRing[i], midRing[next], hotUvB, coolUv, coolUv);
+      pushTri(leftRing[i], midRing[next], leftRing[next], hotUvB, coolUv, hotUvB);
+      // Mid -> right half (cool center heating toward hot snapped right end)
+      pushTri(midRing[i], rightRing[i], rightRing[next], coolUv, hotUvA, hotUvA);
+      pushTri(midRing[i], rightRing[next], midRing[next], coolUv, hotUvA, coolUv);
+      // Jagged snapped end caps (molten hot)
+      pushTri(leftCapCenter, leftRing[next], leftRing[i], hotUvB, hotUvB, hotUvB);
+      pushTri(rightCapCenter, rightRing[i], rightRing[next], hotUvA, hotUvA, hotUvA);
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  /**
+   * Debris Archetype 2: Chunky faceted mechanical reactor/engine block with glowing torn fracture faces.
+   */
+  private createReactorBlockDebrisGeometry(): THREE.BufferGeometry {
+    const sides = 6;
+    const topRing: [number, number, number][] = [];
+    const midRing: [number, number, number][] = [];
+    const botRing: [number, number, number][] = [];
+    const radii = [0.76, 0.62, 0.82, 0.58, 0.74, 0.68];
+
+    for (let i = 0; i < sides; i++) {
+      const a = (i / sides) * Math.PI * 2 + (i % 2 === 0 ? 0.09 : -0.08);
+      const r = radii[i];
+      const cx = Math.cos(a);
+      const cz = Math.sin(a);
+      topRing.push([cx * r * 0.72, 0.52 + (i === 1 ? -0.14 : 0.05), cz * r * 0.72]);
+      midRing.push([cx * r * 1.05, (i % 2 === 0 ? 0.08 : -0.06), cz * r * 1.05]);
+      botRing.push([cx * r * 0.78, -0.54 + (i === 4 ? 0.16 : -0.04), cz * r * 0.78]);
+    }
+
+    const positions: number[] = [];
+    const uvs: number[] = [];
+    const pushTri = (
+      a: [number, number, number],
+      b: [number, number, number],
+      c: [number, number, number],
+      ua: [number, number],
+      ub: [number, number],
+      uc: [number, number],
+    ): void => {
+      positions.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+      uvs.push(ua[0], ua[1], ub[0], ub[1], uc[0], uc[1]);
+    };
+
+    const coolUv: [number, number] = [0.5, 0.5];
+    const warmUv: [number, number] = [0.82, 0.5];
+    const hotUv: [number, number] = [0.98, 0.5];
+
+    const topCenter: [number, number, number] = [0.05, 0.62, -0.04];
+    const botCenter: [number, number, number] = [-0.06, -0.60, 0.05];
+
+    for (let i = 0; i < sides; i++) {
+      const next = (i + 1) % sides;
+      // Two adjacent faces act as sheared glowing molten fracture planes; remaining faces are dark armor casing
+      const isFractureFace = i === 1 || i === 4;
+      const sideUvA = isFractureFace ? hotUv : coolUv;
+      const sideUvB = isFractureFace ? hotUv : warmUv;
+
+      // Top chamfered cap
+      pushTri(topCenter, topRing[next], topRing[i], coolUv, sideUvB, sideUvA);
+      // Upper chamfered mechanical belt
+      pushTri(topRing[i], topRing[next], midRing[i], sideUvA, sideUvB, sideUvA);
+      pushTri(topRing[next], midRing[next], midRing[i], sideUvB, sideUvB, sideUvA);
+      // Lower chamfered mechanical belt
+      pushTri(midRing[i], midRing[next], botRing[i], sideUvA, sideUvB, sideUvA);
+      pushTri(midRing[next], botRing[next], botRing[i], sideUvB, sideUvB, sideUvA);
+      // Bottom cap
+      pushTri(botCenter, botRing[i], botRing[next], coolUv, sideUvA, sideUvB);
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  /**
+   * High-contrast radial molten-edge emissive mask driven by the per-instance blackbody cooling ramp
+   * (dark charred interior -> blazing white-orange -> cherry-red -> cooled gunmetal on sheared rims).
+   */
   private createMoltenEdgeEmissiveTexture(): THREE.Texture {
     const size = 64;
     const canvas = document.createElement('canvas');
@@ -3070,13 +4129,12 @@ export class VFXSystem {
     const ctx = canvas.getContext('2d');
     if (ctx) {
       const half = size * 0.5;
-      // Dark charred gunmetal center transitioning into hot glowing sheared molten edges
       const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
-      grad.addColorStop(0.0, 'rgb(12, 4, 2)');
-      grad.addColorStop(0.46, 'rgb(32, 10, 3)');
-      grad.addColorStop(0.68, 'rgb(210, 82, 16)');
-      grad.addColorStop(0.86, 'rgb(255, 198, 102)');
-      grad.addColorStop(1.0, 'rgb(255, 245, 190)');
+      grad.addColorStop(0.0, 'rgb(4, 4, 4)');
+      grad.addColorStop(0.48, 'rgb(16, 14, 12)');
+      grad.addColorStop(0.68, 'rgb(145, 138, 130)');
+      grad.addColorStop(0.84, 'rgb(238, 234, 228)');
+      grad.addColorStop(1.0, 'rgb(255, 255, 255)');
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, size, size);
     }
@@ -3107,10 +4165,47 @@ export class VFXSystem {
   }
 
   /**
-   * 128x128 Painterly Multi-Lobe Cauliflower Smoke Puff with sculpted sunlit volume & feathered rim.
+   * 4-Variant High-Res (256x256) Procedural Smoke & Fire Cloud Texture Suite:
+   *   0: Dense billowing cauliflower rocket/explosion smoke with directional warm/cool lighting
+   *   1: Wispy ragged wind-torn oil-soot curl (Dunkirk burning planes & hero wreckage trails)
+   *   2: Turbulent swirling vortex plume puff
+   *   3: Sparse hot-core ember-smoke puff
    */
-  private createSmokePuffTexture(): THREE.Texture {
-    const size = 128;
+  private createSmokeTextureSuite(): THREE.Texture[] {
+    return [
+      this.createCauliflowerSmokeTexture(),
+      this.createOilSootCurlTexture(),
+      this.createVortexPlumeTexture(),
+      this.createEmberSmokeTexture(),
+    ];
+  }
+
+  private createSeededRandom(seed: number): () => number {
+    let s = seed >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  private applySmokeVignette(ctx: CanvasRenderingContext2D, size: number): void {
+    const half = size * 0.5;
+    ctx.globalCompositeOperation = 'destination-in';
+    const mask = ctx.createRadialGradient(half, half, size * 0.14, half, half, half);
+    mask.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+    mask.addColorStop(0.66, 'rgba(255, 255, 255, 0.94)');
+    mask.addColorStop(0.89, 'rgba(255, 255, 255, 0.30)');
+    mask.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+    ctx.fillStyle = mask;
+    ctx.fillRect(0, 0, size, size);
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  /** Variant 0 (256x256): Dense billowing cauliflower smoke with directional warm/cool lighting gradient. */
+  private createCauliflowerSmokeTexture(): THREE.Texture {
+    const size = 256;
     const canvas = document.createElement('canvas');
     canvas.width = size;
     canvas.height = size;
@@ -3118,35 +4213,200 @@ export class VFXSystem {
     if (ctx) {
       ctx.clearRect(0, 0, size, size);
       const half = size * 0.5;
+      const rand = this.createSeededRandom(104729);
 
-      // Deterministic multi-lobe cauliflower cloud silhouette (top-left lit, bottom-right shaded)
-      const lobes: ReadonlyArray<[number, number, number, number, number]> = [
-        // [dx, dy, radius, brightness (0..255), alpha]
-        [0, 2, 34, 215, 0.72],
-        [-16, -12, 26, 252, 0.72],
-        [15, -14, 25, 248, 0.68],
-        [-22, 6, 24, 224, 0.66],
-        [21, 8, 25, 206, 0.65],
-        [-6, -22, 23, 255, 0.66],
-        [6, 21, 24, 188, 0.64],
-        [-14, 19, 21, 195, 0.58],
-        [18, -2, 22, 230, 0.62],
-        [-25, -4, 18, 236, 0.52],
-        [12, 18, 19, 186, 0.52],
-        [-2, -4, 29, 246, 0.74],
-      ];
+      // Base shadowed cumulus belly + 38 multi-scale billowing cauliflower sub-lobes
+      for (let i = 0; i < 40; i++) {
+        const layer = i < 10 ? 0 : i < 26 ? 1 : 2;
+        const ang = rand() * Math.PI * 2;
+        const dist = layer === 0
+          ? rand() * 34
+          : layer === 1
+            ? 24 + rand() * 44
+            : 40 + rand() * 48;
+        const dx = Math.cos(ang) * dist;
+        const dy = Math.sin(ang) * dist;
+        const r = layer === 0
+          ? 44 + rand() * 24
+          : layer === 1
+            ? 28 + rand() * 20
+            : 16 + rand() * 16;
 
-      for (let i = 0; i < lobes.length; i++) {
-        const [dx, dy, r, lum, a] = lobes[i];
+        // Directional top-left sunlit warm crest vs bottom-right cool slate shadow
+        const lightFactor = Math.max(0, Math.min(1, 0.56 - (dx * 0.0046 + dy * 0.0052)));
+        const rHi = Math.round(168 + 87 * lightFactor);
+        const gHi = Math.round(170 + 82 * lightFactor);
+        const bHi = Math.round(178 + 64 * lightFactor);
+        const rLo = Math.round(112 + 48 * lightFactor);
+        const gLo = Math.round(118 + 46 * lightFactor);
+        const bLo = Math.round(134 + 38 * lightFactor);
+        const alpha = layer === 0 ? 0.58 : layer === 1 ? 0.52 : 0.42;
+
         const cx = half + dx;
         const cy = half + dy;
-        const g = ctx.createRadialGradient(cx - r * 0.18, cy - r * 0.18, r * 0.08, cx, cy, r);
-        const hi = Math.min(255, lum + 12);
-        const mid = Math.max(140, lum - 14);
-        const lo = Math.max(110, lum - 34);
-        g.addColorStop(0.0, `rgba(${hi}, ${Math.min(255, hi - 2)}, ${Math.max(0, hi - 8)}, ${a})`);
-        g.addColorStop(0.45, `rgba(${mid}, ${Math.max(0, mid - 3)}, ${Math.max(0, mid - 9)}, ${a * 0.76})`);
-        g.addColorStop(0.78, `rgba(${lo}, ${Math.max(0, lo - 3)}, ${Math.max(0, lo - 8)}, ${a * 0.28})`);
+        const g = ctx.createRadialGradient(cx - r * 0.22, cy - r * 0.22, r * 0.06, cx, cy, r);
+        g.addColorStop(0.0, `rgba(${rHi}, ${gHi}, ${bHi}, ${alpha})`);
+        g.addColorStop(0.48, `rgba(${Math.round((rHi + rLo) * 0.5)}, ${Math.round((gHi + gLo) * 0.5)}, ${Math.round((bHi + bLo) * 0.5)}, ${alpha * 0.72})`);
+        g.addColorStop(0.82, `rgba(${rLo}, ${gLo}, ${bLo}, ${alpha * 0.22})`);
+        g.addColorStop(1.0, `rgba(${rLo}, ${gLo}, ${bLo}, 0.0)`);
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      this.applySmokeVignette(ctx, size);
+    }
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.needsUpdate = true;
+    return texture;
+  }
+
+  /** Variant 1 (256x256): Wispy ragged wind-torn oil-soot curl for burning planes & hero debris trails. */
+  private createOilSootCurlTexture(): THREE.Texture {
+    const size = 256;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, size, size);
+      const half = size * 0.5;
+      const rand = this.createSeededRandom(229183);
+
+      // S-curved wind-sheared oil-soot spine with frayed trailing wisps
+      for (let i = 0; i < 44; i++) {
+        const t = i / 43;
+        const spineX = (t - 0.5) * 142 + Math.sin(t * Math.PI * 2.2) * 20;
+        const spineY = Math.sin(t * Math.PI * 1.85 - 0.6) * 44 + (rand() - 0.5) * 26;
+        const stretchX = 20 + rand() * 34;
+        const stretchY = 9 + rand() * 18;
+        const rot = Math.atan2(Math.cos(t * Math.PI * 1.85 - 0.6) * 44, 70) + (rand() - 0.5) * 0.65;
+
+        const crest = Math.max(0, Math.min(1, 0.52 - spineY * 0.0055));
+        const hi = Math.round(152 + 86 * crest);
+        const lo = Math.round(98 + 44 * crest);
+        const alpha = (0.34 + 0.34 * Math.sin(t * Math.PI)) * (0.65 + rand() * 0.35);
+
+        ctx.save();
+        ctx.translate(half + spineX, half + spineY);
+        ctx.rotate(rot);
+        ctx.scale(1.0, stretchY / stretchX);
+        const g = ctx.createRadialGradient(-stretchX * 0.15, -stretchX * 0.15, stretchX * 0.05, 0, 0, stretchX);
+        g.addColorStop(0.0, `rgba(${hi}, ${hi - 4}, ${hi - 8}, ${alpha})`);
+        g.addColorStop(0.55, `rgba(${lo + 20}, ${lo + 16}, ${lo + 14}, ${alpha * 0.58})`);
+        g.addColorStop(1.0, `rgba(${lo}, ${lo}, ${lo + 4}, 0.0)`);
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, stretchX, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Frayed torn peripheral oil-soot tatters
+      for (let i = 0; i < 18; i++) {
+        const ang = rand() * Math.PI * 2;
+        const dist = 42 + rand() * 48;
+        const r = 10 + rand() * 18;
+        const cx = half + Math.cos(ang) * dist;
+        const cy = half + Math.sin(ang) * dist;
+        const lum = Math.round(155 + rand() * 75);
+        const g = ctx.createRadialGradient(cx, cy, r * 0.08, cx, cy, r);
+        g.addColorStop(0.0, `rgba(${lum}, ${lum - 3}, ${lum - 6}, 0.28)`);
+        g.addColorStop(1.0, `rgba(${lum}, ${lum}, ${lum}, 0.0)`);
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      this.applySmokeVignette(ctx, size);
+    }
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.needsUpdate = true;
+    return texture;
+  }
+
+  /** Variant 2 (256x256): Turbulent swirling vortex plume puff with 3 logarithmic spiral arms. */
+  private createVortexPlumeTexture(): THREE.Texture {
+    const size = 256;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, size, size);
+      const half = size * 0.5;
+      const rand = this.createSeededRandom(371849);
+      const eyeX = half - 6;
+      const eyeY = half + 4;
+
+      // 3 turbulent logarithmic spiral arms wrapping around the vortex core
+      for (let arm = 0; arm < 3; arm++) {
+        const baseAngle = (arm / 3) * Math.PI * 2;
+        for (let step = 0; step < 16; step++) {
+          const t = step / 15;
+          const theta = baseAngle + t * Math.PI * 1.95;
+          const dist = 10 + Math.pow(t, 0.88) * 76;
+          const px = eyeX + Math.cos(theta) * dist + (rand() - 0.5) * 10;
+          const py = eyeY + Math.sin(theta) * dist + (rand() - 0.5) * 10;
+          const r = (18 + (1 - t * 0.35) * 24) * (0.82 + rand() * 0.36);
+
+          const sun = Math.max(0, Math.min(1, 0.54 - ((px - half) * 0.0042 + (py - half) * 0.0048)));
+          const hi = Math.round(166 + 86 * sun);
+          const lo = Math.round(116 + 44 * sun);
+          const alpha = (0.50 - t * 0.20) * (0.8 + rand() * 0.25);
+
+          ctx.save();
+          ctx.translate(px, py);
+          ctx.rotate(theta + Math.PI * 0.5);
+          ctx.scale(1.35, 0.72);
+          const g = ctx.createRadialGradient(-r * 0.16, -r * 0.16, r * 0.06, 0, 0, r);
+          g.addColorStop(0.0, `rgba(${hi}, ${hi - 2}, ${Math.min(255, hi + 4)}, ${alpha})`);
+          g.addColorStop(0.55, `rgba(${Math.round((hi + lo) * 0.5)}, ${Math.round((hi + lo) * 0.5)}, ${Math.round((hi + lo) * 0.5 + 4)}, ${alpha * 0.65})`);
+          g.addColorStop(1.0, `rgba(${lo}, ${lo}, ${lo + 8}, 0.0)`);
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(0, 0, r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      this.applySmokeVignette(ctx, size);
+    }
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.needsUpdate = true;
+    return texture;
+  }
+
+  /** Variant 3 (256x256): Sparse hot-core ember-smoke puff with convective center & glowing cinder motes. */
+  private createEmberSmokeTexture(): THREE.Texture {
+    const size = 256;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, size, size);
+      const half = size * 0.5;
+      const rand = this.createSeededRandom(519307);
+
+      // Ragged billowing outer ash ring leaving a semi-open hot convective interior
+      for (let i = 0; i < 30; i++) {
+        const ang = (i / 30) * Math.PI * 2 + (rand() - 0.5) * 0.35;
+        const dist = 26 + rand() * 54;
+        const cx = half + Math.cos(ang) * dist;
+        const cy = half + Math.sin(ang) * dist;
+        const r = 18 + rand() * 28;
+        const sun = Math.max(0, Math.min(1, 0.52 - ((cx - half) * 0.004 + (cy - half) * 0.004)));
+        const hi = Math.round(158 + 82 * sun);
+        const lo = Math.round(108 + 38 * sun);
+        const alpha = 0.34 + rand() * 0.24;
+
+        const g = ctx.createRadialGradient(cx - r * 0.15, cy - r * 0.15, r * 0.08, cx, cy, r);
+        g.addColorStop(0.0, `rgba(${hi}, ${hi - 6}, ${hi - 14}, ${alpha})`);
+        g.addColorStop(0.62, `rgba(${lo + 14}, ${lo + 10}, ${lo + 6}, ${alpha * 0.52})`);
         g.addColorStop(1.0, `rgba(${lo}, ${lo}, ${lo}, 0.0)`);
         ctx.fillStyle = g;
         ctx.beginPath();
@@ -3154,16 +4414,34 @@ export class VFXSystem {
         ctx.fill();
       }
 
-      // Soft radial vignette mask to guarantee zero canvas-edge clipping when rotated
-      ctx.globalCompositeOperation = 'destination-in';
-      const mask = ctx.createRadialGradient(half, half, size * 0.14, half, half, half);
-      mask.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
-      mask.addColorStop(0.68, 'rgba(255, 255, 255, 0.94)');
-      mask.addColorStop(0.9, 'rgba(255, 255, 255, 0.32)');
-      mask.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
-      ctx.fillStyle = mask;
-      ctx.fillRect(0, 0, size, size);
-      ctx.globalCompositeOperation = 'source-over';
+      // Subtle warm convective core glow pocket
+      const coreGrad = ctx.createRadialGradient(half, half, 4, half, half, 56);
+      coreGrad.addColorStop(0.0, 'rgba(255, 224, 178, 0.52)');
+      coreGrad.addColorStop(0.48, 'rgba(220, 176, 138, 0.26)');
+      coreGrad.addColorStop(1.0, 'rgba(180, 140, 118, 0.0)');
+      ctx.fillStyle = coreGrad;
+      ctx.beginPath();
+      ctx.arc(half, half, 56, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Embedded hot glowing cinder / ember speckles inside the turbulent ash cloud
+      for (let i = 0; i < 24; i++) {
+        const ang = rand() * Math.PI * 2;
+        const dist = 6 + rand() * 68;
+        const ex = half + Math.cos(ang) * dist;
+        const ey = half + Math.sin(ang) * dist;
+        const er = 1.6 + rand() * 3.2;
+        const eg = ctx.createRadialGradient(ex, ey, 0, ex, ey, er);
+        eg.addColorStop(0.0, 'rgba(255, 245, 210, 0.92)');
+        eg.addColorStop(0.55, 'rgba(255, 196, 118, 0.45)');
+        eg.addColorStop(1.0, 'rgba(255, 150, 70, 0.0)');
+        ctx.fillStyle = eg;
+        ctx.beginPath();
+        ctx.arc(ex, ey, er, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      this.applySmokeVignette(ctx, size);
     }
     const texture = new THREE.CanvasTexture(canvas);
     texture.needsUpdate = true;

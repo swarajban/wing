@@ -9,7 +9,9 @@ export type HapticEvent =
   | 'shieldBreak'
   | 'playerHit'
   | 'maneuver'
-  | 'kill';
+  | 'kill'
+  | 'rwrAlarm'
+  | 'evade';
 
 const VIBRATE_PATTERNS: Record<HapticEvent, number | number[]> = {
   tap: 8,
@@ -23,13 +25,16 @@ const VIBRATE_PATTERNS: Record<HapticEvent, number | number[]> = {
   playerHit: [18, 16, 22],
   maneuver: 14,
   kill: [28, 22, 46],
+  rwrAlarm: [18, 35, 18],
+  evade: [26, 20, 38],
 };
 
 /**
  * Lightweight cross-platform mobile haptics:
  * - Android / standard browsers: uses navigator.vibrate() with tuned impulse patterns.
- * - iOS 17.4+ Safari & installed Home Screen PWAs: triggers native Taptic Engine micro-clicks
- *   via a hidden <input type="checkbox" switch> toggled synchronously during user touch gestures.
+ * - iOS 17.4+ / iOS 18+ Safari & installed Home Screen PWAs: triggers native Taptic Engine micro-clicks
+ *   via an in-viewport <input id="wing-ios-haptic" type="checkbox" switch> + sibling <label for="wing-ios-haptic">
+ *   toggled synchronously during user touch gestures.
  */
 export class HapticsEngine {
   private enabled = true;
@@ -63,7 +68,12 @@ export class HapticsEngine {
     const now = performance.now();
     // Gentle throttle for rapid-fire lasers so vibration feels crisp, never muddy
     const minInterval = event === 'laser' ? 75 : event === 'hit' ? 55 : 22;
-    if (now - this.lastFireTime < minInterval && event !== 'lockAcquired' && event !== 'kill') {
+    if (
+      now - this.lastFireTime < minInterval &&
+      event !== 'lockAcquired' &&
+      event !== 'kill' &&
+      event !== 'evade'
+    ) {
       return;
     }
     this.lastFireTime = now;
@@ -82,7 +92,7 @@ export class HapticsEngine {
     }
   }
 
-  /** Call synchronously inside touch pointerdown/pointerup for crisp iOS Taptic Engine feedback. */
+  /** Call synchronously inside touchstart/touchend & pointerdown/pointerup for crisp iOS Taptic Engine feedback. */
   public gestureTap(): void {
     if (!this.enabled) return;
     if (this.canVibrate) {
@@ -99,24 +109,49 @@ export class HapticsEngine {
   }
 
   private mountIOSTapticBridge(): void {
-    if (this.iosSwitchLabel) return;
-    const label = document.createElement('label');
-    label.setAttribute('aria-hidden', 'true');
-    label.style.position = 'fixed';
-    label.style.left = '-9999px';
-    label.style.top = '-9999px';
-    label.style.opacity = '0';
-    label.style.pointerEvents = 'none';
+    if (this.iosSwitchLabel || typeof document === 'undefined' || !document.body) return;
+
+    const existingInput = document.getElementById('wing-ios-haptic');
+    const existingLabel = document.querySelector<HTMLLabelElement>('label[for="wing-ios-haptic"]');
+    if (existingInput && existingLabel) {
+      this.iosSwitchLabel = existingLabel;
+      return;
+    }
+
+    // Must remain in-viewport (never display:none, visibility:hidden, or left:-9999px)
+    // so iOS WebKit's native UISwitch layout engine fires real Taptic Engine impulses.
+    const container = document.createElement('div');
+    container.setAttribute('aria-hidden', 'true');
+    container.style.position = 'fixed';
+    container.style.left = '0';
+    container.style.top = '0';
+    container.style.width = '1px';
+    container.style.height = '1px';
+    container.style.opacity = '0.001';
+    container.style.overflow = 'hidden';
+    container.style.zIndex = '-1';
 
     const input = document.createElement('input');
+    input.id = 'wing-ios-haptic';
     input.type = 'checkbox';
     input.setAttribute('switch', '');
-    label.appendChild(input);
-    document.body.appendChild(label);
+    input.tabIndex = -1;
+    input.setAttribute('aria-hidden', 'true');
+
+    const label = document.createElement('label');
+    label.htmlFor = 'wing-ios-haptic';
+    label.setAttribute('aria-hidden', 'true');
+
+    container.appendChild(input);
+    container.appendChild(label);
+    document.body.appendChild(container);
     this.iosSwitchLabel = label;
   }
 
   private triggerIOSTaptic(): void {
+    if (!this.iosSwitchLabel && typeof document !== 'undefined') {
+      this.mountIOSTapticBridge();
+    }
     if (!this.iosSwitchLabel) return;
     try {
       this.iosSwitchLabel.click();

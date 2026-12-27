@@ -6,7 +6,14 @@ export type { ShieldHitKind };
 
 export interface RaiderRig {
   group: THREE.Group;
-  update(dt: number, throttle: number, shieldFlash: number, time: number, shieldRatio?: number): void;
+  update(
+    dt: number,
+    throttle: number,
+    shieldFlash: number,
+    time: number,
+    shieldRatio?: number,
+    hullRatio?: number,
+  ): void;
   getMuzzleWorldPosition(): THREE.Vector3;
   triggerShieldHit(worldImpactDir?: THREE.Vector3, kind?: ShieldHitKind): void;
   triggerMuzzleFlash(): void;
@@ -15,7 +22,7 @@ export interface RaiderRig {
 interface SharedRaiderAssets {
   maps: ReturnType<typeof createHullPBRMaps>;
   normalMap: THREE.Texture | null;
-  muzzleFlashTex: THREE.CanvasTexture;
+  muzzleFlashTextures: THREE.CanvasTexture[];
   fuselageGeo: THREE.BufferGeometry;
   spineGeo: THREE.BufferGeometry;
   dorsalFinGeo: THREE.BufferGeometry;
@@ -690,12 +697,12 @@ function getSharedRaiderAssets(): SharedRaiderAssets {
     [fuselageGeo, spineGeo, wingRightGeo, wingLeftGeo, dorsalFinGeo, cockpitGeo],
     0.28,
   );
-  const muzzleFlashTex = createRaiderMuzzleStarTexture();
+  const muzzleFlashTextures = createRaiderMuzzleFlashTextures();
 
   cachedAssets = {
     maps,
     normalMap,
-    muzzleFlashTex,
+    muzzleFlashTextures,
     fuselageGeo,
     spineGeo,
     dorsalFinGeo,
@@ -724,74 +731,375 @@ function getSharedRaiderAssets(): SharedRaiderAssets {
   return cachedAssets;
 }
 
-/**
- * Creates a crisp 128x128 ILM-style crimson-white anamorphic plasma muzzle star texture
- * for the Raider's twin under-chin blasters.
- */
-function createRaiderMuzzleStarTexture(): THREE.CanvasTexture {
-  const size = 128;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
+interface RaiderBattleDamageUniforms {
+  uDamage: { value: number };
+  uDamageSeed: { value: number };
+  uTime: { value: number };
+}
 
+/**
+ * Injects real-time procedural 3D object-space battle damage into the VEX Raider's armorMat:
+ * - Each spawned Raider uses its own unique random uDamageSeed so every enemy scorches uniquely
+ * - uDamage > 0.22: charred carbon blast-scorch patches (#141214, higher roughness, low metalness)
+ * - uDamage > 0.45: glowing cherry-orange -> molten-amber laser-burn gashes & hot cracked armor seams
+ * - uDamage > 0.70: occasional erratic electric micro-spark flickers along damaged panel seams
+ */
+function applyRaiderBattleDamageShader(
+  mat: THREE.MeshStandardMaterial,
+  uniforms: RaiderBattleDamageUniforms,
+  cacheKey: string,
+): void {
+  mat.customProgramCacheKey = () => cacheKey;
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uDamage = uniforms.uDamage;
+    shader.uniforms.uDamageSeed = uniforms.uDamageSeed;
+    shader.uniforms.uTime = uniforms.uTime;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec3 vObjPos;
+        `,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        /* glsl */ `
+        #include <begin_vertex>
+        vObjPos = position;
+        `,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec3 vObjPos;
+        uniform float uDamage;
+        uniform float uDamageSeed;
+        uniform float uTime;
+
+        float rbd_hash31(vec3 p) {
+          p = fract(p * 0.1031);
+          p += dot(p, p.yzx + 33.33);
+          return fract((p.x + p.y) * p.z);
+        }
+
+        float rbd_noise3(vec3 p) {
+          vec3 i = floor(p);
+          vec3 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float n000 = rbd_hash31(i + vec3(0.0, 0.0, 0.0));
+          float n100 = rbd_hash31(i + vec3(1.0, 0.0, 0.0));
+          float n010 = rbd_hash31(i + vec3(0.0, 1.0, 0.0));
+          float n110 = rbd_hash31(i + vec3(1.0, 1.0, 0.0));
+          float n001 = rbd_hash31(i + vec3(0.0, 0.0, 1.0));
+          float n101 = rbd_hash31(i + vec3(1.0, 0.0, 1.0));
+          float n011 = rbd_hash31(i + vec3(0.0, 1.0, 1.0));
+          float n111 = rbd_hash31(i + vec3(1.0, 1.0, 1.0));
+          float nx00 = mix(n000, n100, f.x);
+          float nx10 = mix(n010, n110, f.x);
+          float nx01 = mix(n001, n101, f.x);
+          float nx11 = mix(n011, n111, f.x);
+          return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
+        }
+
+        float rbd_fbm3(vec3 p) {
+          float v = 0.0;
+          float a = 0.52;
+          for (int i = 0; i < 3; i++) {
+            v += a * rbd_noise3(p);
+            p = p * 2.09 + vec3(13.1, 7.7, 19.3);
+            a *= 0.48;
+          }
+          return v;
+        }
+        `,
+      )
+      .replace(
+        '#include <color_fragment>',
+        /* glsl */ `
+        #include <color_fragment>
+        float rbdCharMask = 0.0;
+        vec3 rbdDamageEmissive = vec3(0.0);
+        if (uDamage > 0.22) {
+          vec3 seedOff = vec3(uDamageSeed * 1.43, uDamageSeed * 2.71, uDamageSeed * 0.89);
+          vec3 scorchP = vObjPos * vec3(0.68, 0.82, 0.54) + seedOff;
+          float baseField = rbd_fbm3(scorchP);
+          vec3 gashP = vObjPos * vec3(1.42, 1.55, 0.72) + seedOff * 1.65 + vec3(baseField * 1.25);
+          float gashField = 1.0 - abs(rbd_noise3(gashP) * 2.0 - 1.0);
+          float gashRidge = pow(clamp(gashField, 0.0, 1.0), 4.0);
+
+          float dmgChar = smoothstep(0.22, 0.95, uDamage);
+          float threshold = mix(0.73, 0.33, dmgChar);
+          float patchMask = smoothstep(threshold, threshold + 0.16, baseField + gashRidge * 0.18);
+          float sootHalo = smoothstep(threshold - 0.14, threshold + 0.06, baseField) * 0.55;
+          float charGain = smoothstep(0.22, 0.38, uDamage);
+          rbdCharMask = clamp(max(patchMask, sootHalo) * charGain, 0.0, 1.0);
+
+          // Charred carbon blast-scorch (#141214 in linear space)
+          vec3 charCarbon = vec3(0.008, 0.007, 0.0085);
+          vec3 ashRim = vec3(0.026, 0.020, 0.020);
+          diffuseColor.rgb = mix(diffuseColor.rgb, ashRim, sootHalo * charGain * 0.65);
+          diffuseColor.rgb = mix(diffuseColor.rgb, charCarbon, patchMask * charGain * 0.92);
+
+          // Below 55% hull (uDamage > 0.45): glowing cherry-orange -> molten-amber laser-burn gashes & hot cracked seams
+          if (uDamage > 0.45) {
+            float moltenLvl = smoothstep(0.45, 0.95, uDamage);
+            float rimBand = smoothstep(threshold - 0.035, threshold + 0.045, baseField)
+                          * (1.0 - smoothstep(threshold + 0.045, threshold + 0.14, baseField));
+            float crackNoise = 1.0 - abs(rbd_noise3(vObjPos * 3.0 + seedOff * 2.1 + vec3(baseField * 1.55)) * 2.0 - 1.0);
+            float hotCrack = pow(clamp(crackNoise, 0.0, 1.0), 5.8) * (0.38 + 0.62 * patchMask);
+            float burnGash = (rimBand * 1.05 + hotCrack * 1.50 + gashRidge * patchMask * 0.90) * moltenLvl;
+
+            float heatPulse = 0.76 + 0.24 * sin(uTime * 4.1 + baseField * 10.5 + uDamageSeed);
+            float hotCore = clamp(hotCrack * 1.35 + gashRidge * 0.80 * moltenLvl, 0.0, 1.0);
+            vec3 cherryOrange = vec3(0.98, 0.14, 0.02);
+            vec3 moltenAmber = vec3(1.0, 0.56, 0.08);
+            vec3 whiteHotEdge = vec3(1.0, 0.92, 0.56);
+            vec3 emberCol = mix(cherryOrange, moltenAmber, clamp(burnGash * 1.15, 0.0, 1.0));
+            emberCol = mix(emberCol, whiteHotEdge, pow(hotCore, 2.1) * 0.78);
+
+            rbdDamageEmissive += emberCol * burnGash * heatPulse * (1.55 + moltenLvl * 1.45);
+          }
+
+          // Below 30% hull (uDamage > 0.70): occasional erratic electric micro-spark flickers along damaged panel seams
+          if (uDamage > 0.70) {
+            float critLvl = smoothstep(0.70, 0.98, uDamage);
+            vec3 sparkCell = floor(vObjPos * 2.4 + seedOff * 0.5);
+            float cellId = rbd_hash31(sparkCell);
+            float rate = 9.5 + cellId * 11.5;
+            float phase = uTime * rate + cellId * 41.0;
+            float timeBucket = floor(phase);
+            float fracPhase = fract(phase);
+            float strobe = step(0.85 - critLvl * 0.11, rbd_hash31(sparkCell + vec3(timeBucket * 0.17, timeBucket * 0.31, uDamageSeed * 0.1)));
+            float seamLine = pow(clamp(1.0 - abs(rbd_noise3(vObjPos * 5.6 + seedOff * 2.9 + vec3(0.0, uTime * 0.35, 0.0)) * 2.0 - 1.0), 0.0, 1.0), 8.2);
+            float localPulse = smoothstep(0.0, 0.14, fracPhase) * (1.0 - smoothstep(0.18, 0.58, fracPhase));
+            float sparkMask = seamLine * strobe * localPulse * (0.35 + 0.65 * rbdCharMask) * critLvl;
+            vec3 sparkCol = mix(vec3(1.0, 0.72, 0.28), vec3(0.75, 0.94, 1.0), step(0.45, cellId));
+            rbdDamageEmissive += sparkCol * sparkMask * 4.6;
+          }
+        }
+        `,
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        /* glsl */ `
+        #include <roughnessmap_fragment>
+        roughnessFactor = mix(roughnessFactor, 0.95, rbdCharMask);
+        `,
+      )
+      .replace(
+        '#include <metalnessmap_fragment>',
+        /* glsl */ `
+        #include <metalnessmap_fragment>
+        metalnessFactor = mix(metalnessFactor, 0.06, rbdCharMask);
+        `,
+      )
+      .replace(
+        '#include <emissivemap_fragment>',
+        /* glsl */ `
+        #include <emissivemap_fragment>
+        totalEmissiveRadiance += rbdDamageEmissive;
+        `,
+      );
+  };
+}
+
+/**
+ * Generates 3 distinct 128x128 crimson-orange optical blaster muzzle-flash textures
+ * for the VEX Raider's twin under-chin blasters so every salvo looks organic & unique:
+ * - Variant 0: Wide horizontal crimson-amber anamorphic flare + asymmetric 4-point cross star
+ * - Variant 1: Intense 6-ray fiery crimson-orange corona burst + concentric incandescent gold lens ring
+ * - Variant 2: Violent ragged twin-jet plasma spatter + tilted diagonal fiery diffraction spikes
+ */
+function createRaiderMuzzleFlashTextures(): THREE.CanvasTexture[] {
+  const size = 128;
   const cx = size * 0.5;
   const cy = size * 0.5;
-  ctx.clearRect(0, 0, size, size);
-  ctx.globalCompositeOperation = 'lighter';
 
-  const outerGlow = ctx.createRadialGradient(cx, cy, 0, cx, cy, size * 0.34);
-  outerGlow.addColorStop(0.0, 'rgba(255,255,255,1.0)');
-  outerGlow.addColorStop(0.18, 'rgba(255,205,175,0.92)');
-  outerGlow.addColorStop(0.44, 'rgba(255,54,32,0.38)');
-  outerGlow.addColorStop(1.0, 'rgba(180,10,16,0.0)');
-  ctx.fillStyle = outerGlow;
-  ctx.fillRect(0, 0, size, size);
+  const makeCanvas = (): [HTMLCanvasElement, CanvasRenderingContext2D] => {
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    ctx.clearRect(0, 0, size, size);
+    ctx.globalCompositeOperation = 'lighter';
+    return [canvas, ctx];
+  };
 
-  const drawSpike = (length: number, halfWidth: number, angleRad: number, colorMid: string, alphaCore = 1.0) => {
+  const toTexture = (canvas: HTMLCanvasElement): THREE.CanvasTexture => {
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  };
+
+  const drawSpike = (
+    ctx: CanvasRenderingContext2D,
+    lenNeg: number,
+    lenPos: number,
+    halfWidth: number,
+    angleRad: number,
+    colorMid: string,
+    alphaCore = 1.0,
+  ) => {
     ctx.save();
     ctx.translate(cx, cy);
     ctx.rotate(angleRad);
-    const grad = ctx.createLinearGradient(-length, 0, length, 0);
-    grad.addColorStop(0.0, 'rgba(255,36,24,0.0)');
-    grad.addColorStop(0.32, colorMid);
-    grad.addColorStop(0.5, `rgba(255,250,240,${alphaCore})`);
-    grad.addColorStop(0.68, colorMid);
-    grad.addColorStop(1.0, 'rgba(255,36,24,0.0)');
+    const grad = ctx.createLinearGradient(-lenNeg, 0, lenPos, 0);
+    grad.addColorStop(0.0, 'rgba(255,34,18,0.0)');
+    grad.addColorStop(0.30, colorMid);
+    grad.addColorStop(0.5, `rgba(255,250,238,${alphaCore})`);
+    grad.addColorStop(0.70, colorMid);
+    grad.addColorStop(1.0, 'rgba(255,34,18,0.0)');
     ctx.fillStyle = grad;
     ctx.beginPath();
-    ctx.moveTo(-length, 0);
+    ctx.moveTo(-lenNeg, 0);
     ctx.lineTo(0, -halfWidth);
-    ctx.lineTo(length, 0);
+    ctx.lineTo(lenPos, 0);
     ctx.lineTo(0, halfWidth);
     ctx.closePath();
     ctx.fill();
     ctx.restore();
   };
 
-  // Wide horizontal crimson-amber anamorphic flare
-  drawSpike(size * 0.49, 4.8, 0, 'rgba(255,58,34,0.62)', 0.96);
-  drawSpike(size * 0.47, 1.9, 0, 'rgba(255,220,190,0.95)', 1.0);
+  const drawCore = (ctx: CanvasRenderingContext2D, radius: number) => {
+    const core = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+    core.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+    core.addColorStop(0.45, 'rgba(255,232,198,0.96)');
+    core.addColorStop(1.0, 'rgba(255,68,28,0.0)');
+    ctx.fillStyle = core;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.fill();
+  };
 
-  // Vertical primary cross spike + crisp diagonal micro-rays
-  drawSpike(size * 0.36, 3.4, Math.PI * 0.5, 'rgba(255,85,48,0.52)', 0.92);
-  drawSpike(size * 0.32, 1.4, Math.PI * 0.5, 'rgba(255,232,210,0.94)', 1.0);
-  drawSpike(size * 0.23, 1.8, Math.PI * 0.25, 'rgba(255,115,64,0.55)', 0.85);
-  drawSpike(size * 0.23, 1.8, -Math.PI * 0.25, 'rgba(255,115,64,0.55)', 0.85);
+  // --- VARIANT 0: Wide horizontal crimson-amber anamorphic flare + asymmetric 4-point cross star ---
+  const [c0, ctx0] = makeCanvas();
+  {
+    const outerGlow = ctx0.createRadialGradient(cx, cy, 0, cx, cy, size * 0.34);
+    outerGlow.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+    outerGlow.addColorStop(0.18, 'rgba(255,205,170,0.94)');
+    outerGlow.addColorStop(0.44, 'rgba(255,54,28,0.42)');
+    outerGlow.addColorStop(1.0, 'rgba(180,10,16,0.0)');
+    ctx0.fillStyle = outerGlow;
+    ctx0.fillRect(0, 0, size, size);
 
-  const core = ctx.createRadialGradient(cx, cy, 0, cx, cy, size * 0.13);
-  core.addColorStop(0.0, 'rgba(255,255,255,1.0)');
-  core.addColorStop(0.45, 'rgba(255,230,205,0.95)');
-  core.addColorStop(1.0, 'rgba(255,70,35,0.0)');
-  ctx.fillStyle = core;
-  ctx.beginPath();
-  ctx.arc(cx, cy, size * 0.13, 0, Math.PI * 2);
-  ctx.fill();
+    drawSpike(ctx0, size * 0.49, size * 0.45, 5.0, 0, 'rgba(255,56,28,0.68)', 0.98);
+    drawSpike(ctx0, size * 0.47, size * 0.43, 1.9, 0, 'rgba(255,222,185,0.96)', 1.0);
+    drawSpike(ctx0, size * 0.38, size * 0.32, 3.5, Math.PI * 0.5 + 0.03, 'rgba(255,92,42,0.56)', 0.94);
+    drawSpike(ctx0, size * 0.34, size * 0.28, 1.4, Math.PI * 0.5 + 0.03, 'rgba(255,236,210,0.96)', 1.0);
+    drawSpike(ctx0, size * 0.22, size * 0.19, 1.7, Math.PI * 0.24, 'rgba(255,118,56,0.52)', 0.84);
+    drawSpike(ctx0, size * 0.18, size * 0.24, 1.7, -Math.PI * 0.26, 'rgba(255,118,56,0.52)', 0.84);
+    drawCore(ctx0, size * 0.13);
+  }
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
+  // --- VARIANT 1: Intense 6-ray fiery crimson-orange corona burst + concentric incandescent gold lens ring ---
+  const [c1, ctx1] = makeCanvas();
+  {
+    const corona = ctx1.createRadialGradient(cx, cy, 0, cx, cy, size * 0.38);
+    corona.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+    corona.addColorStop(0.22, 'rgba(255,214,158,0.92)');
+    corona.addColorStop(0.50, 'rgba(255,76,22,0.46)');
+    corona.addColorStop(1.0, 'rgba(170,14,10,0.0)');
+    ctx1.fillStyle = corona;
+    ctx1.fillRect(0, 0, size, size);
+
+    const ring = ctx1.createRadialGradient(cx, cy, size * 0.17, cx, cy, size * 0.34);
+    ring.addColorStop(0.0, 'rgba(255,160,60,0.0)');
+    ring.addColorStop(0.40, 'rgba(255,112,38,0.38)');
+    ring.addColorStop(0.55, 'rgba(255,224,140,0.55)');
+    ring.addColorStop(0.75, 'rgba(255,52,24,0.24)');
+    ring.addColorStop(1.0, 'rgba(180,10,10,0.0)');
+    ctx1.fillStyle = ring;
+    ctx1.beginPath();
+    ctx1.arc(cx, cy, size * 0.34, 0, Math.PI * 2);
+    ctx1.fill();
+
+    const angles = [0.05, Math.PI / 3 + 0.06, (2 * Math.PI) / 3 - 0.04];
+    const lens: Array<[number, number, number]> = [
+      [size * 0.45, size * 0.42, 3.4],
+      [size * 0.38, size * 0.35, 2.9],
+      [size * 0.36, size * 0.40, 2.9],
+    ];
+    for (let r = 0; r < 3; r++) {
+      const [ln, lp, hw] = lens[r];
+      drawSpike(ctx1, ln, lp, hw, angles[r], 'rgba(255,88,32,0.62)', 0.96);
+      drawSpike(ctx1, ln * 0.88, lp * 0.88, hw * 0.42, angles[r], 'rgba(255,232,182,0.95)', 1.0);
+    }
+    drawCore(ctx1, size * 0.145);
+  }
+
+  // --- VARIANT 2: Violent ragged twin-jet plasma spatter + tilted diagonal fiery diffraction spikes ---
+  const [c2, ctx2] = makeCanvas();
+  {
+    const burst = ctx2.createRadialGradient(cx, cy, 0, cx, cy, size * 0.35);
+    burst.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+    burst.addColorStop(0.20, 'rgba(255,196,152,0.95)');
+    burst.addColorStop(0.46, 'rgba(255,44,24,0.48)');
+    burst.addColorStop(1.0, 'rgba(160,8,20,0.0)');
+    ctx2.fillStyle = burst;
+    ctx2.fillRect(0, 0, size, size);
+
+    const drawJet = (dir: -1 | 1, tilt: number, reach: number, spread: number) => {
+      ctx2.save();
+      ctx2.translate(cx, cy);
+      ctx2.rotate(tilt);
+      const grad = ctx2.createLinearGradient(0, 0, dir * reach, 0);
+      grad.addColorStop(0.0, 'rgba(255,250,238,0.96)');
+      grad.addColorStop(0.28, 'rgba(255,148,54,0.85)');
+      grad.addColorStop(0.65, 'rgba(255,42,24,0.52)');
+      grad.addColorStop(1.0, 'rgba(190,10,16,0.0)');
+      ctx2.fillStyle = grad;
+      ctx2.beginPath();
+      ctx2.moveTo(0, -spread * 0.4);
+      ctx2.lineTo(dir * reach * 0.36, -spread * 0.86);
+      ctx2.lineTo(dir * reach * 0.58, -spread * 0.32);
+      ctx2.lineTo(dir * reach * 0.85, -spread * 0.56);
+      ctx2.lineTo(dir * reach, 0);
+      ctx2.lineTo(dir * reach * 0.78, spread * 0.52);
+      ctx2.lineTo(dir * reach * 0.50, spread * 0.28);
+      ctx2.lineTo(dir * reach * 0.28, spread * 0.74);
+      ctx2.lineTo(0, spread * 0.4);
+      ctx2.closePath();
+      ctx2.fill();
+      ctx2.restore();
+    };
+
+    drawJet(1, 0.12, size * 0.46, 11);
+    drawJet(-1, -0.14, size * 0.44, 10);
+
+    // Tilted diagonal fiery diffraction X-spikes + spark embers
+    drawSpike(ctx2, size * 0.44, size * 0.46, 2.7, 0.42, 'rgba(255,86,32,0.68)', 1.0);
+    drawSpike(ctx2, size * 0.42, size * 0.45, 2.6, 0.42 + Math.PI * 0.5, 'rgba(255,86,32,0.68)', 1.0);
+    drawSpike(ctx2, size * 0.42, size * 0.44, 1.1, 0.42, 'rgba(255,235,195,0.96)', 1.0);
+    drawSpike(ctx2, size * 0.40, size * 0.43, 1.1, 0.42 + Math.PI * 0.5, 'rgba(255,235,195,0.96)', 1.0);
+
+    const sparks: Array<[number, number, number]> = [
+      [-32, -10, 2.3],
+      [34, 8, 2.1],
+      [-24, 14, 1.9],
+      [27, -13, 2.0],
+      [-42, 3, 1.6],
+      [43, -5, 1.5],
+    ];
+    for (const [sx, sy, sr] of sparks) {
+      const sg = ctx2.createRadialGradient(cx + sx, cy + sy, 0, cx + sx, cy + sy, sr * 2.4);
+      sg.addColorStop(0.0, 'rgba(255,248,232,0.95)');
+      sg.addColorStop(0.5, 'rgba(255,112,38,0.65)');
+      sg.addColorStop(1.0, 'rgba(220,24,14,0.0)');
+      ctx2.fillStyle = sg;
+      ctx2.beginPath();
+      ctx2.arc(cx + sx, cy + sy, sr * 2.4, 0, Math.PI * 2);
+      ctx2.fill();
+    }
+    drawCore(ctx2, size * 0.14);
+  }
+
+  return [toTexture(c0), toTexture(c1), toTexture(c2)];
 }
 
 /** Creates an animated additive fiery crimson-amber Mach shock-diamond plasma cone shader material. */
@@ -879,6 +1187,7 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
       },
       uHitAges: { value: [1.0, 1.0, 1.0, 1.0] },
       uHitKinds: { value: [0.0, 0.0, 0.0, 0.0] },
+      uHitSeeds: { value: [0.0, 0.0, 0.0, 0.0] },
     },
     vertexShader: /* glsl */ `
       uniform vec3 uHitDirs[4];
@@ -936,6 +1245,7 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
       uniform vec3 uHitDirs[4];
       uniform float uHitAges[4];
       uniform float uHitKinds[4];
+      uniform float uHitSeeds[4];
 
       varying vec3 vShipPos;
       varying vec3 vShipNormal;
@@ -1050,7 +1360,7 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
         vec3 totalHdr = baseCol * (silhouetteRim + silhouetteBody) * activeEnv * 0.95 * strainDropout;
         totalHdr += strainCol;
 
-        // 2. 4-Slot Simultaneous Localized Weapon-Typed Impacts
+        // 2. 4-Slot Simultaneous Localized Weapon-Typed Impacts (UNIQUE CRYSTALLINE SEEDS)
         vec3 hitSample = length(vShipPos) > 0.0001 ? normalize(vShipPos) : vec3(0.0, 1.0, 0.0);
         float empAmbientAtten = 1.0;
 
@@ -1059,43 +1369,77 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
           if (age > 0.0 && age < 1.0) {
             float kind = uHitKinds[i];
             vec3 hDir = uHitDirs[i];
+            float seed = uHitSeeds[i];
             float ang = acos(clamp(dot(hitSample, hDir), -1.0, 1.0));
             float fade = 1.0 - smoothstep(0.50, 1.0, age);
 
-            if (kind < 0.5) {
-              // --- LASER (0.0): Surgical white-crimson pinpoint hex ignition + crisp thin HDR ring ---
-              float radius = age * 0.56;
-              float ring = exp(-sq((ang - radius) * 18.0)) * (1.0 - age);
-              float pinpoint = exp(-ang * 9.2) * (1.0 - smoothstep(0.0, 0.55, age));
-              float cells = (0.35 + 1.2 * fineBorder + 0.55 * fineHairline + 0.35 * fineHash) * (pinpoint * 1.55 + ring * 1.4);
+            // Deterministic per-hit crystalline fracture parameters from uHitSeeds[i]
+            float sA = fract(sin(seed * 12.9898 + 1.23) * 43758.5453);
+            float sB = fract(sin(seed * 78.233 + 4.56) * 43758.5453);
+            float sC = fract(sin(seed * 39.425 + 7.89) * 43758.5453);
 
-              vec3 laserCol = mix(vec3(1.0, 0.24, 0.18), vec3(1.0, 0.94, 0.90), clamp(pinpoint + fineHairline * 0.72, 0.0, 1.0));
-              totalHdr += laserCol * cells * 2.4;
+            vec3 refUp = abs(hDir.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+            vec3 hTan = normalize(cross(refUp, hDir));
+            vec3 hBit = cross(hDir, hTan);
+            vec3 relDir = hitSample - hDir * dot(hitSample, hDir);
+            float relX = dot(relDir, hTan);
+            float relY = dot(relDir, hBit);
+            float theta = (relX * relX + relY * relY) > 1e-8 ? atan(relY, relX) : 0.0;
+
+            // Jagged radial plasma-crack rays + secondary micro-arc lightning branches unique per impact
+            float rayCount = 5.0 + floor(sA * 5.0);
+            float jagTheta = theta + seed * 1.618 + sin(ang * (11.0 + sB * 7.0) + seed * 2.7) * 0.28 + (fineHash - 0.5) * 0.30;
+            float crackRays = pow(clamp(1.0 - abs(sin(jagTheta * rayCount * 0.5)), 0.0001, 1.0), 7.5);
+            vec3 arcPos = vShipPos * (1.15 + sB * 0.45) + hDir * 2.5 + vec3(seed * 0.37, -seed * 0.53, seed * 0.29);
+            float microBranch = crackleArc(arcPos, uTime * (1.7 + sC * 0.9) + seed);
+            float forkArc = pow(clamp(1.0 - abs(cos(jagTheta * (rayCount + 3.0) + ang * 8.5 - seed * 1.9)), 0.0001, 1.0), 9.0);
+            float crystalCrack = clamp(crackRays * 1.05 + forkArc * 0.65 + microBranch * 0.55, 0.0, 1.45);
+
+            // Seeded individual hex-cell ignition sparkle offsets & subtle crimson<->molten-gold<->magenta prism shift
+            float hitCellHash = fract(fineHash * (3.7 + sA * 4.3) + sB * 1.7 + seed * 0.13);
+            float cellSparkle = smoothstep(0.42, 0.96, hitCellHash) * (0.32 + 0.68 * fineBorder);
+            vec3 hitPrism = sC < 0.5
+              ? mix(vec3(1.0, 0.16, 0.16), vec3(1.0, 0.74, 0.16), sC * 2.0)
+              : mix(vec3(1.0, 0.74, 0.16), vec3(1.0, 0.16, 0.66), (sC - 0.5) * 2.0);
+
+            if (kind < 0.5) {
+              // --- LASER (0.0): Surgical white-crimson pinpoint hex ignition + unique crystalline crack rays ---
+              float radius = age * (0.52 + sB * 0.10);
+              float ring = exp(-sq((ang - radius) * 18.0)) * (1.0 - age);
+              float pinpoint = exp(-ang * 9.0) * (1.0 - smoothstep(0.0, 0.55, age));
+              float crackZone = exp(-ang * 3.8) * smoothstep(radius + 0.16, 0.0, ang) * (1.0 - age);
+              float cells = (0.35 + 1.2 * fineBorder + 0.55 * fineHairline + 0.48 * cellSparkle) * (pinpoint * 1.55 + ring * 1.4);
+              float crackEnergy = crystalCrack * crackZone * (0.72 + fineBorder * 0.65);
+
+              vec3 laserTint = mix(vec3(1.0, 0.24, 0.18), hitPrism, 0.58);
+              vec3 laserCol = mix(laserTint, vec3(1.0, 0.94, 0.90), clamp(pinpoint + fineHairline * 0.70 + crackRays * 0.45, 0.0, 1.0));
+              totalHdr += laserCol * (cells + crackEnergy * 1.35) * 2.4;
             } else if (kind < 1.5) {
-              // --- MISSILE (1.0): Massive concussive shock-dome + blazing white-gold/molten-amber strain ---
+              // --- MISSILE (1.0): Massive concussive shock-dome + seeded shattering fracture web ---
               float radius = age * 1.45;
               float ring1 = exp(-sq((ang - radius) * 6.5)) * fade;
               float ring2 = exp(-sq((ang - max(0.0, radius - 0.36)) * 9.5)) * fade * 0.65;
               float dome = smoothstep(radius + 0.14, max(0.0, radius - 0.42), ang) * exp(-ang * 1.35) * fade;
-              float cells = 0.32 + 1.25 * fineBorder + 0.45 * macroBorder + 0.45 * smoothstep(0.25, 0.9, fineHash);
+              float cells = 0.32 + 1.25 * fineBorder + 0.45 * macroBorder + 0.55 * cellSparkle;
+              float shatter = crystalCrack * (dome * 0.85 + ring1 * 0.72);
 
               vec3 mCol = mix(moltenOrange, hotGold, clamp(ring1 * 0.7 + fineBorder * 0.5 + vBuckle * 0.5, 0.0, 1.0));
-              mCol = mix(mCol, hotWhite, clamp(ring1 * fineBorder + dome * 0.48, 0.0, 1.0));
-              totalHdr += mCol * ((ring1 * 1.7 + ring2 * 0.98 + dome * 0.78) * cells + vBuckle * 0.45) * 2.1;
+              mCol = mix(mCol, hotWhite, clamp(ring1 * fineBorder + dome * 0.48 + crackRays * 0.35, 0.0, 1.0));
+              totalHdr += mCol * ((ring1 * 1.7 + ring2 * 0.98 + dome * 0.78) * cells + shatter * 0.95 + vBuckle * 0.45) * 2.1;
+              totalHdr += hitPrism * forkArc * ring1 * 0.85;
             } else if (kind < 2.5) {
-              // --- EMP (2.0): Jagged electric-violet / hyper-cyan lightning spiderweb + hex cell dropouts ---
+              // --- EMP (2.0): Jagged electric-violet / hyper-cyan lightning spiderweb with unique seeded branch angles ---
               float radius = age * 1.85;
               float zone = smoothstep(radius + 0.22, max(0.0, radius - 0.35), ang) * fade;
               float surgeFront = exp(-sq((ang - radius) * 8.0)) * fade;
 
               vec3 rel = hitSample - hDir;
-              float spokeA = sin(ang * 20.0 + rel.x * 21.0 - rel.y * 17.0 - uTime * 36.0);
-              float spokeB = cos(rel.y * 25.0 + rel.z * 23.0 - ang * 14.0 + uTime * 31.0);
-              float branch = pow(clamp(1.0 - abs(spokeA * 0.55 + spokeB * 0.45), 0.0001, 1.0), 6.5);
-              float microArc = crackleArc(vShipPos * 1.2 + hDir * 3.0, uTime * 2.2);
-              float spiderweb = clamp(branch * 1.25 + microArc * 0.85, 0.0, 1.4) * (zone + surgeFront);
+              float spokeA = sin(ang * (18.0 + sA * 6.0) + theta * (4.0 + floor(sB * 4.0)) + rel.x * 19.0 - rel.y * 17.0 - uTime * 36.0 + seed * 2.3);
+              float spokeB = cos(rel.y * 23.0 + rel.z * 21.0 - ang * 14.0 + theta * 5.0 + uTime * 31.0 - seed * 1.7);
+              float branch = pow(clamp(1.0 - abs(spokeA * 0.55 + spokeB * 0.45), 0.0001, 1.0), 6.2);
+              float spiderweb = clamp(branch * 1.15 + microBranch * 0.95 + crackRays * 0.55, 0.0, 1.5) * (zone + surgeFront);
 
-              float glitch = fract(fineHash * 17.3 + floor(uTime * 26.0) * 0.37);
+              float glitch = fract(hitCellHash * 17.3 + floor(uTime * 26.0) * 0.37);
               float dropout = step(0.56, glitch) * zone;
               empAmbientAtten *= mix(1.0, 0.12, dropout);
               float shortedHex = step(0.75, glitch) * zone * (0.35 + fineBorder * 1.15);
@@ -1103,14 +1447,14 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
               vec3 empViolet = vec3(0.70, 0.20, 1.0);
               vec3 hyperCyan = vec3(0.20, 0.96, 1.0);
               vec3 arcWhite = vec3(0.95, 0.88, 1.0);
-              vec3 empCol = mix(empViolet, hyperCyan, clamp(microArc + 0.45 * sin(uTime * 28.0 + fineHash * 6.28), 0.0, 1.0));
+              vec3 empCol = mix(empViolet, hyperCyan, clamp(microBranch + 0.45 * sin(uTime * 28.0 + hitCellHash * 6.28), 0.0, 1.0));
               empCol = mix(empCol, arcWhite, clamp(spiderweb * 0.65, 0.0, 1.0));
 
               totalHdr += empCol * (spiderweb * 1.9 + surgeFront * (0.4 + fineBorder * 1.1) + shortedHex * 1.2) * 1.8;
             } else {
-              // --- TORPEDO (3.0): Intense plasma-magenta / crimson thermal splash + swirling chromatic halo ---
+              // --- TORPEDO (3.0): Intense plasma-magenta / crimson thermal splash + seeded chromatic fracture halo ---
               float radius = age * 1.08;
-              float swirl = 0.5 + 0.5 * sin(ang * 12.0 - uTime * 17.0 + (vShipPos.x + vShipPos.y) * 2.2 + vShipPos.z * 1.8);
+              float swirl = 0.5 + 0.5 * sin(ang * 12.0 + theta * (2.0 + floor(sA * 3.0)) - uTime * 17.0 + seed * 1.9 + (vShipPos.x + vShipPos.y) * 2.2 + vShipPos.z * 1.8);
               float splash = exp(-ang * 2.35) * fade * (0.55 + 0.45 * swirl);
 
               float ringR = exp(-sq((ang - (radius + 0.065)) * 10.5)) * fade;
@@ -1124,8 +1468,8 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
               vec3 splashCol = mix(plasmaMagenta, hotCrimson, swirl * 0.65);
               splashCol = mix(splashCol, torpWhite, clamp(splash * fineBorder * 1.15, 0.0, 1.0));
 
-              float hexMod = 0.35 + fineBorder * 1.2 + macroBorder * 0.45;
-              totalHdr += (splashCol * splash * hexMod * 2.25 + chromaRing * (0.55 + fineBorder * 1.35) * 2.45);
+              float hexMod = 0.35 + fineBorder * 1.2 + macroBorder * 0.45 + 0.38 * cellSparkle;
+              totalHdr += (splashCol * splash * hexMod * 2.25 + chromaRing * (0.55 + fineBorder * 1.35) * 2.45 + mix(hitPrism, torpWhite, 0.4) * crystalCrack * splash * 1.2);
             }
           }
         }
@@ -1162,6 +1506,12 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
     : { bumpMap: assets.maps.bumpMap, bumpScale: 0.10 };
 
   // --- Photorealistic Brushed Obsidian-Titanium PBR Materials ---
+  const damageUniforms: RaiderBattleDamageUniforms = {
+    uDamage: { value: 0.0 },
+    uDamageSeed: { value: Math.random() * 100.0 },
+    uTime: { value: 0.0 },
+  };
+
   const armorMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: assets.maps.map,
@@ -1173,6 +1523,7 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
     envMap,
     envMapIntensity: 1.05,
   });
+  applyRaiderBattleDamageShader(armorMat, damageUniforms, 'raider-armor-battle-damage-v1');
 
   const darkTrimMat = new THREE.MeshStandardMaterial({
     color: 0x161b23,
@@ -1232,15 +1583,6 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
     envMapIntensity: 1.85,
   });
 
-  const engineCoreOuterMat = new THREE.MeshBasicMaterial({
-    color: 0xff5a1a,
-  });
-
-  const engineCoreInnerMat = new THREE.MeshBasicMaterial({
-    color: 0xffe49c,
-  });
-
-  const plasmaMat = createRaiderPlasmaMaterial();
   const shieldMat = createRaiderShieldMaterial();
 
   const addShadowMesh = (mesh: THREE.Mesh): THREE.Mesh => {
@@ -1288,9 +1630,9 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
   muzzleAnchor.position.set(0, -0.38, -5.45);
   group.add(muzzleAnchor);
 
-  // HDR crimson-white anamorphic muzzle star flash at twin-blaster tips
+  // HDR crimson-orange anamorphic muzzle star flash at twin-blaster tips (cycles 3 optical variants)
   const muzzleFlashMat = new THREE.SpriteMaterial({
-    map: assets.muzzleFlashTex,
+    map: assets.muzzleFlashTextures[0],
     color: new THREE.Color(3.1, 1.35, 0.95),
     transparent: true,
     opacity: 0,
@@ -1305,9 +1647,19 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
   muzzleFlashSprite.renderOrder = 7;
   group.add(muzzleFlashSprite);
 
-  // 16+. Twin metallic engine turbine shrouds + recessed fiery crimson-amber Mach plasma cones
-  const plasmaCones: THREE.Mesh[] = [];
-  for (const side of [-1, 1]) {
+  // 16+. Twin metallic engine turbine shrouds + per-engine plasma cones & cores for damaged sputtering
+  interface RaiderEngineUnit {
+    cone: THREE.Mesh;
+    plasmaMat: THREE.ShaderMaterial;
+    coreOuterMat: THREE.MeshBasicMaterial;
+    coreInnerMat: THREE.MeshBasicMaterial;
+    sputterPhase: number;
+  }
+
+  const engines: RaiderEngineUnit[] = [];
+  const baseSputterSeed = Math.random() * 100.0;
+  for (let idx = 0; idx < 2; idx++) {
+    const side = idx === 0 ? -1 : 1;
     const ex = side * 1.12;
     const ey = 0.08;
 
@@ -1323,19 +1675,29 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
     lipRing.position.set(ex, ey, 4.92);
     addShadowMesh(lipRing);
 
-    const coreOuter = new THREE.Mesh(assets.engineCoreOuterGeo, engineCoreOuterMat);
+    const coreOuterMat = new THREE.MeshBasicMaterial({ color: 0xff5a1a });
+    const coreOuter = new THREE.Mesh(assets.engineCoreOuterGeo, coreOuterMat);
     coreOuter.position.set(ex, ey, 4.52);
     group.add(coreOuter);
 
-    const coreInner = new THREE.Mesh(assets.engineCoreInnerGeo, engineCoreInnerMat);
+    const coreInnerMat = new THREE.MeshBasicMaterial({ color: 0xffe49c });
+    const coreInner = new THREE.Mesh(assets.engineCoreInnerGeo, coreInnerMat);
     coreInner.position.set(ex, ey, 4.55);
     group.add(coreInner);
 
+    const plasmaMat = createRaiderPlasmaMaterial();
     const cone = new THREE.Mesh(assets.plasmaConeGeo, plasmaMat);
     cone.position.set(ex, ey, 4.62);
     cone.scale.set(1.0, 1.0, 4.2);
     group.add(cone);
-    plasmaCones.push(cone);
+
+    engines.push({
+      cone,
+      plasmaMat,
+      coreOuterMat,
+      coreInnerMat,
+      sputterPhase: baseSputterSeed + idx * 4.7,
+    });
   }
 
   // Ship-shaped scythe-winged conformal energy shield (hidden unless struck!)
@@ -1348,6 +1710,9 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
 
   let smoothedThrottle = 0.7;
   let muzzleFlashTimer = 0.0;
+  let muzzleFlashScale = 1.85;
+  let muzzleFlashAspect = 1.45;
+  let lastMuzzleTexIdx = -1;
   const MUZZLE_FLASH_DURATION = 0.11;
 
   // 4-slot simultaneous multi-impact ring buffer state
@@ -1385,21 +1750,42 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
     const dirs = shieldMat.uniforms.uHitDirs.value as THREE.Vector3[];
     const ages = shieldMat.uniforms.uHitAges.value as number[];
     const kinds = shieldMat.uniforms.uHitKinds.value as number[];
+    const seeds = shieldMat.uniforms.uHitSeeds.value as number[];
 
     dirs[hitCursor].copy(tmpHitDir);
     ages[hitCursor] = 0.001;
     kinds[hitCursor] = cfg.code;
+    seeds[hitCursor] = Math.random() * 100.0;
     hitDurations[hitCursor] = cfg.duration;
     hitCursor = (hitCursor + 1) % SHIELD_HIT_SLOTS;
     shieldMesh.visible = true;
   };
 
   const triggerMuzzleFlash = (): void => {
+    const texCount = assets.muzzleFlashTextures.length;
+    let texIdx = Math.floor(Math.random() * texCount);
+    if (texIdx === lastMuzzleTexIdx) {
+      texIdx = (texIdx + 1 + Math.floor(Math.random() * (texCount - 1))) % texCount;
+    }
+    lastMuzzleTexIdx = texIdx;
+
+    // Randomize scale, aspect, roll & HDR crimson <-> amber warmth on every burst
+    muzzleFlashScale = 1.40 + Math.random() * 0.72;
+    muzzleFlashAspect = texIdx === 0 ? 1.46 + Math.random() * 0.28 : 1.06 + Math.random() * 0.34;
+    const rollRange = texIdx === 0 ? 0.36 : 1.30;
+    const warmth = Math.random(); // 0 = seared crimson, 1 = molten amber-orange
+
     muzzleFlashTimer = MUZZLE_FLASH_DURATION;
     muzzleFlashSprite.visible = true;
-    muzzleFlashMat.rotation = (Math.random() - 0.5) * 0.34;
+    muzzleFlashMat.map = assets.muzzleFlashTextures[texIdx];
+    muzzleFlashMat.color.setRGB(
+      THREE.MathUtils.lerp(3.45, 3.30, warmth),
+      THREE.MathUtils.lerp(0.95, 1.88, warmth),
+      THREE.MathUtils.lerp(0.68, 0.84, warmth),
+    );
+    muzzleFlashMat.rotation = (Math.random() - 0.5) * rollRange;
     muzzleFlashMat.opacity = 1.0;
-    muzzleFlashSprite.scale.set(2.45, 1.5, 1);
+    muzzleFlashSprite.scale.set(muzzleFlashScale * muzzleFlashAspect, muzzleFlashScale, 1);
   };
 
   const getMuzzleWorldPosition = (): THREE.Vector3 => {
@@ -1415,26 +1801,65 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
     shieldFlash: number,
     time: number,
     shieldRatio = 1,
+    hullRatio = 1,
   ): void => {
     const safeDt = Math.min(Math.max(dt, 0), 0.1);
+    const clampedHull = THREE.MathUtils.clamp(hullRatio, 0, 1);
+
+    // 0. Real-time procedural battle-damage scorch, molten gashes & micro-sparks on armorMat
+    const targetDamage = 1.0 - clampedHull;
+    damageUniforms.uDamage.value += (targetDamage - damageUniforms.uDamage.value) * (1 - Math.exp(-12.0 * safeDt));
+    damageUniforms.uTime.value = time;
+
     const targetThrottle = THREE.MathUtils.clamp(throttle, 0, 1.6);
     smoothedThrottle += (targetThrottle - smoothedThrottle) * Math.min(1, safeDt * 12.0);
 
-    // Animate fiery crimson-amber Mach shock-diamond thruster plumes
-    plasmaMat.uniforms.uThrottle.value = smoothedThrottle;
-    plasmaMat.uniforms.uTime.value = time;
+    // Animate fiery crimson-amber Mach shock-diamond thruster plumes + sputtering when hull < 55%
+    const dmgSeverity = clampedHull < 0.55 ? THREE.MathUtils.clamp((0.55 - clampedHull) / 0.45, 0, 1) : 0;
+    const baseFlutter = 0.93 + 0.07 * Math.sin(time * 29.0);
+    const baseConeLength = (1.6 + smoothedThrottle * 3.8) * baseFlutter;
+    const baseConeRadius = 0.80 + smoothedThrottle * 0.24;
+    const baseCoreWarmth = THREE.MathUtils.clamp(0.55 + smoothedThrottle * 0.45, 0.4, 1.0);
 
-    const flutter = 0.93 + 0.07 * Math.sin(time * 29.0);
-    const coneLength = (1.6 + smoothedThrottle * 3.8) * flutter;
-    const coneRadius = 0.80 + smoothedThrottle * 0.24;
-    for (let i = 0; i < plasmaCones.length; i++) {
-      plasmaCones[i].scale.set(coneRadius, coneRadius, coneLength);
+    for (let i = 0; i < engines.length; i++) {
+      const eng = engines[i];
+      let sputterMul = 1.0;
+      if (dmgSeverity > 0) {
+        const phase = eng.sputterPhase;
+        // Erratic power dips using high-frequency beat pattern gated by irregular cough bursts
+        const wave = Math.sin(time * 37.0 + phase) * Math.cos(time * 61.0 + phase * 1.3);
+        const burstGate = Math.sin(time * 9.5 + phase * 0.8) + 0.45 * Math.cos(time * 15.2 - phase);
+        if (burstGate > -0.15 && wave < 0.08) {
+          const dipDepth = THREE.MathUtils.clamp((0.08 - wave) / 1.08, 0, 1);
+          sputterMul = THREE.MathUtils.clamp(1.0 - dipDepth * (0.48 + dmgSeverity * 0.42), 0.14, 1.0);
+        } else if (wave > 0.72) {
+          // Occasional brief fuel-rich flare surge between coughs
+          sputterMul = 1.0 + dmgSeverity * 0.22;
+        }
+      }
+
+      eng.plasmaMat.uniforms.uThrottle.value = smoothedThrottle * sputterMul;
+      eng.plasmaMat.uniforms.uTime.value = time;
+      eng.cone.scale.set(
+        baseConeRadius * (0.76 + 0.24 * sputterMul),
+        baseConeRadius * (0.76 + 0.24 * sputterMul),
+        baseConeLength * sputterMul,
+      );
+
+      // Responsive incandescent crimson-amber engine core warmth dipping visibly during sputter
+      const coreMul = 0.28 + 0.72 * Math.min(1.15, sputterMul);
+      const cw = baseCoreWarmth * coreMul;
+      eng.coreOuterMat.color.setRGB(
+        Math.min(1.0, 0.35 + 0.65 * coreMul),
+        (0.30 + cw * 0.26) * coreMul,
+        (0.06 + cw * 0.12) * coreMul,
+      );
+      eng.coreInnerMat.color.setRGB(
+        Math.min(1.0, 0.40 + 0.60 * coreMul),
+        (0.78 + cw * 0.18) * coreMul,
+        (0.48 + cw * 0.30) * coreMul,
+      );
     }
-
-    // Responsive incandescent crimson-amber engine core warmth
-    const coreWarmth = THREE.MathUtils.clamp(0.55 + smoothedThrottle * 0.45, 0.4, 1.0);
-    engineCoreOuterMat.color.setRGB(1.0, 0.30 + coreWarmth * 0.26, 0.06 + coreWarmth * 0.12);
-    engineCoreInnerMat.color.setRGB(1.0, 0.78 + coreWarmth * 0.18, 0.48 + coreWarmth * 0.30);
 
     // Subtle crimson interior cockpit HUD pulse on smoked canopy
     smokedCanopyMat.emissiveIntensity = 0.48 + 0.12 * Math.sin(time * 3.4);
@@ -1445,9 +1870,9 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
       const t = muzzleFlashTimer / MUZZLE_FLASH_DURATION;
       if (t > 0.002) {
         muzzleFlashSprite.visible = true;
-        const s = 0.65 + t * 1.45;
-        muzzleFlashSprite.scale.set(s * 1.45, s * 0.92, 1);
-        muzzleFlashMat.opacity = Math.min(1, t * 1.35);
+        const s = (0.36 + t * 0.64) * muzzleFlashScale;
+        muzzleFlashSprite.scale.set(s * muzzleFlashAspect, s, 1);
+        muzzleFlashMat.opacity = Math.min(1, t * 1.38);
       } else {
         muzzleFlashSprite.visible = false;
         muzzleFlashMat.opacity = 0;

@@ -9,7 +9,7 @@ import type {
 
 const ORBITAL_SPAWN_POSITION = new THREE.Vector3(0, 32, 140);
 const PLANETARY_SPAWN_POSITION = new THREE.Vector3(0, 115, 160);
-const INITIAL_CRUISE_SPEED = 56;
+const INITIAL_CRUISE_SPEED = 66;
 
 const STICK_DEADZONE = 0.08;
 const STICK_CURVE_EXPONENT = 1.35;
@@ -146,6 +146,9 @@ export function createInitialPlayerState(): PlayerState {
     hitConfirmTimer: 0,
     killConfirmTimer: 0,
     threatIncoming: false,
+    enemyLockProgress: 0,
+    incomingMissileDist: -1,
+    incomingMissileEvadeNow: false,
     calloutText: '',
     calloutColor: 'cyan',
     calloutTimer: 0,
@@ -229,6 +232,10 @@ export class FlightController {
     state.altitude = Math.max(0, spawn.y);
     state.lowAltitudeWarning = false;
     state.missileCooldown = 0;
+    state.threatIncoming = false;
+    state.enemyLockProgress = 0;
+    state.incomingMissileDist = -1;
+    state.incomingMissileEvadeNow = false;
   }
 
   public update(
@@ -362,7 +369,7 @@ export class FlightController {
       (input.brake || input.drift) &&
       !canBoost &&
       state.activeManeuver !== 'loop';
-    const turnMultiplier = isDrifting ? DRIFT_TURN_MULTIPLIER : isBraking ? 1.22 : 1.0;
+    const turnMultiplier = isDrifting ? DRIFT_TURN_MULTIPLIER : isBraking ? 1.08 : canBoost ? 0.94 : 1.0;
 
     // Current ship basis vectors before integration
     this.forward.copy(LOCAL_FORWARD).applyQuaternion(state.quaternion).normalize();
@@ -476,9 +483,9 @@ export class FlightController {
       // Relax visual wings level during the loop
       state.bankAngle += (0 - state.bankAngle) * (1 - Math.exp(-8 * turnDt));
 
-      // Peak G-force up to 7.5G at the inverted apex
+      // Peak G-force up to 8.5G at the inverted apex
       const apexBell = Math.pow(Math.sin(Math.PI * nextU), 1.15);
-      targetGForce = 1.0 + 6.5 * apexBell;
+      targetGForce = 1.0 + 7.5 * apexBell;
 
       if (nextU >= 1) {
         state.activeManeuver = 'none';
@@ -590,15 +597,15 @@ export class FlightController {
         state.bankAngle += (targetBank - state.bankAngle) * (1 - Math.exp(-9.5 * turnDt));
       }
 
-      // Dynamic arcade G-force telemetry
+      // Dynamic arcade G-force telemetry (hard high-speed carves pull 3.5–6.5G)
       const turnRate = Math.hypot(pitchRate, yawRate);
       const longitudinalAccel = (state.speed - this.prevSpeed) / safeDt;
       targetGForce =
         1.0 +
-        (state.speed * turnRate) / 48 +
-        Math.max(0, longitudinalAccel) / 42 +
-        (isDrifting ? 0.85 : 0) +
-        (state.activeManeuver !== 'none' ? 2.4 * Math.sin(Math.PI * state.maneuverProgress) : 0);
+        (state.speed * turnRate) / 45 +
+        Math.max(0, longitudinalAccel) / 40 +
+        (isDrifting ? 0.95 : 0) +
+        (state.activeManeuver !== 'none' ? 2.8 * Math.sin(Math.PI * state.maneuverProgress) : 0);
     }
 
     // Soft Arena Leash so player never drifts away into empty space
@@ -754,9 +761,9 @@ export class FlightController {
       state.position.y < LOW_ALTITUDE_WARNING_Y &&
       (state.velocity.y < -0.5 || this.forward.y < -0.06 || state.position.y < OCEAN_FLOOR_Y + 2.5);
 
-    // Record angular velocity & smoothed G-force
+    // Record angular velocity & smoothed G-force (9.0G Top Gun ceiling)
     state.angularVelocity.set(pitchRate, yawRate, rollRate);
-    const clampedG = clamp(targetGForce, 0.5, 8.0);
+    const clampedG = clamp(targetGForce, 0.5, 9.0);
     state.gForce += (clampedG - state.gForce) * (1 - Math.exp(-8.5 * safeDt));
     this.prevSpeed = state.speed;
 

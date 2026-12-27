@@ -3,6 +3,7 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 
 import './style.css';
 import type { ArenaBiome, FlightTuning, GameMode, MissionState } from './types';
@@ -104,6 +105,72 @@ function createInitialMissionState(
   };
 }
 
+const FilmicLensShader = {
+  name: 'FilmicLensShader',
+  uniforms: {
+    tDiffuse: { value: null as THREE.Texture | null },
+    uTime: { value: 0 },
+    uAberration: { value: 0.00055 },
+    uGrain: { value: 0.014 },
+    uVignette: { value: 0.16 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform float uTime;
+    uniform float uAberration;
+    uniform float uGrain;
+    uniform float uVignette;
+
+    varying vec2 vUv;
+
+    // Precision-safe high-frequency hash (artifact-free across mobile and desktop WebGL2)
+    float filmHash(vec2 pixelPos, vec3 seed) {
+      vec3 p3 = fract(vec3(pixelPos.xyx) * 0.1031 + seed);
+      p3 += dot(p3, p3.yzx + 33.33);
+      return fract((p3.x + p3.y) * p3.z);
+    }
+
+    void main() {
+      vec2 offset = vUv - 0.5;
+      float r2 = dot(offset, offset);
+
+      // Radial 3-channel optical chromatic aberration (zero center blur, subtle cinema edge dispersion)
+      vec2 chromaShift = offset * (r2 * uAberration * 2.0);
+      vec4 centerSample = texture2D(tDiffuse, vUv);
+      float r = texture2D(tDiffuse, clamp(vUv + chromaShift, 0.0, 1.0)).r;
+      float g = centerSample.g;
+      float b = texture2D(tDiffuse, clamp(vUv - chromaShift, 0.0, 1.0)).b;
+      vec3 col = clamp(vec3(r, g, b), 0.0, 1.0);
+
+      // Subtle IMAX 70mm filmic S-curve micro-contrast (obsidian blacks, rich midtones, silky highlights)
+      vec3 sCurve = col * col * (3.0 - 2.0 * col);
+      col = mix(col, sCurve, 0.12);
+
+      // Ultra-fine animated silver-halide luminance film grain weighted toward shadows and midtones
+      vec3 grainSeed = fract(uTime * vec3(0.7548776, 0.5698403, 0.4301597));
+      float n1 = filmHash(gl_FragCoord.xy, grainSeed);
+      float n2 = filmHash(gl_FragCoord.xy + vec2(37.0, 17.0), grainSeed.yzx);
+      float grain = (n1 + n2 - 1.0);
+      float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      float grainWeight = mix(1.0, 0.35, smoothstep(0.35, 0.95, luma));
+      col += grain * uGrain * grainWeight;
+
+      // Delicate optical lens corner falloff
+      col *= (1.0 - r2 * uVignette);
+
+      gl_FragColor = vec4(clamp(col, 0.0, 1.0), centerSample.a);
+    }
+  `,
+};
+
 function bootstrap(): void {
   const canvas = document.getElementById('game-canvas') as HTMLCanvasElement | null;
   const hudRoot = document.getElementById('hud-root');
@@ -151,9 +218,11 @@ function bootstrap(): void {
     1.18
   );
   const outputPass = new OutputPass();
+  const filmicPass = new ShaderPass(FilmicLensShader);
   composer.addPass(renderPass);
   composer.addPass(bloomPass);
   composer.addPass(outputPass);
+  composer.addPass(filmicPass);
 
   // Dual Biome Worlds (Orbital Space + Low-Altitude Planetary Canyon Skim)
   const orbitalArena = createOrbitalArena(scene);
@@ -364,24 +433,31 @@ function bootstrap(): void {
     if (tuning.graphicsQuality === 'performance') {
       maxDpr = 1.15;
       bloomPass.enabled = false;
+      filmicPass.enabled = false;
     } else if (tuning.graphicsQuality === 'ultra') {
       maxDpr = 2.0;
       bloomPass.enabled = true;
       bloomPass.strength = 0.32;
       bloomPass.radius = 0.40;
       bloomPass.threshold = 1.14;
+      filmicPass.enabled = true;
+      filmicPass.uniforms.uGrain.value = 0.017;
     } else {
       maxDpr = 1.65;
       bloomPass.enabled = true;
       bloomPass.strength = 0.28;
       bloomPass.radius = 0.36;
       bloomPass.threshold = 1.18;
+      filmicPass.enabled = true;
+      filmicPass.uniforms.uGrain.value = 0.014;
     }
 
     const w = window.innerWidth;
     const h = Math.max(1, window.innerHeight);
-    renderer.setPixelRatio(Math.min(nativeDpr, maxDpr));
+    const dpr = Math.min(nativeDpr, maxDpr);
+    renderer.setPixelRatio(dpr);
     renderer.setSize(w, h, false);
+    composer.setPixelRatio(dpr);
     composer.setSize(w, h);
     bloomPass.resolution.set(w, h);
     camera.aspect = w / h;
@@ -396,6 +472,8 @@ function bootstrap(): void {
   let lastTime = performance.now();
   let elapsed = 0;
   let wasBoosting = false;
+  let smoothAberration = 0.00055;
+  let smoothVignette = 0.16;
 
   const tempVel = new THREE.Vector3();
 
@@ -537,7 +615,7 @@ function bootstrap(): void {
         );
         updateActiveArena(worldDt, player.position, player.velocity, boostFactor, elapsed);
         cruiser.update(worldDt, mission.cruiserHull / mission.cruiserMaxHull, elapsed);
-        combat.update(worldDt, realDt, elapsed, player, input, tuning, valkyrie, cruiser, mission);
+        combat.update(worldDt, realDt, elapsed, player, input, tuning, valkyrie, cruiser, mission, terrainPushout);
         vfx.update(worldDt);
         cameraRig.update(realDt, player, tuning, 'gameplay', elapsed);
 
@@ -582,7 +660,46 @@ function bootstrap(): void {
 
     inputManager.consumeOneShots();
 
-    if (bloomPass.enabled) {
+    if (filmicPass.enabled) {
+      const impactKick = Math.min(
+        1,
+        Math.max(
+          player.damageFlash * 0.9,
+          player.shieldFlash * 0.65,
+          player.killConfirmTimer * 0.75,
+          player.hitstopTimer > 0 ? 1.0 : 0,
+          player.incomingMissileEvadeNow ? 0.65 : 0
+        )
+      );
+      const gKick = THREE.MathUtils.clamp((player.gForce - 4.5) / 4.5, 0, 1) * 0.55;
+      const targetAberration = 0.00055 + Math.max(impactKick, gKick) * 0.0042;
+      const aberrationLambda = targetAberration > smoothAberration ? 18 : 7.5;
+      smoothAberration = THREE.MathUtils.damp(
+        smoothAberration,
+        targetAberration,
+        aberrationLambda,
+        realDt
+      );
+
+      const boostNorm =
+        mission.phase === 'active'
+          ? THREE.MathUtils.clamp(
+              (player.speed - tuning.cruiseSpeed) /
+                Math.max(1, tuning.boostSpeed - tuning.cruiseSpeed),
+              0,
+              1
+            )
+          : 0;
+      const gVignetteNorm = THREE.MathUtils.clamp((player.gForce - 1.6) / 5.4, 0, 1);
+      const targetVignette = 0.16 + Math.max(boostNorm, gVignetteNorm) * 0.08;
+      smoothVignette = THREE.MathUtils.damp(smoothVignette, targetVignette, 5.5, realDt);
+
+      filmicPass.uniforms.uTime.value = elapsed % 1000;
+      filmicPass.uniforms.uAberration.value = smoothAberration;
+      filmicPass.uniforms.uVignette.value = smoothVignette;
+    }
+
+    if (bloomPass.enabled || filmicPass.enabled) {
       composer.render();
     } else {
       renderer.render(scene, camera);

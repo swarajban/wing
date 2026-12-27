@@ -19,11 +19,18 @@ import type { SoundEngine } from '../audio/soundEngine';
 import type { HapticEvent } from '../input/haptics';
 import type { VFXSystem } from './vfx';
 
+type TerrainPushoutFn = (
+  pos: THREE.Vector3,
+  margin: number,
+  outPush: THREE.Vector3,
+) => boolean;
+
 type ProjectileKind =
   | 'player_laser'
   | 'player_overcharge'
   | 'enemy_laser'
   | 'enemy_torpedo'
+  | 'enemy_missile'
   | 'deflected_counter'
   | 'cruiser_flak'
   | 'missile'
@@ -42,6 +49,18 @@ interface MissileRibbon {
   fadeAge: number;
   fadeDuration: number;
   baseOpacity: number;
+  widthScale: number;
+}
+
+interface IonSparkSlot {
+  active: boolean;
+  age: number;
+  lifetime: number;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  baseLength: number;
+  baseRadius: number;
+  baseColor: THREE.Color;
 }
 
 interface Projectile {
@@ -59,11 +78,22 @@ interface Projectile {
   proxMine: boolean;
   trailTimer: number;
   pulsePhase: number;
+  boltHalfLength?: number;
+  sparkColor?: number;
   stage2Ignited?: boolean;
   flareGroup?: THREE.Group;
   ribbon?: MissileRibbon;
   ringA?: THREE.Object3D;
   ringB?: THREE.Object3D;
+  spoofed?: boolean;
+  spoofStunTimer?: number;
+  loopBackCount?: number;
+  flybyPlayed?: boolean;
+  wobblePhase?: number;
+  wobbleFreq?: number;
+  wobbleAmp?: number;
+  wobbleRollDir?: number;
+  nozzleJitterPhase?: number;
 }
 
 interface PendingSalvoMissile {
@@ -110,6 +140,13 @@ interface EnemyEntity {
   paintCount: number;
   hitRevealTimer: number;
   damageSmokeTimer: number;
+  lockOnPlayer: number;
+  hunterMissileCooldown: number;
+  dying: boolean;
+  deathSpiralTimer: number;
+  deathSpinVel: THREE.Vector3;
+  deathSmokeTimer: number;
+  killedByPlayer: boolean;
 }
 
 interface PickupEntity {
@@ -197,6 +234,7 @@ const DEFLECT_QUIPS = [
 const PLAYER_LASER_SPEED = 460;
 const ENEMY_LASER_SPEED = 215;
 const ENEMY_TORPEDO_SPEED = 135;
+const ENEMY_MISSILE_SPEED = 178;
 const DEFLECT_COUNTER_SPEED = 420;
 const CRUISER_FLAK_SPEED = 360;
 const MISSILE_SPEED = 295;
@@ -424,6 +462,10 @@ interface LightRodMaterialConfig {
   auraIntensity: number;
   waveSpeed: number;
   pulseStrength: number;
+  seed?: number;
+  hueShift?: number;
+  helixPitch?: number;
+  arcIntensity?: number;
 }
 
 function createPlasmaBoltMaterial(
@@ -440,6 +482,10 @@ function createPlasmaBoltMaterial(
       uAuraIntensity: { value: config.auraIntensity },
       uWaveSpeed: { value: config.waveSpeed },
       uPulseStrength: { value: config.pulseStrength },
+      uSeed: { value: config.seed ?? 0.0 },
+      uHueShift: { value: config.hueShift ?? 0.0 },
+      uHelixPitch: { value: config.helixPitch ?? 18.0 },
+      uArcIntensity: { value: config.arcIntensity ?? 1.0 },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -463,6 +509,10 @@ function createPlasmaBoltMaterial(
       uniform float uAuraIntensity;
       uniform float uWaveSpeed;
       uniform float uPulseStrength;
+      uniform float uSeed;
+      uniform float uHueShift;
+      uniform float uHelixPitch;
+      uniform float uArcIntensity;
 
       varying vec2 vUv;
       varying vec3 vNormalView;
@@ -485,31 +535,65 @@ function createPlasmaBoltMaterial(
         return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
       }
 
+      // Luminance-preserving Rodrigues hue rotation in linear HDR space
+      vec3 shiftHue(vec3 col, float angle) {
+        const vec3 k = vec3(0.57735027);
+        float cosA = cos(angle);
+        float sinA = sin(angle);
+        vec3 rot = col * cosA + cross(k, col) * sinA + k * dot(k, col) * (1.0 - cosA);
+        return max(rot, vec3(0.0));
+      }
+
       void main() {
         float ndotv = clamp(abs(dot(normalize(vNormalView), normalize(vViewDir))), 0.0, 1.0);
         float vAlong = vUv.y;
         float angle = vUv.x * 6.2831853;
+        float seedPhase = uSeed * 6.2831853;
+        float chirality = step(0.5, fract(uSeed * 0.37)) * 2.0 - 1.0;
 
-        // High-speed helical & longitudinal energy waves + subtle plasma heartbeat
-        float helixPrimary = sin(vAlong * 18.0 - uTime * uWaveSpeed + angle * 2.0);
-        float helixHarmonic = sin(vAlong * 31.0 - uTime * (uWaveSpeed * 1.48) - angle * 3.0);
-        float heartbeat = 0.5 + 0.5 * sin(vAlong * 7.5 - uTime * (uWaveSpeed * 0.42));
-        float plasmaNoise = vnoise(vec2(
-          cos(angle) * 1.6 + sin(angle) * 1.6,
-          vAlong * 14.0 - uTime * (uWaveSpeed * 0.55)
+        // Per-bolt helical plasma twist pitch, chirality & speed + subtle plasma heartbeat
+        float helixPrimary = sin(vAlong * uHelixPitch - uTime * uWaveSpeed + angle * (2.0 * chirality) + seedPhase);
+        float helixHarmonic = sin(vAlong * (uHelixPitch * 1.72) - uTime * (uWaveSpeed * 1.48) - angle * (3.0 * chirality) + seedPhase * 1.63);
+        float heartbeat = 0.5 + 0.5 * sin(vAlong * (7.0 + fract(uSeed * 0.19) * 3.5) - uTime * (uWaveSpeed * 0.42) + seedPhase * 0.5);
+
+        // Two-octave longitudinal crackling ionization noise streaming down the rod
+        vec2 angCoord = vec2(cos(angle + uSeed), sin(angle - uSeed));
+        float crackleCoarse = vnoise(vec2(
+          angCoord.x * 1.8 + angCoord.y * 1.8 + uSeed * 3.1,
+          vAlong * 18.0 - uTime * (uWaveSpeed * 0.62) + uSeed * 7.3
         ));
+        float crackleFine = vnoise(vec2(
+          angCoord.x * 4.2 - angCoord.y * 3.6 + uSeed * 11.7,
+          vAlong * 44.0 - uTime * (uWaveSpeed * 1.28) + uSeed * 19.1
+        ));
+        float ionizationNoise = 0.62 * crackleCoarse + 0.38 * crackleFine;
 
-        float livingWave = 0.5 + 0.28 * helixPrimary + 0.14 * helixHarmonic + 0.08 * (plasmaNoise * 2.0 - 1.0);
+        float livingWave = 0.5 + 0.25 * helixPrimary + 0.14 * helixHarmonic + 0.13 * (ionizationNoise * 2.0 - 1.0);
 
-        // Dynamically shift the tail <-> mid <-> tip transition boundary so the light-rod feels alive
-        float gradShift = (helixPrimary * 0.065 + helixHarmonic * 0.03 + (heartbeat - 0.5) * 0.08) * uPulseStrength;
+        // Shimmering electric plasma arc filament streaks wrapping along the rod length
+        float arcWarp = (crackleCoarse - 0.5) * 2.15 + (crackleFine - 0.5) * 0.85;
+        float arcA = abs(sin(angle * 2.0 * chirality + vAlong * (uHelixPitch * 0.54) - uTime * (uWaveSpeed * 0.92) + seedPhase * 0.77 + arcWarp));
+        float arcB = abs(sin(angle * 3.0 * chirality - vAlong * (uHelixPitch * 0.82) - uTime * (uWaveSpeed * 1.32) + seedPhase * 1.41 - arcWarp * 1.25));
+        float filamentA = pow(clamp(1.0 - arcA, 0.0, 1.0), 10.0);
+        float filamentB = pow(clamp(1.0 - arcB, 0.0, 1.0), 14.0);
+        float crackleGate = smoothstep(0.30, 0.84, crackleFine);
+        float arcFilaments = (filamentA * 0.68 + filamentB * 0.92) * (0.42 + 0.88 * crackleGate)
+                           * smoothstep(0.04, 0.20, vAlong) * pow(ndotv, 0.58) * uArcIntensity;
+
+        // Per-bolt hue-shifted color stops (subtle blue<->indigo<->neon-purple or crimson<->scarlet balance)
+        vec3 tipCol = shiftHue(uTipColor, uHueShift * 0.26);
+        vec3 midCol = shiftHue(uMidColor, uHueShift * 0.34);
+        vec3 tailCol = shiftHue(uTailColor, uHueShift * 0.24);
+
+        // Dynamically shift the tail <-> mid <-> tip transition boundary so every light-rod feels alive
+        float gradShift = (helixPrimary * 0.068 + helixHarmonic * 0.032 + (heartbeat - 0.5) * 0.085 + uHueShift * 0.06) * uPulseStrength;
         float g = clamp(vAlong + gradShift, 0.0, 1.0);
 
         // Smooth 3-stop luminous gradient along the rod length (0.0 tail -> 1.0 leading tip)
         float tTailToMid = smoothstep(0.08, 0.44, g);
         float tMidToTip = smoothstep(0.42, 0.86, g);
-        vec3 rodGradient = mix(uTailColor, uMidColor, tTailToMid);
-        rodGradient = mix(rodGradient, uTipColor, tMidToTip);
+        vec3 rodGradient = mix(tailCol, midCol, tTailToMid);
+        rodGradient = mix(rodGradient, tipCol, tMidToTip);
 
         // Uniform glowing light-rod envelope (keeps rear & front rounded caps smoothly luminous)
         float tailCap = smoothstep(0.0, 0.085, vAlong);
@@ -519,17 +603,18 @@ function createPlasmaBoltMaterial(
         // Smooth luminous Fresnel plasma aura with crisp HDR bloom (> 1.18) and zero hard dark edges
         float edgeFeather = smoothstep(0.0, 0.24, ndotv);
         float auraProfile = pow(ndotv, 0.85) * edgeFeather;
-        float waveMod = 0.78 + 0.42 * livingWave + 0.16 * heartbeat;
+        float waveMod = 0.76 + 0.42 * livingWave + 0.16 * heartbeat + 0.14 * crackleFine;
         vec3 auraCol = rodGradient * (auraProfile * waveMod * rodBodyEnv * noseSurge * uAuraIntensity);
 
-        // Razor-bright incandescent axial core running cleanly down the center of the rod
+        // Razor-bright incandescent axial core + shimmering electric plasma arc filaments
         float corePulse = 0.90 + 0.14 * livingWave + 0.08 * heartbeat;
         float axialCore = pow(ndotv, 2.8) * smoothstep(0.03, 0.16, vAlong);
         float noseCore = pow(ndotv, 1.8) * smoothstep(0.76, 0.98, vAlong) * 0.42;
+        vec3 arcCol = mix(tipCol, uCoreColor, 0.58) * (arcFilaments * rodBodyEnv * 0.78);
         vec3 coreCol = uCoreColor * ((axialCore + noseCore) * corePulse * noseSurge);
 
-        vec3 col = auraCol + coreCol;
-        float alpha = clamp(edgeFeather * (0.48 + 0.52 * tailCap), 0.0, 1.0);
+        vec3 col = auraCol + coreCol + arcCol;
+        float alpha = clamp(edgeFeather * (0.48 + 0.52 * tailCap) + arcFilaments * 0.25, 0.0, 1.0);
         gl_FragColor = vec4(col, alpha);
       }
     `,
@@ -604,10 +689,70 @@ function createTipGlareMaterial(
   });
 }
 
-function createMachPlumeMaterial(timeUniform: { value: number }): THREE.ShaderMaterial {
+interface MachPlumeVariantConfig {
+  seed: number;
+  diamondFreq: number;
+  diamondSpeed: number;
+  tintShift: number;
+  turbulence: number;
+}
+
+function createMachPlumeMaterial(
+  timeUniform: { value: number },
+  crimson = false,
+  variant: MachPlumeVariantConfig = {
+    seed: 0,
+    diamondFreq: 26.0,
+    diamondSpeed: 8.5,
+    tintShift: 0,
+    turbulence: 0.24,
+  },
+): THREE.ShaderMaterial {
+  const shift = variant.tintShift; // -1 (brighter gold-amber) .. +1 (deeper crimson-amber)
+  const outerFlame = crimson
+    ? new THREE.Vector3(
+        2.55 + shift * 0.28,
+        Math.max(0.08, 0.20 - shift * 0.10),
+        Math.max(0.05, 0.11 + shift * 0.05),
+      )
+    : new THREE.Vector3(
+        2.08 + shift * 0.34,
+        Math.max(0.24, 0.62 - shift * 0.24),
+        Math.max(0.05, 0.10 - shift * 0.04),
+      );
+  const innerFlame = crimson
+    ? new THREE.Vector3(
+        3.48 + shift * 0.22,
+        Math.max(0.45, 0.86 - shift * 0.26),
+        Math.max(0.10, 0.20 - shift * 0.06),
+      )
+    : new THREE.Vector3(
+        3.05 + shift * 0.32,
+        Math.max(1.05, 1.72 - shift * 0.42),
+        Math.max(0.18, 0.44 - shift * 0.16),
+      );
+  const shockHot = crimson
+    ? new THREE.Vector3(
+        3.92 + shift * 0.14,
+        Math.max(2.05, 2.62 - shift * 0.35),
+        Math.max(1.35, 1.88 - shift * 0.32),
+      )
+    : new THREE.Vector3(
+        3.62 + shift * 0.16,
+        Math.max(2.55, 3.08 - shift * 0.30),
+        Math.max(1.65, 2.22 - shift * 0.36),
+      );
+
   return new THREE.ShaderMaterial({
     uniforms: {
       uTime: timeUniform,
+      uOuterFlame: { value: outerFlame },
+      uInnerFlame: { value: innerFlame },
+      uShockHot: { value: shockHot },
+      uSeed: { value: variant.seed },
+      uDiamondFreq: { value: variant.diamondFreq },
+      uDiamondSpeed: { value: variant.diamondSpeed },
+      uTurbulence: { value: variant.turbulence },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -624,31 +769,68 @@ function createMachPlumeMaterial(timeUniform: { value: number }): THREE.ShaderMa
     `,
     fragmentShader: /* glsl */ `
       uniform float uTime;
+      uniform vec3 uOuterFlame;
+      uniform vec3 uInnerFlame;
+      uniform vec3 uShockHot;
+      uniform float uSeed;
+      uniform float uDiamondFreq;
+      uniform float uDiamondSpeed;
+      uniform float uTurbulence;
 
       varying vec2 vUv;
       varying vec3 vNormalView;
       varying vec3 vViewDir;
 
+      float hash21(vec2 p) {
+        p = fract(p * vec2(127.1, 311.7));
+        p += dot(p, p + 34.23);
+        return fract(p.x * p.y);
+      }
+
+      float vnoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+
       void main() {
         float ndotv = abs(dot(normalize(vNormalView), normalize(vViewDir)));
         float nozzleProx = vUv.y; // 1.0 at rocket nozzle exit, 0.0 at trailing tip
+        float angle = vUv.x * 6.2831853;
 
-        float flicker = 0.88 + 0.14 * sin(uTime * 58.0 + nozzleProx * 10.0) + 0.08 * sin(uTime * 97.0);
+        // Turbulent supersonic rocket exhaust roar (unique per plume variant)
+        float n1 = vnoise(vec2(
+          cos(angle) * 2.1 + uSeed * 3.7,
+          (1.0 - nozzleProx) * 11.5 - uTime * 28.0 + uSeed * 5.3
+        ));
+        float n2 = vnoise(vec2(
+          sin(angle) * 3.4 - uSeed * 6.1,
+          (1.0 - nozzleProx) * 24.0 - uTime * 46.0 + uSeed * 11.9
+        ));
+        float turb = (0.62 * n1 + 0.38 * n2) * 2.0 - 1.0;
 
-        // Standing Mach shock diamond pressure nodes along supersonic core
-        float shockWave = pow(max(0.0, cos((1.0 - nozzleProx) * 26.0 - uTime * 8.5)), 5.0);
-        float diamonds = shockWave * smoothstep(0.14, 0.88, nozzleProx) * pow(ndotv, 2.0);
+        float flicker = 0.86
+          + 0.14 * sin(uTime * (54.0 + fract(uSeed * 0.13) * 16.0) + nozzleProx * 10.0 + uSeed * 4.2)
+          + 0.09 * sin(uTime * 97.0 + uSeed * 9.7)
+          + turb * uTurbulence * 0.55;
 
-        // Hot amber-white inner core + roaring orange outer plasma cone
-        float core = pow(ndotv, 2.6) * smoothstep(0.10, 0.84, nozzleProx);
-        float sheath = pow(ndotv, 1.1) * smoothstep(0.02, 0.34, ndotv) * smoothstep(0.0, 0.56, nozzleProx);
+        // Standing Mach shock diamond pressure nodes with per-variant count/spacing & turbulent shimmer
+        float shockCoord = (1.0 - nozzleProx) * uDiamondFreq - uTime * uDiamondSpeed + uSeed * 3.1 + turb * 0.85;
+        float shockWave = pow(max(0.0, cos(shockCoord)), 4.8);
+        float diamonds = shockWave * smoothstep(0.12, 0.89, nozzleProx) * pow(ndotv, 1.9);
+
+        // Hot inner core + roaring turbulent outer plasma sheath
+        float core = pow(ndotv, 2.55) * smoothstep(0.08, 0.84, nozzleProx + turb * 0.06);
+        float sheath = pow(ndotv, 1.08) * smoothstep(0.02, 0.34, ndotv)
+                     * smoothstep(0.0, 0.56, nozzleProx + turb * uTurbulence * 0.35);
         float throatFade = smoothstep(1.0, 0.94, nozzleProx);
 
-        vec3 outerFlame = vec3(2.05, 0.58, 0.09);
-        vec3 innerFlame = vec3(3.0, 1.65, 0.42);
-        vec3 shockHot = vec3(3.6, 3.05, 2.2);
-
-        vec3 col = (sheath * outerFlame + core * innerFlame + diamonds * shockHot) * flicker;
+        vec3 col = (sheath * uOuterFlame + core * uInnerFlame + diamonds * uShockHot) * max(0.35, flicker);
         float alpha = clamp((sheath * 0.85 + core + diamonds) * (0.55 + 0.45 * throatFade), 0.0, 1.0);
         gl_FragColor = vec4(col, alpha);
       }
@@ -663,6 +845,7 @@ function createMachPlumeMaterial(timeUniform: { value: number }): THREE.ShaderMa
 function createMissileRibbonMaterial(
   timeUniform: { value: number },
   seed: number,
+  crimsonExhaust = false,
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
@@ -670,6 +853,26 @@ function createMissileRibbonMaterial(
       uOpacity: { value: 0.96 },
       uFadeProgress: { value: 0.0 },
       uSeed: { value: seed },
+      uExhaustOuter: {
+        value: crimsonExhaust
+          ? new THREE.Vector3(2.85, 0.32, 0.16)
+          : new THREE.Vector3(2.35, 0.92, 0.18),
+      },
+      uExhaustInner: {
+        value: crimsonExhaust
+          ? new THREE.Vector3(3.65, 1.55, 0.55)
+          : new THREE.Vector3(3.35, 2.45, 1.15),
+      },
+      uSmokeShadow: {
+        value: crimsonExhaust
+          ? new THREE.Vector3(0.62, 0.65, 0.72)
+          : new THREE.Vector3(0.40, 0.43, 0.50),
+      },
+      uSmokeSunlit: {
+        value: crimsonExhaust
+          ? new THREE.Vector3(1.04, 1.02, 1.00)
+          : new THREE.Vector3(0.97, 0.94, 0.89),
+      },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -683,6 +886,10 @@ function createMissileRibbonMaterial(
       uniform float uOpacity;
       uniform float uFadeProgress;
       uniform float uSeed;
+      uniform vec3 uExhaustOuter;
+      uniform vec3 uExhaustInner;
+      uniform vec3 uSmokeShadow;
+      uniform vec3 uSmokeSunlit;
 
       varying vec2 vUv;
 
@@ -725,28 +932,26 @@ function createMissileRibbonMaterial(
         float n2 = fbm(smokeUv * 2.35 + vec2(4.2, -uTime * 1.45));
         float billow = 0.64 * n1 + 0.36 * n2;
 
-        // Near rocket head (vUv.x < 0.18): blazing HDR molten gold-orange exhaust (>2.0)
+        // Near rocket head (vUv.x < 0.18): blazing HDR molten exhaust (>2.0)
         float heatActive = clamp(1.0 - uFadeProgress * 2.2, 0.0, 1.0);
         float headMask = (1.0 - smoothstep(0.02, 0.20, along)) * heatActive;
         float hotCore = exp(-lat * lat * 4.5);
         float exhaustFlicker = 0.90 + 0.14 * sin(uTime * 54.0 + along * 28.0 + uSeed * 9.0);
         vec3 exhaustCol = mix(
-          vec3(2.35, 0.92, 0.18),
-          vec3(3.35, 2.45, 1.15),
+          uExhaustOuter,
+          uExhaustInner,
           clamp(hotCore * (1.0 - along * 3.2), 0.0, 1.0)
         ) * exhaustFlicker;
 
         // Mid-to-tail (vUv.x >= 0.18): dense curling sunlit rocket smoke (reads in space & bright sky!)
         float lightGrad = 0.52 + 0.48 * vUv.y;
         float smokeShade = clamp(billow * 0.72 + lightGrad * 0.38, 0.0, 1.0);
-        vec3 smokeShadow = vec3(0.40, 0.43, 0.50);
-        vec3 smokeSunlit = vec3(0.97, 0.94, 0.89);
-        vec3 smokeCol = mix(smokeShadow, smokeSunlit, smokeShade);
+        vec3 smokeCol = mix(uSmokeShadow, uSmokeSunlit, smokeShade);
 
         // Glowing hot embers carried inside early turbulent rocket-wash
         float emberZone = smoothstep(0.06, 0.16, along) * (1.0 - smoothstep(0.20, 0.45, along)) * heatActive;
         float emberSpark = smoothstep(0.66, 0.85, n2) * (1.0 - smoothstep(0.2, 0.88, lat));
-        vec3 emberCol = vec3(2.65, 1.18, 0.22) * (emberZone * emberSpark * 1.15);
+        vec3 emberCol = uExhaustOuter * (emberZone * emberSpark * 1.15);
 
         // Soft feathered turbulent edges & graceful tail dissipation
         float edgeRagged = (billow - 0.48) * 0.42;
@@ -1060,27 +1265,59 @@ export class CombatSystem {
   private readonly pickupRingBGeo = new THREE.TorusGeometry(3.85, 0.10, 8, 36);
   private readonly pickupAuraGeo = new THREE.SphereGeometry(4.3, 18, 14);
 
-  // Custom HDR Plasma Bolt & Tip-Glare ShaderMaterials (blooming cleanly > 1.18!)
-  private readonly playerLaserBoltMat: THREE.ShaderMaterial;
+  // Custom HDR Plasma Bolt Variant Pools & Tip-Glare ShaderMaterials (zero runtime compile stutter!)
+  private readonly playerLaserBoltMats: THREE.ShaderMaterial[];
   private readonly playerLaserGlareMat: THREE.ShaderMaterial;
-  private readonly overchargeBoltMat: THREE.ShaderMaterial;
+  private readonly overchargeBoltMats: THREE.ShaderMaterial[];
   private readonly overchargeGlareMat: THREE.ShaderMaterial;
-  private readonly enemyLaserBoltMat: THREE.ShaderMaterial;
+  private readonly enemyLaserBoltMats: THREE.ShaderMaterial[];
   private readonly enemyLaserGlareMat: THREE.ShaderMaterial;
-  private readonly counterBoltMat: THREE.ShaderMaterial;
+  private readonly counterBoltMats: THREE.ShaderMaterial[];
   private readonly counterGlareMat: THREE.ShaderMaterial;
-  private readonly flakBoltMat: THREE.ShaderMaterial;
+  private readonly flakBoltMats: THREE.ShaderMaterial[];
   private readonly flakGlareMat: THREE.ShaderMaterial;
 
-  // PBR weathered metallic ordnance & HDR exhaust materials (initialized in constructor with envMap)
+  // PBR weathered metallic ordnance & pre-compiled HDR Mach exhaust plume pools
   private readonly missileBodyMat: THREE.MeshStandardMaterial;
   private readonly missileDarkMetalMat: THREE.MeshStandardMaterial;
   private readonly missileBandMat: THREE.MeshStandardMaterial;
   private readonly missileOpticMat: THREE.MeshStandardMaterial;
   private readonly missileNozzleThroatMat: THREE.MeshStandardMaterial;
   private readonly ordnanceArmorMat: THREE.MeshStandardMaterial;
-  private readonly missilePlumeMat: THREE.ShaderMaterial;
+  private readonly missilePlumeMats: THREE.ShaderMaterial[];
   private readonly missileStarFlareMat: THREE.ShaderMaterial;
+  private readonly enemyMissileBodyMat: THREE.MeshStandardMaterial;
+  private readonly enemyMissileBandMat: THREE.MeshStandardMaterial;
+  private readonly enemyMissileOpticMat: THREE.MeshStandardMaterial;
+  private readonly enemyMissileNozzleThroatMat: THREE.MeshStandardMaterial;
+  private readonly enemyMissilePlumeMats: THREE.ShaderMaterial[];
+  private readonly enemyMissileStarFlareMat: THREE.ShaderMaterial;
+
+  // Pooled real-time fiery-orange PointLights tracking the 2 closest airborne missiles
+  private readonly missileLights: THREE.PointLight[] = [];
+
+  // 1-draw-call zero-allocation InstancedMesh pool for trailing laser plasma ionization sparks
+  private readonly ionSparkGeo = new THREE.BoxGeometry(0.14, 1.0, 0.14);
+  private readonly ionSparkMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.96,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    toneMapped: false,
+  });
+  private readonly ionSparkMesh: THREE.InstancedMesh;
+  private readonly ionSparks: IonSparkSlot[] = [];
+  private ionSparkCursor = 0;
+
+  // Non-repeating variant cursors so consecutive rapid-fire shots always look distinct
+  private lastPlayerBoltIdx = -1;
+  private lastOverchargeBoltIdx = -1;
+  private lastEnemyBoltIdx = -1;
+  private lastCounterBoltIdx = -1;
+  private lastFlakBoltIdx = -1;
+  private lastMissilePlumeIdx = -1;
+  private lastEnemyPlumeIdx = -1;
 
   // Custom HDR Special Ordnance, Torpedo & Repair Pickup ShaderMaterials
   private readonly enemyTorpOrbMat: THREE.ShaderMaterial;
@@ -1107,6 +1344,7 @@ export class CombatSystem {
   private bombRegenTimer = 0;
   private paintTimer = 0;
   private lockBeepTimer = 0;
+  private rwrHapticTimer = 0;
   private cruiserFlakTimer = 0.8;
   private sandboxRespawnTimer = 0;
   private prevCycleSpecial = false;
@@ -1138,6 +1376,8 @@ export class CombatSystem {
   private readonly tmpVecB = new THREE.Vector3();
   private readonly tmpVecC = new THREE.Vector3();
   private readonly tmpVecD = new THREE.Vector3();
+  private readonly tmpTerrainPush = new THREE.Vector3();
+  private readonly tmpTerrainProbe = new THREE.Vector3();
   private readonly tmpHitPos = new THREE.Vector3();
   private readonly tmpHitNormal = new THREE.Vector3();
   private readonly tmpHitSurface = new THREE.Vector3();
@@ -1152,9 +1392,14 @@ export class CombatSystem {
   private readonly orientX = new THREE.Vector3();
   private readonly orientY = new THREE.Vector3();
   private readonly orientZ = new THREE.Vector3();
+  private readonly tmpSparkScale = new THREE.Vector3();
+  private readonly tmpSparkColor = new THREE.Color();
+  private readonly tmpSparkDir = new THREE.Vector3();
   private readonly tmpMat4 = new THREE.Matrix4();
   private readonly tmpQuat = new THREE.Quaternion();
+  private readonly tmpEuler = new THREE.Euler();
   private readonly unitY = new THREE.Vector3(0, 1, 0);
+  private readonly unitX = new THREE.Vector3(1, 0, 0);
   private readonly worldUp = new THREE.Vector3(0, 1, 0);
   private readonly valkyrieShieldRadii = new THREE.Vector3(8.2, 3.1, 10.2);
   private readonly raiderShieldRadii = new THREE.Vector3(6.4, 3.0, 8.6);
@@ -1175,16 +1420,100 @@ export class CombatSystem {
     this.onCameraShake = onCameraShake;
     this.onHaptic = onHaptic;
 
-    // 1. Living Blue-to-Purple HDR Light-Rod & Anamorphic Tip-Glare Materials
-    this.playerLaserBoltMat = createPlasmaBoltMaterial(this.sharedTimeUniform, {
-      tipColor: new THREE.Vector3(0.32, 1.35, 3.4),
-      midColor: new THREE.Vector3(0.28, 0.52, 3.2),
-      tailColor: new THREE.Vector3(1.85, 0.24, 3.15),
-      coreColor: new THREE.Vector3(2.8, 3.1, 3.8),
-      auraIntensity: 1.05,
-      waveSpeed: 36.0,
-      pulseStrength: 1.0,
-    });
+    // 1. Pre-Compiled Living Blue<->Indigo<->Neon-Purple HDR Light-Rod Variant Pools (zero runtime compile stutter!)
+    const playerBoltSpecs: Array<{
+      seed: number;
+      hueShift: number;
+      waveSpeed: number;
+      helixPitch: number;
+      pulseStrength: number;
+      arcIntensity: number;
+      tip: [number, number, number];
+      mid: [number, number, number];
+      tail: [number, number, number];
+    }> = [
+      {
+        seed: 7.4,
+        hueShift: -0.9,
+        waveSpeed: 33.5,
+        helixPitch: 15.2,
+        pulseStrength: 0.92,
+        arcIntensity: 0.95,
+        tip: [0.26, 1.58, 3.55],
+        mid: [0.22, 0.72, 3.3],
+        tail: [1.35, 0.28, 3.15],
+      },
+      {
+        seed: 23.8,
+        hueShift: -0.45,
+        waveSpeed: 37.0,
+        helixPitch: 18.0,
+        pulseStrength: 1.04,
+        arcIntensity: 1.15,
+        tip: [0.32, 1.38, 3.45],
+        mid: [0.28, 0.54, 3.25],
+        tail: [1.82, 0.24, 3.2],
+      },
+      {
+        seed: 41.2,
+        hueShift: 0.0,
+        waveSpeed: 40.5,
+        helixPitch: 20.6,
+        pulseStrength: 1.12,
+        arcIntensity: 1.28,
+        tip: [0.38, 1.28, 3.45],
+        mid: [0.42, 0.48, 3.3],
+        tail: [2.05, 0.22, 3.25],
+      },
+      {
+        seed: 59.6,
+        hueShift: 0.42,
+        waveSpeed: 35.2,
+        helixPitch: 16.8,
+        pulseStrength: 0.98,
+        arcIntensity: 1.1,
+        tip: [0.46, 1.18, 3.5],
+        mid: [0.62, 0.40, 3.35],
+        tail: [2.25, 0.22, 3.2],
+      },
+      {
+        seed: 76.1,
+        hueShift: 0.85,
+        waveSpeed: 43.0,
+        helixPitch: 22.8,
+        pulseStrength: 1.18,
+        arcIntensity: 1.35,
+        tip: [0.58, 1.12, 3.55],
+        mid: [0.85, 0.34, 3.4],
+        tail: [2.45, 0.24, 3.25],
+      },
+      {
+        seed: 93.5,
+        hueShift: -0.22,
+        waveSpeed: 31.8,
+        helixPitch: 14.4,
+        pulseStrength: 0.9,
+        arcIntensity: 1.05,
+        tip: [0.30, 1.46, 3.5],
+        mid: [0.32, 0.62, 3.28],
+        tail: [1.65, 0.26, 3.18],
+      },
+    ];
+    this.playerLaserBoltMats = playerBoltSpecs.map((spec) =>
+      createPlasmaBoltMaterial(this.sharedTimeUniform, {
+        tipColor: new THREE.Vector3(...spec.tip),
+        midColor: new THREE.Vector3(...spec.mid),
+        tailColor: new THREE.Vector3(...spec.tail),
+        coreColor: new THREE.Vector3(2.85, 3.12, 3.85),
+        auraIntensity: 1.06,
+        waveSpeed: spec.waveSpeed,
+        pulseStrength: spec.pulseStrength,
+        seed: spec.seed,
+        hueShift: spec.hueShift,
+        helixPitch: spec.helixPitch,
+        arcIntensity: spec.arcIntensity,
+      }),
+    );
     this.playerLaserGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
       0xeef8ff,
@@ -1193,15 +1522,33 @@ export class CombatSystem {
       1.85,
       0xa855ff,
     );
-    this.overchargeBoltMat = createPlasmaBoltMaterial(this.sharedTimeUniform, {
-      tipColor: new THREE.Vector3(0.85, 2.35, 4.1),
-      midColor: new THREE.Vector3(0.38, 0.88, 3.9),
-      tailColor: new THREE.Vector3(2.85, 0.28, 3.65),
-      coreColor: new THREE.Vector3(3.6, 3.9, 4.5),
-      auraIntensity: 1.22,
-      waveSpeed: 48.0,
-      pulseStrength: 1.3,
-    });
+
+    const overchargeBoltSpecs: Array<{
+      seed: number;
+      hueShift: number;
+      waveSpeed: number;
+      helixPitch: number;
+      arcIntensity: number;
+    }> = [
+      { seed: 13.7, hueShift: -0.75, waveSpeed: 45.0, helixPitch: 17.5, arcIntensity: 1.3 },
+      { seed: 48.3, hueShift: 0.08, waveSpeed: 50.5, helixPitch: 21.2, arcIntensity: 1.45 },
+      { seed: 82.9, hueShift: 0.82, waveSpeed: 54.0, helixPitch: 24.0, arcIntensity: 1.55 },
+    ];
+    this.overchargeBoltMats = overchargeBoltSpecs.map((spec) =>
+      createPlasmaBoltMaterial(this.sharedTimeUniform, {
+        tipColor: new THREE.Vector3(0.85, 2.35, 4.1),
+        midColor: new THREE.Vector3(0.38, 0.88, 3.9),
+        tailColor: new THREE.Vector3(2.85, 0.28, 3.65),
+        coreColor: new THREE.Vector3(3.6, 3.9, 4.5),
+        auraIntensity: 1.22,
+        waveSpeed: spec.waveSpeed,
+        pulseStrength: 1.3,
+        seed: spec.seed,
+        hueShift: spec.hueShift,
+        helixPitch: spec.helixPitch,
+        arcIntensity: spec.arcIntensity,
+      }),
+    );
     this.overchargeGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
       0xffffff,
@@ -1210,15 +1557,34 @@ export class CombatSystem {
       2.1,
       0xd85cff,
     );
-    this.enemyLaserBoltMat = createPlasmaBoltMaterial(this.sharedTimeUniform, {
-      tipColor: new THREE.Vector3(3.6, 1.55, 0.42),
-      midColor: new THREE.Vector3(3.35, 0.24, 0.38),
-      tailColor: new THREE.Vector3(2.45, 0.14, 0.82),
-      coreColor: new THREE.Vector3(3.8, 2.75, 2.35),
-      auraIntensity: 1.05,
-      waveSpeed: 30.0,
-      pulseStrength: 0.9,
-    });
+
+    const enemyBoltSpecs: Array<{
+      seed: number;
+      hueShift: number;
+      waveSpeed: number;
+      helixPitch: number;
+      arcIntensity: number;
+    }> = [
+      { seed: 11.2, hueShift: -0.85, waveSpeed: 27.5, helixPitch: 15.5, arcIntensity: 0.92 },
+      { seed: 36.8, hueShift: -0.22, waveSpeed: 31.0, helixPitch: 18.4, arcIntensity: 1.08 },
+      { seed: 64.5, hueShift: 0.35, waveSpeed: 34.5, helixPitch: 21.0, arcIntensity: 1.18 },
+      { seed: 89.1, hueShift: 0.88, waveSpeed: 29.0, helixPitch: 16.8, arcIntensity: 1.02 },
+    ];
+    this.enemyLaserBoltMats = enemyBoltSpecs.map((spec) =>
+      createPlasmaBoltMaterial(this.sharedTimeUniform, {
+        tipColor: new THREE.Vector3(3.6, 1.55, 0.42),
+        midColor: new THREE.Vector3(3.35, 0.24, 0.38),
+        tailColor: new THREE.Vector3(2.45, 0.14, 0.82),
+        coreColor: new THREE.Vector3(3.8, 2.75, 2.35),
+        auraIntensity: 1.05,
+        waveSpeed: spec.waveSpeed,
+        pulseStrength: 0.92,
+        seed: spec.seed,
+        hueShift: spec.hueShift,
+        helixPitch: spec.helixPitch,
+        arcIntensity: spec.arcIntensity,
+      }),
+    );
     this.enemyLaserGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
       0xfff0e6,
@@ -1227,15 +1593,32 @@ export class CombatSystem {
       1.6,
       0xff5a28,
     );
-    this.counterBoltMat = createPlasmaBoltMaterial(this.sharedTimeUniform, {
-      tipColor: new THREE.Vector3(0.95, 2.45, 4.2),
-      midColor: new THREE.Vector3(0.42, 0.95, 4.0),
-      tailColor: new THREE.Vector3(2.55, 0.36, 3.85),
-      coreColor: new THREE.Vector3(3.8, 4.0, 4.6),
-      auraIntensity: 1.25,
-      waveSpeed: 52.0,
-      pulseStrength: 1.35,
-    });
+
+    const counterBoltSpecs: Array<{
+      seed: number;
+      hueShift: number;
+      waveSpeed: number;
+      helixPitch: number;
+    }> = [
+      { seed: 19.4, hueShift: -0.65, waveSpeed: 49.0, helixPitch: 18.8 },
+      { seed: 53.7, hueShift: 0.1, waveSpeed: 53.5, helixPitch: 22.0 },
+      { seed: 87.2, hueShift: 0.72, waveSpeed: 57.0, helixPitch: 24.5 },
+    ];
+    this.counterBoltMats = counterBoltSpecs.map((spec) =>
+      createPlasmaBoltMaterial(this.sharedTimeUniform, {
+        tipColor: new THREE.Vector3(0.95, 2.45, 4.2),
+        midColor: new THREE.Vector3(0.42, 0.95, 4.0),
+        tailColor: new THREE.Vector3(2.55, 0.36, 3.85),
+        coreColor: new THREE.Vector3(3.8, 4.0, 4.6),
+        auraIntensity: 1.25,
+        waveSpeed: spec.waveSpeed,
+        pulseStrength: 1.35,
+        seed: spec.seed,
+        hueShift: spec.hueShift,
+        helixPitch: spec.helixPitch,
+        arcIntensity: 1.5,
+      }),
+    );
     this.counterGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
       0xffffff,
@@ -1244,15 +1627,32 @@ export class CombatSystem {
       2.15,
       0xc460ff,
     );
-    this.flakBoltMat = createPlasmaBoltMaterial(this.sharedTimeUniform, {
-      tipColor: new THREE.Vector3(1.15, 3.35, 2.55),
-      midColor: new THREE.Vector3(0.24, 2.75, 1.65),
-      tailColor: new THREE.Vector3(0.12, 1.85, 1.55),
-      coreColor: new THREE.Vector3(2.8, 3.6, 3.25),
-      auraIntensity: 1.0,
-      waveSpeed: 26.0,
-      pulseStrength: 0.8,
-    });
+
+    const flakBoltSpecs: Array<{
+      seed: number;
+      hueShift: number;
+      waveSpeed: number;
+      helixPitch: number;
+    }> = [
+      { seed: 15.1, hueShift: -0.6, waveSpeed: 24.0, helixPitch: 15.0 },
+      { seed: 47.6, hueShift: 0.05, waveSpeed: 27.5, helixPitch: 18.2 },
+      { seed: 79.3, hueShift: 0.65, waveSpeed: 30.5, helixPitch: 20.8 },
+    ];
+    this.flakBoltMats = flakBoltSpecs.map((spec) =>
+      createPlasmaBoltMaterial(this.sharedTimeUniform, {
+        tipColor: new THREE.Vector3(1.15, 3.35, 2.55),
+        midColor: new THREE.Vector3(0.24, 2.75, 1.65),
+        tailColor: new THREE.Vector3(0.12, 1.85, 1.55),
+        coreColor: new THREE.Vector3(2.8, 3.6, 3.25),
+        auraIntensity: 1.0,
+        waveSpeed: spec.waveSpeed,
+        pulseStrength: 0.82,
+        seed: spec.seed,
+        hueShift: spec.hueShift,
+        helixPitch: spec.helixPitch,
+        arcIntensity: 0.95,
+      }),
+    );
     this.flakGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
       0xf0fff9,
@@ -1262,7 +1662,7 @@ export class CombatSystem {
       0x1ae8c4,
     );
 
-    // 2. Sculpted PBR Weathered Metallic Ordnance & HDR Mach Exhaust Materials
+    // 2. Sculpted PBR Weathered Metallic Ordnance & 4-Variant Pre-Compiled HDR Mach Plume Pools
     const titaniumTex = createWeatheredTitaniumTexture();
     this.missileBodyMat = new THREE.MeshStandardMaterial({
       color: 0xe6edf5,
@@ -1307,13 +1707,70 @@ export class CombatSystem {
       envMap: this.envMap,
       envMapIntensity: 1.45,
     });
-    this.missilePlumeMat = createMachPlumeMaterial(this.sharedTimeUniform);
+
+    const plumeVariants: MachPlumeVariantConfig[] = [
+      { seed: 6.3, diamondFreq: 21.5, diamondSpeed: 7.4, tintShift: -0.75, turbulence: 0.24 },
+      { seed: 31.9, diamondFreq: 26.0, diamondSpeed: 9.2, tintShift: -0.15, turbulence: 0.28 },
+      { seed: 58.4, diamondFreq: 30.5, diamondSpeed: 10.8, tintShift: 0.4, turbulence: 0.32 },
+      { seed: 84.7, diamondFreq: 24.0, diamondSpeed: 8.1, tintShift: 0.85, turbulence: 0.26 },
+    ];
+    this.missilePlumeMats = plumeVariants.map((variant) =>
+      createMachPlumeMaterial(this.sharedTimeUniform, false, variant),
+    );
     this.missileStarFlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
       0xfff9e2,
       0xff9824,
       3.1,
       1.7,
+    );
+    this.enemyMissileBodyMat = new THREE.MeshStandardMaterial({
+      color: 0x2a2f3a,
+      map: titaniumTex,
+      metalness: 0.82,
+      roughness: 0.3,
+      envMap: this.envMap,
+      envMapIntensity: 1.45,
+    });
+    this.enemyMissileBandMat = new THREE.MeshStandardMaterial({
+      color: 0xe61c34,
+      emissive: new THREE.Color(0x6e0814),
+      emissiveIntensity: 0.85,
+      metalness: 0.35,
+      roughness: 0.4,
+      envMap: this.envMap,
+      envMapIntensity: 1.15,
+    });
+    this.enemyMissileOpticMat = new THREE.MeshStandardMaterial({
+      color: 0xff2842,
+      emissive: new THREE.Color(0xff182e),
+      emissiveIntensity: 3.8,
+      metalness: 0.2,
+      roughness: 0.12,
+      envMap: this.envMap,
+    });
+    this.enemyMissileNozzleThroatMat = new THREE.MeshStandardMaterial({
+      color: 0xff7048,
+      emissive: new THREE.Color(0xff2c14),
+      emissiveIntensity: 3.8,
+      roughness: 0.22,
+    });
+    const enemyPlumeVariants: MachPlumeVariantConfig[] = [
+      { seed: 12.8, diamondFreq: 22.5, diamondSpeed: 8.8, tintShift: -0.65, turbulence: 0.28 },
+      { seed: 39.2, diamondFreq: 27.5, diamondSpeed: 10.6, tintShift: -0.05, turbulence: 0.32 },
+      { seed: 67.5, diamondFreq: 32.0, diamondSpeed: 12.2, tintShift: 0.55, turbulence: 0.36 },
+      { seed: 91.4, diamondFreq: 25.0, diamondSpeed: 9.5, tintShift: 0.9, turbulence: 0.3 },
+    ];
+    this.enemyMissilePlumeMats = enemyPlumeVariants.map((variant) =>
+      createMachPlumeMaterial(this.sharedTimeUniform, true, variant),
+    );
+    this.enemyMissileStarFlareMat = createTipGlareMaterial(
+      this.sharedTimeUniform,
+      0xfff2e4,
+      0xff2a1e,
+      3.45,
+      1.85,
+      0xff6b24,
     );
 
     // 3. AAA Special Ordnance, Enemy Torpedoes & Repair Pickup HDR ShaderMaterials
@@ -1389,6 +1846,46 @@ export class CombatSystem {
       0x24ffa8,
       1.85,
     );
+
+    // 4. Pooled real-time fiery-orange PointLights for closest airborne missiles (lights up ships & wings!)
+    for (let i = 0; i < 2; i++) {
+      const light = new THREE.PointLight(0xff7b24, 0, 58, 2);
+      light.position.set(0, -9999, 0);
+      this.combatRoot.add(light);
+      this.missileLights.push(light);
+    }
+
+    // 5. 1-draw-call pooled trailing plasma ionization spark slivers for laser rods
+    const sparkPoolSize = 64;
+    this.ionSparkMesh = new THREE.InstancedMesh(
+      this.ionSparkGeo,
+      this.ionSparkMat,
+      sparkPoolSize,
+    );
+    this.ionSparkMesh.frustumCulled = false;
+    this.ionSparkMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.tmpMat4.makeScale(0, 0, 0);
+    this.tmpSparkColor.setRGB(1, 1, 1);
+    for (let i = 0; i < sparkPoolSize; i++) {
+      this.ionSparks.push({
+        active: false,
+        age: 0,
+        lifetime: 0.18,
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        baseLength: 1.0,
+        baseRadius: 1.0,
+        baseColor: new THREE.Color(1, 1, 1),
+      });
+      this.ionSparkMesh.setMatrixAt(i, this.tmpMat4);
+      this.ionSparkMesh.setColorAt(i, this.tmpSparkColor);
+    }
+    this.ionSparkMesh.instanceMatrix.needsUpdate = true;
+    if (this.ionSparkMesh.instanceColor) {
+      this.ionSparkMesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+      this.ionSparkMesh.instanceColor.needsUpdate = true;
+    }
+    this.combatRoot.add(this.ionSparkMesh);
 
     this.combatRoot.name = 'CombatSystemRoot';
     this.scene.add(this.combatRoot);
@@ -1475,6 +1972,9 @@ export class CombatSystem {
     player.hitConfirmTimer = 0;
     player.killConfirmTimer = 0;
     player.threatIncoming = false;
+    player.enemyLockProgress = 0;
+    player.incomingMissileDist = -1;
+    player.incomingMissileEvadeNow = false;
     player.calloutText = '';
     player.calloutColor = 'cyan';
     player.calloutTimer = 0;
@@ -1491,6 +1991,7 @@ export class CombatSystem {
     this.bombRegenTimer = 0;
     this.paintTimer = 0;
     this.lockBeepTimer = 0;
+    this.rwrHapticTimer = 0;
     this.cruiserFlakTimer = 0.7;
     this.sandboxRespawnTimer = 0;
     this.prevCycleSpecial = false;
@@ -1601,6 +2102,7 @@ export class CombatSystem {
     valkyrie: ValkyrieRig,
     cruiser: StarCruiserRig,
     mission: MissionState,
+    terrainPushout?: TerrainPushoutFn,
   ): void {
     const step = Math.min(dt, 0.05);
     const realStep = Math.min(realDt, 0.05);
@@ -1660,13 +2162,18 @@ export class CombatSystem {
     if (mission.phase !== 'active') {
       this.incomingThreats.length = 0;
       player.threatIncoming = false;
-      this.updateProjectiles(step, realStep, player, tuning, cruiser, mission, false);
+      player.enemyLockProgress = 0;
+      player.incomingMissileDist = -1;
+      player.incomingMissileEvadeNow = false;
+      this.updateProjectiles(step, realStep, player, tuning, cruiser, mission, false, terrainPushout);
+      this.updateMissileLights(time, player.position);
+      this.updateIonSparks(realStep);
       this.updatePickups(step, time, player, mission, false);
       return;
     }
 
-    // Track maneuver timing (for Perfect Deflect window & loop quips)
-    this.handleManeuverTracking(realStep, player, mission);
+    // Track maneuver timing (for Perfect Deflect window, Behind Enemy Lines missile break & loop quips)
+    this.handleManeuverTracking(realStep, player, valkyrie, mission);
 
     // Ship Mind "Grid-Time" Overclock
     this.updateGridTime(realStep, player, input, tuning, mission);
@@ -1689,17 +2196,21 @@ export class CombatSystem {
     // Player primary lasers & always-available FPS specials
     this.handlePlayerWeapons(realStep, player, input, tuning, valkyrie, mission);
 
-    // Enemy raider AI flight, EMP stun, attached limpets & weapons
-    this.updateEnemies(step, time, player, cruiser, mission);
+    // Enemy raider AI flight, death spirals, RWR lock-on, EMP stun, attached limpets & weapons
+    this.updateEnemies(step, time, player, cruiser, mission, terrainPushout);
 
     // Friendly Star Cruiser ambient point-defense flak (paused in pure 1v1 Duel)
     this.updateCruiserPointDefense(step, cruiser, mission);
 
-    // Move projectiles, resolve Perfect Deflects & collisions
-    this.updateProjectiles(step, realStep, player, tuning, cruiser, mission, true);
+    // Move projectiles, resolve Perfect Deflects, hunter missiles & terrain collisions
+    this.updateProjectiles(step, realStep, player, tuning, cruiser, mission, true, terrainPushout);
 
-    // Compute live telegraphed incoming threat arcs for HUD
-    this.updateIncomingThreats(player);
+    // Real-time fiery-orange PointLight tracking for the 2 closest airborne missiles & trailing laser sparks
+    this.updateMissileLights(time, player.position);
+    this.updateIonSparks(realStep);
+
+    // Compute live telegraphed incoming threat arcs & RWR missile warnings for HUD/Audio
+    this.updateIncomingThreats(realStep, player);
 
     // Update nanite repair cells
     this.updatePickups(step, time, player, mission, true);
@@ -1715,7 +2226,7 @@ export class CombatSystem {
     const snapshots: EnemySnapshot[] = [];
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
-      if (!e.alive) continue;
+      if (!e.alive || e.dying) continue;
       snapshots.push({
         id: e.id,
         name: e.name,
@@ -1770,7 +2281,7 @@ export class CombatSystem {
   ): THREE.Vector3 | null {
     if (!targetId) return null;
     const enemy = this.findEnemyById(targetId);
-    if (!enemy || !enemy.alive) return null;
+    if (!enemy || !enemy.alive || enemy.dying) return null;
     return this.computeInterceptPoint(
       playerPos,
       enemy.position,
@@ -1809,6 +2320,18 @@ export class CombatSystem {
     }
     this.pickups.length = 0;
 
+    for (let i = 0; i < this.missileLights.length; i++) {
+      this.missileLights[i].intensity = 0;
+      this.missileLights[i].position.set(0, -9999, 0);
+    }
+
+    this.tmpMat4.makeScale(0, 0, 0);
+    for (let i = 0; i < this.ionSparks.length; i++) {
+      this.ionSparks[i].active = false;
+      this.ionSparkMesh.setMatrixAt(i, this.tmpMat4);
+    }
+    this.ionSparkMesh.instanceMatrix.needsUpdate = true;
+
     this.pendingMissileQueue.length = 0;
     this.incomingThreats.length = 0;
     this.announcedThreatIds.clear();
@@ -1819,9 +2342,20 @@ export class CombatSystem {
   private handleManeuverTracking(
     realDt: number,
     player: PlayerState,
+    valkyrie: ValkyrieRig,
     mission: MissionState,
   ): void {
     if (player.activeManeuver !== this.prevManeuver) {
+      const wasNone = this.prevManeuver === 'none';
+      const inManeuver =
+        player.activeManeuver === 'loop' ||
+        player.activeManeuver === 'roll_left' ||
+        player.activeManeuver === 'roll_right';
+
+      if (inManeuver && wasNone) {
+        this.handleEnemyMissileEvasion(player, valkyrie);
+      }
+
       if (player.activeManeuver === 'loop') {
         if (this.loopQuipCooldown <= 0 && mission.radioTimer <= 0.2) {
           const line = LOOP_QUIPS[this.loopQuipIndex % LOOP_QUIPS.length];
@@ -1845,6 +2379,124 @@ export class CombatSystem {
       this.rollElapsed += realDt;
     } else {
       this.rollElapsed = 99;
+    }
+  }
+
+  private handleEnemyMissileEvasion(
+    player: PlayerState,
+    valkyrie: ValkyrieRig,
+  ): void {
+    // Find all active non-spoofed enemy hunter missiles within 420m
+    const chasingMissiles: Projectile[] = [];
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const p = this.projectiles[i];
+      if (p.kind !== 'enemy_missile' || p.spoofed) continue;
+      if (p.position.distanceTo(player.position) <= 420) {
+        chasingMissiles.push(p);
+      }
+    }
+    if (chasingMissiles.length === 0) return;
+
+    // Pop 5 blazing magnesium decoy flares arcing left/right/down off the Valkyrie!
+    const shipQuat = valkyrie.group.quaternion;
+    const right = this.tmpRight.set(1, 0, 0).applyQuaternion(shipQuat).normalize();
+    const up = this.tmpUp.set(0, 1, 0).applyQuaternion(shipQuat).normalize();
+    const fwd = this.tmpForward.set(0, 0, -1).applyQuaternion(shipQuat).normalize();
+
+    const flareOffsets: Array<[number, number, number]> = [
+      [-36, -12, -16],
+      [36, -12, -16],
+      [-54, -22, -26],
+      [54, -22, -26],
+      [0, -34, -22],
+    ];
+    for (let f = 0; f < flareOffsets.length; f++) {
+      const [latSpeed, downSpeed, aftSpeed] = flareOffsets[f];
+      const lateralOffset = f === 4 ? 0 : f % 2 === 0 ? -2.0 : 2.0;
+      const flareOrigin = player.position
+        .clone()
+        .addScaledVector(fwd, -3.8)
+        .addScaledVector(right, lateralOffset)
+        .addScaledVector(up, -1.1);
+      const flareVel = player.velocity
+        .clone()
+        .multiplyScalar(0.45)
+        .addScaledVector(right, latSpeed)
+        .addScaledVector(up, downSpeed)
+        .addScaledVector(fwd, aftSpeed);
+      this.vfx.spawnFlareDecoy(flareOrigin, flareVel);
+    }
+    this.vfx.spawnImpactSparks(
+      player.position.clone().addScaledVector(fwd, -4.0),
+      0xffe6a8,
+      12,
+    );
+    this.audio.playFlarePop();
+
+    let evadedAny = false;
+    let loopedBackAny = false;
+    const breakSide =
+      player.activeManeuver === 'roll_left'
+        ? 1
+        : player.activeManeuver === 'roll_right'
+          ? -1
+          : Math.random() < 0.5
+            ? 1
+            : -1;
+
+    for (let i = 0; i < chasingMissiles.length; i++) {
+      const p = chasingMissiles[i];
+      this.tmpVecA.subVectors(player.position, p.position);
+      const dist = this.tmpVecA.length();
+      const closingSpeed =
+        dist > 0.1 ? p.velocity.dot(this.tmpVecA) / dist : ENEMY_MISSILE_SPEED;
+      const tti =
+        closingSpeed > 18 ? dist / closingSpeed : dist / ENEMY_MISSILE_SPEED;
+
+      if (dist < 145 || tti < 1.15) {
+        // HEROIC LAST-SECOND BREAK! Kick velocity slightly off-axis so it visibly rockets past your wingtip!
+        p.spoofed = true;
+        p.spoofStunTimer = 0;
+        p.lifetime = Math.min(p.lifetime, p.age + 1.8);
+        p.flybyPlayed = true;
+
+        const dir = this.tmpVecB.copy(p.velocity).normalize();
+        const sideSign = i % 2 === 0 ? breakSide : -breakSide;
+        dir
+          .addScaledVector(right, sideSign * 0.34)
+          .addScaledVector(up, -0.14)
+          .normalize();
+        p.velocity.copy(dir).multiplyScalar(ENEMY_MISSILE_SPEED * 1.12);
+        evadedAny = true;
+      } else if (dist >= 145 && (p.loopBackCount ?? 0) < 1) {
+        // TOO EARLY — BEHIND ENEMY LINES LOOP-BACK! Veers toward flares for 0.72s then re-locks!
+        p.spoofStunTimer = 0.72;
+        p.loopBackCount = 1;
+
+        const dir = this.tmpVecB.copy(p.velocity).normalize();
+        const sideSign = i % 2 === 0 ? breakSide : -breakSide;
+        dir
+          .addScaledVector(right, sideSign * 0.48)
+          .addScaledVector(up, -0.34)
+          .normalize();
+        p.velocity.copy(dir).multiplyScalar(ENEMY_MISSILE_SPEED);
+        loopedBackAny = true;
+      }
+    }
+
+    if (evadedAny) {
+      this.audio.playMissileFlyby();
+      this.onHaptic?.('evade');
+      this.onCameraShake(0.32);
+      player.boostEnergy = Math.min(100, player.boostEnergy + 35);
+      this.triggerCallout(player, 'MISSILE EVADED! +BOOST', 'emerald', 1.45);
+    } else if (loopedBackAny) {
+      this.triggerCallout(
+        player,
+        'TOO EARLY — MISSILE LOOPING BACK!',
+        'amber',
+        1.45,
+      );
     }
   }
 
@@ -2070,7 +2722,7 @@ export class CombatSystem {
 
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
-      if (!e.alive) continue;
+      if (!e.alive || e.dying) continue;
 
       this.tmpVecA.subVectors(e.position, player.position);
       const dist = this.tmpVecA.length();
@@ -2161,10 +2813,10 @@ export class CombatSystem {
       if (tuning.mechanics.swarmPaint) {
         player.isPaintingMissiles = true;
 
-        // Prune dead enemies from active paint list
+        // Prune dead or dying enemies from active paint list
         for (let i = player.paintedTargetIds.length - 1; i >= 0; i--) {
           const target = this.findEnemyById(player.paintedTargetIds[i]);
-          if (!target || !target.alive) {
+          if (!target || !target.alive || target.dying) {
             player.paintedTargetIds.splice(i, 1);
           }
         }
@@ -2240,7 +2892,7 @@ export class CombatSystem {
         let targetId: string | null = null;
         if (player.lockTargetId && player.lockProgress >= 1) {
           const locked = this.findEnemyById(player.lockTargetId);
-          if (locked && locked.alive) {
+          if (locked && locked.alive && !locked.dying) {
             targetId = locked.id;
           }
         }
@@ -2317,7 +2969,7 @@ export class CombatSystem {
 
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
-      if (!e.alive) continue;
+      if (!e.alive || e.dying) continue;
       this.tmpVecA.subVectors(e.position, player.position);
       const dist = this.tmpVecA.length();
       if (dist > 1100 || dist < 4) continue;
@@ -2456,7 +3108,7 @@ export class CombatSystem {
     if (!enemyAhead) {
       for (let i = 0; i < this.enemies.length; i++) {
         const e = this.enemies[i];
-        if (!e.alive) continue;
+        if (!e.alive || e.dying) continue;
         this.tmpVecA.subVectors(e.position, player.position);
         const dist = this.tmpVecA.length();
         if (dist < 160 && dist > 1) {
@@ -2570,7 +3222,7 @@ export class CombatSystem {
     let hitAny = false;
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
-      if (!e.alive) continue;
+      if (!e.alive || e.dying) continue;
       const hit =
         e === primaryTarget || this.segmentHitsSphere(start, end, e.position, 11.5);
       if (!hit) continue;
@@ -2608,11 +3260,12 @@ export class CombatSystem {
       // Deal 22 hull damage (1.6x during Grid-Time handled inside damageEnemy)
       this.damageEnemy(e, 22, 1.0, player, mission, true, empSurfacePos, 'emp');
 
-      if (e.alive) {
+      if (e.alive && !e.dying) {
         e.stunnedTimer = 2.8;
         e.stunSparkTimer = 0;
         e.aiState = 'stunned';
         e.burstRemaining = 0;
+        e.lockOnPlayer = 0;
         this.vfx.spawnStunSparks(e.position);
       }
     }
@@ -2635,7 +3288,7 @@ export class CombatSystem {
 
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
-      if (!e.alive) continue;
+      if (!e.alive || e.dying) continue;
       this.tmpVecA.subVectors(e.position, origin);
       const dist = this.tmpVecA.length();
       if (dist > maxDist || dist < 3) continue;
@@ -2674,6 +3327,15 @@ export class CombatSystem {
     return out;
   }
 
+  private pickVariantIndex(length: number, lastIdx: number): number {
+    if (length <= 1) return 0;
+    let idx = Math.floor(Math.random() * length);
+    if (idx === lastIdx) {
+      idx = (idx + 1 + Math.floor(Math.random() * (length - 1))) % length;
+    }
+    return idx;
+  }
+
   private spawnPlayerLaser(
     origin: THREE.Vector3,
     aimPoint: THREE.Vector3,
@@ -2682,15 +3344,53 @@ export class CombatSystem {
     const dir = this.tmpVecB.subVectors(aimPoint, origin).normalize();
     const group = new THREE.Group();
 
+    const lenScale = 0.9 + Math.random() * 0.24; // 0.90x - 1.14x unique per-shot length
+    const radScale = 0.92 + Math.random() * 0.18; // 0.92x - 1.10x unique per-shot radius
+    const baseLength = overcharged ? 33.0 : 28.0;
+
+    let boltMat: THREE.ShaderMaterial;
+    let sparkColor: number;
+    if (overcharged) {
+      this.lastOverchargeBoltIdx = this.pickVariantIndex(
+        this.overchargeBoltMats.length,
+        this.lastOverchargeBoltIdx,
+      );
+      boltMat = this.overchargeBoltMats[this.lastOverchargeBoltIdx];
+      const overchargeSparkPalette = [0x68f4ff, 0xa87cff, 0xdc64ff];
+      sparkColor = overchargeSparkPalette[this.lastOverchargeBoltIdx % overchargeSparkPalette.length];
+    } else {
+      this.lastPlayerBoltIdx = this.pickVariantIndex(
+        this.playerLaserBoltMats.length,
+        this.lastPlayerBoltIdx,
+      );
+      boltMat = this.playerLaserBoltMats[this.lastPlayerBoltIdx];
+      const playerSparkPalette = [0x38c2ff, 0x569eff, 0x7a76ff, 0x9c64ff, 0xc254ff, 0x4cb0ff];
+      sparkColor = playerSparkPalette[this.lastPlayerBoltIdx % playerSparkPalette.length];
+    }
+
     const bolt = new THREE.Mesh(
       overcharged ? this.overchargeBoltGeo : this.playerBoltGeo,
-      overcharged ? this.overchargeBoltMat : this.playerLaserBoltMat,
+      boltMat,
     );
+    bolt.scale.set(radScale, lenScale, radScale);
+    bolt.rotation.y = Math.random() * Math.PI * 2;
+
     const tipGlare = new THREE.Mesh(
       overcharged ? this.heavyTipGlareGeo : this.boltTipGlareGeo,
       overcharged ? this.overchargeGlareMat : this.playerLaserGlareMat,
     );
-    tipGlare.position.set(0, overcharged ? 33.0 * 0.46 : 28.0 * 0.46, 0);
+    tipGlare.position.set(0, baseLength * 0.46 * lenScale, 0);
+    const glareScale = 0.86 + Math.random() * 0.34;
+    tipGlare.scale.set(
+      glareScale * (0.92 + Math.random() * 0.18),
+      glareScale * (0.92 + Math.random() * 0.18),
+      glareScale,
+    );
+    tipGlare.rotation.set(
+      (Math.random() - 0.5) * 0.24,
+      Math.random() * Math.PI * 2,
+      (Math.random() - 0.5) * 0.42,
+    );
     group.add(bolt);
     group.add(tipGlare);
 
@@ -2699,7 +3399,6 @@ export class CombatSystem {
     this.combatRoot.add(group);
 
     this.entityCounter += 1;
-    const baseDamage = 12;
     this.projectiles.push({
       id: `proj-${this.entityCounter}`,
       kind: overcharged ? 'player_overcharge' : 'player_laser',
@@ -2708,13 +3407,15 @@ export class CombatSystem {
       velocity: dir.clone().multiplyScalar(PLAYER_LASER_SPEED),
       age: 0,
       lifetime: 2.0,
-      damage: overcharged ? baseDamage * 1.75 : baseDamage,
-      shieldDamageMult: overcharged ? 2.3 / 1.75 : 1.0,
+      damage: overcharged ? 36 : 26,
+      shieldDamageMult: overcharged ? 1.6 : 1.25,
       targetId: null,
       ownerEnemyId: null,
       proxMine: false,
-      trailTimer: 0,
-      pulsePhase: 0,
+      trailTimer: 0.012 + Math.random() * 0.036,
+      pulsePhase: Math.random() * Math.PI * 2,
+      boltHalfLength: baseLength * 0.46 * lenScale,
+      sparkColor,
     });
   }
 
@@ -2725,9 +3426,36 @@ export class CombatSystem {
     ownerEnemyId: string,
   ): void {
     const group = new THREE.Group();
-    const bolt = new THREE.Mesh(this.enemyBoltGeo, this.enemyLaserBoltMat);
+    const lenScale = 0.9 + Math.random() * 0.24;
+    const radScale = 0.92 + Math.random() * 0.18;
+
+    this.lastEnemyBoltIdx = this.pickVariantIndex(
+      this.enemyLaserBoltMats.length,
+      this.lastEnemyBoltIdx,
+    );
+    const enemySparkPalette = [0xff8838, 0xff4838, 0xff285a, 0xff5a42];
+    const sparkColor = enemySparkPalette[this.lastEnemyBoltIdx % enemySparkPalette.length];
+
+    const bolt = new THREE.Mesh(
+      this.enemyBoltGeo,
+      this.enemyLaserBoltMats[this.lastEnemyBoltIdx],
+    );
+    bolt.scale.set(radScale, lenScale, radScale);
+    bolt.rotation.y = Math.random() * Math.PI * 2;
+
     const tipGlare = new THREE.Mesh(this.boltTipGlareGeo, this.enemyLaserGlareMat);
-    tipGlare.position.set(0, 22.0 * 0.46, 0);
+    tipGlare.position.set(0, 22.0 * 0.46 * lenScale, 0);
+    const glareScale = 0.85 + Math.random() * 0.32;
+    tipGlare.scale.set(
+      glareScale * (0.92 + Math.random() * 0.18),
+      glareScale * (0.92 + Math.random() * 0.18),
+      glareScale,
+    );
+    tipGlare.rotation.set(
+      (Math.random() - 0.5) * 0.24,
+      Math.random() * Math.PI * 2,
+      (Math.random() - 0.5) * 0.42,
+    );
     group.add(bolt);
     group.add(tipGlare);
 
@@ -2749,8 +3477,10 @@ export class CombatSystem {
       targetId: null,
       ownerEnemyId,
       proxMine: false,
-      trailTimer: 0,
-      pulsePhase: 0,
+      trailTimer: 0.02 + Math.random() * 0.045,
+      pulsePhase: Math.random() * Math.PI * 2,
+      boltHalfLength: 22.0 * 0.46 * lenScale,
+      sparkColor,
     });
   }
 
@@ -2794,12 +3524,151 @@ export class CombatSystem {
     });
   }
 
+  private spawnEnemyHunterMissile(
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+    ownerEnemyId: string,
+  ): void {
+    // Sculpted PBR dark-stealth & crimson-accented hunter seeker + unique Mach plume variant
+    const group = new THREE.Group();
+
+    const body = new THREE.Mesh(this.missileBodyGeo, this.enemyMissileBodyMat);
+    const seekerDome = new THREE.Mesh(this.missileDomeGeo, this.missileDarkMetalMat);
+    seekerDome.position.set(0, 1.8, 0);
+    const seekerOptic = new THREE.Mesh(this.missileOpticGeo, this.enemyMissileOpticMat);
+    seekerOptic.position.set(0, 3.16, 0);
+
+    const warheadBand = new THREE.Mesh(this.missileBandGeo, this.enemyMissileBandMat);
+    warheadBand.position.set(0, 1.15, 0);
+    const telemetryBand = new THREE.Mesh(this.missileStripeGeo, this.enemyMissileBandMat);
+    telemetryBand.position.set(0, -0.35, 0);
+
+    const nozzle = new THREE.Mesh(this.missileNozzleGeo, this.missileDarkMetalMat);
+    nozzle.position.set(0, -1.78, 0);
+    const nozzleThroat = new THREE.Mesh(
+      this.missileNozzleThroatGeo,
+      this.enemyMissileNozzleThroatMat,
+    );
+    nozzleThroat.rotation.x = Math.PI * 0.5;
+    nozzleThroat.position.set(0, -2.02, 0);
+
+    group.add(body);
+    group.add(seekerDome);
+    group.add(seekerOptic);
+    group.add(warheadBand);
+    group.add(telemetryBand);
+    group.add(nozzle);
+    group.add(nozzleThroat);
+
+    for (let f = 0; f < 4; f++) {
+      const fin = new THREE.Mesh(this.missileTailFinGeo, this.missileDarkMetalMat);
+      fin.position.set(0, -1.12, 0);
+      fin.rotation.y = (f * Math.PI) * 0.5;
+      group.add(fin);
+
+      const canard = new THREE.Mesh(this.missileCanardGeo, this.enemyMissileBandMat);
+      canard.position.set(0, 1.56, 0);
+      canard.rotation.y = (f * Math.PI) * 0.5 + Math.PI * 0.25;
+      group.add(canard);
+    }
+
+    // Molten crimson-orange HDR Mach rocket plume (unique pre-compiled variant) & star flare
+    this.lastEnemyPlumeIdx = this.pickVariantIndex(
+      this.enemyMissilePlumeMats.length,
+      this.lastEnemyPlumeIdx,
+    );
+    const flareGroup = new THREE.Group();
+    flareGroup.position.set(0, -2.32, 0);
+    const machPlume = new THREE.Mesh(
+      this.missilePlumeGeo,
+      this.enemyMissilePlumeMats[this.lastEnemyPlumeIdx],
+    );
+    machPlume.rotation.y = Math.random() * Math.PI * 2;
+    const starFlare = new THREE.Mesh(
+      this.missileStarFlareGeo,
+      this.enemyMissileStarFlareMat,
+    );
+    starFlare.position.set(0, -0.18, 0);
+    starFlare.rotation.y = Math.random() * Math.PI * 2;
+    flareGroup.add(machPlume);
+    flareGroup.add(starFlare);
+    group.add(flareGroup);
+
+    // Slightly larger scale (1.18x) so the screaming hunter missile reads terrifyingly clear in the sky!
+    group.scale.setScalar(1.18);
+    group.position.copy(origin);
+    group.quaternion.setFromUnitVectors(this.unitY, dir);
+    this.combatRoot.add(group);
+
+    // Thick curling sunlit white Behind Enemy Lines smoke contrail ribbon (lingers 2.6s!)
+    const ribbon = this.createMissileRibbon(
+      origin,
+      1.42 * (0.94 + Math.random() * 0.14),
+      2.6,
+      true,
+    );
+
+    this.vfx.spawnImpactSparks(origin, 0xff4228, 12);
+    this.vfx.spawnMissileTrail(origin, 0xfff0e6);
+
+    this.entityCounter += 1;
+    this.projectiles.push({
+      id: `proj-${this.entityCounter}`,
+      kind: 'enemy_missile',
+      mesh: group,
+      position: origin.clone(),
+      velocity: dir.clone().multiplyScalar(ENEMY_MISSILE_SPEED),
+      age: 0,
+      lifetime: 8.8,
+      damage: 38,
+      shieldDamageMult: 1.0,
+      targetId: null,
+      ownerEnemyId,
+      proxMine: false,
+      trailTimer: 0,
+      pulsePhase: Math.random() * Math.PI * 2,
+      flareGroup,
+      ribbon,
+      spoofed: false,
+      spoofStunTimer: 0,
+      loopBackCount: 0,
+      flybyPlayed: false,
+      wobblePhase: Math.random() * Math.PI * 2,
+      wobbleFreq: 5.5 + Math.random() * 3.7,
+      wobbleAmp: 0.08 + Math.random() * 0.1,
+      wobbleRollDir: Math.random() < 0.5 ? -1 : 1,
+      nozzleJitterPhase: Math.random() * Math.PI * 2,
+    });
+  }
+
   private spawnCruiserFlak(origin: THREE.Vector3, dir: THREE.Vector3): void {
     const group = new THREE.Group();
-    const bolt = new THREE.Mesh(this.flakBoltGeo, this.flakBoltMat);
+    const lenScale = 0.9 + Math.random() * 0.24;
+    const radScale = 0.92 + Math.random() * 0.18;
+
+    this.lastFlakBoltIdx = this.pickVariantIndex(
+      this.flakBoltMats.length,
+      this.lastFlakBoltIdx,
+    );
+    const flakSparkPalette = [0x46ffd2, 0x2cffaa, 0x70ffe8];
+    const sparkColor = flakSparkPalette[this.lastFlakBoltIdx % flakSparkPalette.length];
+
+    const bolt = new THREE.Mesh(
+      this.flakBoltGeo,
+      this.flakBoltMats[this.lastFlakBoltIdx],
+    );
+    bolt.scale.set(radScale, lenScale, radScale);
+    bolt.rotation.y = Math.random() * Math.PI * 2;
+
     const tipGlare = new THREE.Mesh(this.boltTipGlareGeo, this.flakGlareMat);
-    tipGlare.position.set(0, 20.0 * 0.46, 0);
-    tipGlare.scale.setScalar(0.85);
+    tipGlare.position.set(0, 20.0 * 0.46 * lenScale, 0);
+    const glareScale = 0.85 * (0.86 + Math.random() * 0.3);
+    tipGlare.scale.setScalar(glareScale);
+    tipGlare.rotation.set(
+      (Math.random() - 0.5) * 0.24,
+      Math.random() * Math.PI * 2,
+      (Math.random() - 0.5) * 0.4,
+    );
     group.add(bolt);
     group.add(tipGlare);
     group.position.copy(origin);
@@ -2820,8 +3689,10 @@ export class CombatSystem {
       targetId: null,
       ownerEnemyId: null,
       proxMine: false,
-      trailTimer: 0,
-      pulsePhase: 0,
+      trailTimer: 0.025 + Math.random() * 0.05,
+      pulsePhase: Math.random() * Math.PI * 2,
+      boltHalfLength: 20.0 * 0.46 * lenScale,
+      sparkColor,
     });
   }
 
@@ -2834,7 +3705,7 @@ export class CombatSystem {
     splayIndex: number,
     totalCount: number,
   ): void {
-    // Sculpted PBR weathered metallic seeker ordnance + HDR Mach shock-diamond plume
+    // Sculpted PBR weathered metallic seeker ordnance + unique HDR Mach shock-diamond plume variant
     const group = new THREE.Group();
 
     const body = new THREE.Mesh(this.missileBodyGeo, this.missileBodyMat);
@@ -2878,12 +3749,21 @@ export class CombatSystem {
       group.add(canard);
     }
 
-    // HDR GLSL Mach Shock-Diamond Exhaust Cone + Blazing Golden-White Anamorphic Flare Star
+    // HDR GLSL Mach Shock-Diamond Exhaust Cone (4 pre-compiled variants) + Blazing Golden-White Flare Star
+    this.lastMissilePlumeIdx = this.pickVariantIndex(
+      this.missilePlumeMats.length,
+      this.lastMissilePlumeIdx,
+    );
     const flareGroup = new THREE.Group();
     flareGroup.position.set(0, -2.32, 0);
-    const machPlume = new THREE.Mesh(this.missilePlumeGeo, this.missilePlumeMat);
+    const machPlume = new THREE.Mesh(
+      this.missilePlumeGeo,
+      this.missilePlumeMats[this.lastMissilePlumeIdx],
+    );
+    machPlume.rotation.y = Math.random() * Math.PI * 2;
     const starFlare = new THREE.Mesh(this.missileStarFlareGeo, this.missileStarFlareMat);
     starFlare.position.set(0, -0.18, 0);
+    starFlare.rotation.y = Math.random() * Math.PI * 2;
     flareGroup.add(machPlume);
     flareGroup.add(starFlare);
     group.add(flareGroup);
@@ -2911,7 +3791,7 @@ export class CombatSystem {
     this.combatRoot.add(group);
 
     // Persistent 3D crossed-ribbon turbulent smoke & molten exhaust contrail!
-    const ribbon = this.createMissileRibbon(origin);
+    const ribbon = this.createMissileRibbon(origin, 0.92 + Math.random() * 0.18);
 
     this.entityCounter += 1;
     this.projectiles.push({
@@ -2928,14 +3808,24 @@ export class CombatSystem {
       ownerEnemyId: null,
       proxMine: false,
       trailTimer: 0,
-      pulsePhase: splayIndex * 1.37,
+      pulsePhase: splayIndex * 1.37 + Math.random() * 2.0,
       stage2Ignited: false,
       flareGroup,
       ribbon,
+      wobblePhase: Math.random() * Math.PI * 2,
+      wobbleFreq: 5.5 + Math.random() * 3.7,
+      wobbleAmp: 0.08 + Math.random() * 0.1,
+      wobbleRollDir: Math.random() < 0.5 ? -1 : 1,
+      nozzleJitterPhase: Math.random() * Math.PI * 2,
     });
   }
 
-  private createMissileRibbon(origin: THREE.Vector3): MissileRibbon {
+  private createMissileRibbon(
+    origin: THREE.Vector3,
+    widthScale = 1.0,
+    fadeDuration = 1.45,
+    crimsonExhaust = false,
+  ): MissileRibbon {
     const vertCount = RIBBON_SEGMENTS * 4;
     const positions = new Float32Array(vertCount * 3);
     const uvs = new Float32Array(vertCount * 2);
@@ -2960,6 +3850,7 @@ export class CombatSystem {
     const material = createMissileRibbonMaterial(
       this.sharedTimeUniform,
       Math.random() * 100.0,
+      crimsonExhaust,
     );
 
     const mesh = new THREE.Mesh(geometry, material);
@@ -2976,8 +3867,9 @@ export class CombatSystem {
       sampleTimer: 0,
       fading: false,
       fadeAge: 0,
-      fadeDuration: 1.45,
+      fadeDuration,
       baseOpacity: 0.96,
+      widthScale,
     };
     this.rebuildRibbonGeometry(ribbon, 1.0);
     return ribbon;
@@ -3046,7 +3938,7 @@ export class CombatSystem {
       if (s < activeCount) {
         const billowSwell = Math.sin(Math.min(1, t * 1.45) * Math.PI) * 0.72;
         const baseWidth = 1.08 * (1 - t * 0.62) + billowSwell * (1 - t * 0.35);
-        halfWidth = Math.max(0.16, baseWidth) * widthMult;
+        halfWidth = Math.max(0.16, baseWidth) * widthMult * ribbon.widthScale;
       }
 
       const ax = this.ribbonSideA.x * halfWidth;
@@ -3238,9 +4130,9 @@ export class CombatSystem {
       spawnPos.y = THREE.MathUtils.clamp(spawnPos.y, 92, 290);
     }
 
-    // Face straight toward the player for a dramatic opening joust pass
+    // Face straight toward the player for a screaming Top Gun opening joust pass
     const toPlayer = new THREE.Vector3().subVectors(playerPos, spawnPos).normalize();
-    const speed = 58;
+    const speed = 76;
 
     const rig = createRaider(this.envMap);
     rig.group.scale.setScalar(1.28);
@@ -3259,21 +4151,21 @@ export class CombatSystem {
       velocity: toPlayer.multiplyScalar(speed),
       quaternion: quat,
       speed,
-      hp: 260,
-      maxHp: 260,
-      shield: 160,
-      maxShield: 160,
+      hp: 155,
+      maxHp: 155,
+      shield: 115,
+      maxShield: 115,
       shieldRegenDelay: 0,
       shieldFlash: 0,
       alive: true,
       isAceDuel: true,
       halfHullAnnounced: false,
       aiState: 'dogfight',
-      stateTimer: 6.5,
+      stateTimer: 5.5,
       stunnedTimer: 0,
       stunSparkTimer: 0,
-      fireCooldown: 1.6,
-      torpedoCooldown: 2.8,
+      fireCooldown: 1.4,
+      torpedoCooldown: 3.0,
       flareCooldown: 1.5,
       burstRemaining: 0,
       burstTimer: 0,
@@ -3288,6 +4180,13 @@ export class CombatSystem {
       paintCount: 0,
       hitRevealTimer: 0,
       damageSmokeTimer: 0,
+      lockOnPlayer: 0,
+      hunterMissileCooldown: 3.4,
+      dying: false,
+      deathSpiralTimer: 0,
+      deathSpinVel: new THREE.Vector3(),
+      deathSmokeTimer: 0,
+      killedByPlayer: false,
     };
 
     this.enemies.push(ace);
@@ -3331,11 +4230,11 @@ export class CombatSystem {
         cruiserPos.z + Math.sin(angle) * radius,
       );
 
-      // Swoop tangentially toward the cruiser flank at readable dogfight pace
+      // Swoop tangentially toward the cruiser flank at brisk jet combat pace
       const tangent = new THREE.Vector3(-Math.sin(angle), 0, Math.cos(angle));
       const toCruiser = new THREE.Vector3().subVectors(cruiserPos, pos).normalize();
       const dir = tangent.multiplyScalar(0.55).addScaledVector(toCruiser, 0.45).normalize();
-      const speed = 48 + Math.random() * 8;
+      const speed = 56 + Math.random() * 10;
 
       const rig = createRaider(this.envMap);
       rig.group.position.copy(pos);
@@ -3353,10 +4252,10 @@ export class CombatSystem {
         velocity: dir.multiplyScalar(speed),
         quaternion: quat,
         speed,
-        hp: 110,
-        maxHp: 110,
-        shield: 65,
-        maxShield: 65,
+        hp: 90,
+        maxHp: 90,
+        shield: 55,
+        maxShield: 55,
         shieldRegenDelay: 0,
         shieldFlash: 0,
         alive: true,
@@ -3382,6 +4281,13 @@ export class CombatSystem {
         paintCount: 0,
         hitRevealTimer: 0,
         damageSmokeTimer: 0,
+        lockOnPlayer: 0,
+        hunterMissileCooldown: 5.5 + Math.random() * 4.0,
+        dying: false,
+        deathSpiralTimer: 0,
+        deathSpinVel: new THREE.Vector3(),
+        deathSmokeTimer: 0,
+        killedByPlayer: false,
       });
     }
 
@@ -3395,13 +4301,61 @@ export class CombatSystem {
     player: PlayerState,
     cruiser: StarCruiserRig,
     mission: MissionState,
+    terrainPushout?: TerrainPushoutFn,
   ): void {
     const safeCruiserRadius = Math.max(95, cruiser.boundingRadius + 46);
     const isPlanetary = mission.arena === 'planetary';
+    let maxLockOnPlayer = 0;
 
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
       if (!e.alive) continue;
+
+      // Flaming Dunkirk corkscrew death spiral before massive volumetric fireball detonation!
+      if (e.dying) {
+        e.lockOnPlayer = 0;
+        e.deathSpiralTimer -= dt;
+
+        // Plunging corkscrew trajectory
+        e.velocity.y -= 36 * dt;
+        e.velocity.x += Math.sin(time * 9.5 + i * 2.1) * 26 * dt;
+        e.velocity.z += Math.cos(time * 9.5 + i * 2.1) * 26 * dt;
+        const spiralSpd = e.velocity.length();
+        if (spiralSpd > 92) {
+          e.velocity.multiplyScalar(92 / spiralSpd);
+        }
+        e.position.addScaledVector(e.velocity, dt);
+
+        // Violent flaming barrel-roll & nose-down tumble
+        this.tmpEuler.set(
+          e.deathSpinVel.x * dt,
+          e.deathSpinVel.y * dt,
+          e.deathSpinVel.z * dt,
+        );
+        this.tmpQuat.setFromEuler(this.tmpEuler);
+        e.quaternion.multiply(this.tmpQuat).normalize();
+        e.rig.group.position.copy(e.position);
+        e.rig.group.quaternion.copy(e.quaternion);
+        e.rig.update(dt, 0.25, 0, time, 0, e.hp / Math.max(1, e.maxHp));
+
+        // Continuous thick dark Dunkirk oil smoke & molten sparks
+        e.deathSmokeTimer -= dt;
+        if (e.deathSmokeTimer <= 0) {
+          this.vfx.spawnHullDamagePlume(e.position, true);
+          this.vfx.spawnImpactSparks(e.position, 0xff8c2b, 6);
+          e.deathSmokeTimer = 0.045;
+        }
+
+        const hitOcean = isPlanetary && e.position.y < 16;
+        const hitRock =
+          terrainPushout !== undefined &&
+          terrainPushout(e.position, 6.0, this.tmpTerrainPush);
+
+        if (e.deathSpiralTimer <= 0 || hitOcean || hitRock) {
+          this.killEnemy(e, player, mission);
+        }
+        continue;
+      }
 
       // Shield flash decay, flare countermeasure cooldown & regenerating shield
       e.shieldFlash = Math.max(0, e.shieldFlash - dt * 3.0);
@@ -3409,17 +4363,17 @@ export class CombatSystem {
         e.hitRevealTimer = Math.max(0, e.hitRevealTimer - dt);
       }
 
-      // 3D visual hull damage oil-smoke plume & flickering fire embers
+      // Vivid Dunkirk 3D hull damage: billowing dark oil smoke (<72%) & blazing fire + sparks (<40%)
       const hullRatio = e.hp / Math.max(1, e.maxHp);
-      if (hullRatio < 0.58) {
+      if (hullRatio < 0.72) {
         e.damageSmokeTimer -= dt;
         if (e.damageSmokeTimer <= 0) {
-          const critical = hullRatio < 0.3;
+          const critical = hullRatio < 0.4;
           this.vfx.spawnHullDamagePlume(e.position, critical);
-          if (critical && Math.random() < 0.45) {
-            this.vfx.spawnImpactSparks(e.position, 0xff8c2b, 4);
+          if (critical && Math.random() < 0.6) {
+            this.vfx.spawnImpactSparks(e.position, 0xff8c2b, 5);
           }
-          e.damageSmokeTimer = critical ? 0.08 : 0.17;
+          e.damageSmokeTimer = critical ? 0.065 : 0.12;
         }
       }
 
@@ -3463,12 +4417,13 @@ export class CombatSystem {
 
         if (e.limpetTimer <= 0) {
           this.detonateAttachedLimpet(e, player, mission);
-          if (!e.alive) continue;
+          if (!e.alive || e.dying) continue;
         }
       }
 
       // EMP Stunned state: tumbling helplessly with crackling blue arcs!
       if (e.stunnedTimer > 0) {
+        e.lockOnPlayer = 0;
         e.stunnedTimer = Math.max(0, e.stunnedTimer - dt);
         e.aiState = 'stunned';
         e.speed = THREE.MathUtils.lerp(e.speed, 16, 1 - Math.exp(-3.2 * dt));
@@ -3481,13 +4436,12 @@ export class CombatSystem {
         }
 
         // Helpless zero-G electrical tumble
-        this.tmpQuat.setFromEuler(
-          new THREE.Euler(dt * 1.9, dt * 1.35, dt * 3.1),
-        );
+        this.tmpEuler.set(dt * 1.9, dt * 1.35, dt * 3.1);
+        this.tmpQuat.setFromEuler(this.tmpEuler);
         e.quaternion.multiply(this.tmpQuat).normalize();
         e.rig.group.position.copy(e.position);
         e.rig.group.quaternion.copy(e.quaternion);
-        e.rig.update(dt, 0.1, e.shieldFlash, time, shieldRatio);
+        e.rig.update(dt, 0.1, e.shieldFlash, time, shieldRatio, hullRatio);
 
         e.stunSparkTimer -= dt;
         if (e.stunSparkTimer <= 0) {
@@ -3519,16 +4473,16 @@ export class CombatSystem {
       e.stateTimer -= dt;
       if (e.stateTimer <= 0) {
         if (e.isAceDuel) {
-          // 100% Player-Focused Ace Duel AI: aggressive dogfight turns + occasional dramatic evasive breaks
+          // 100% Player-Focused Top Gun Ace AI: screaming merges, vertical sun-climbs & high-energy breaks
           if (e.aiState === 'evade') {
             e.aiState = 'dogfight';
-            e.stateTimer = 6.0 + Math.random() * 3.2;
+            e.stateTimer = 4.6 + Math.random() * 2.4;
           } else {
-            if (distToPlayer < 240 && Math.random() < 0.42) {
+            if (distToPlayer < 210 && Math.random() < 0.45) {
               this.enterEvadeState(e, player.position);
             } else {
               e.aiState = 'dogfight';
-              e.stateTimer = 5.5 + Math.random() * 3.0;
+              e.stateTimer = 4.4 + Math.random() * 2.4;
               e.orbitDir = -e.orbitDir;
             }
           }
@@ -3545,13 +4499,13 @@ export class CombatSystem {
         }
       }
 
-      // Readable AI pacing tuned for player's 56 cruise speed
+      // High-energy jet combat flight dynamics (Top Gun merges & vertical arcs — zero slow circling!)
       const desiredDir = this.tmpVecA;
-      let targetSpeed = 50;
-      let turnRate = 1.35;
+      let targetSpeed = 58;
+      let turnRate = 1.45;
 
       if (e.aiState === 'strafe_cruiser' && !e.isAceDuel) {
-        e.orbitAngle += e.orbitDir * dt * 0.27;
+        e.orbitAngle += e.orbitDir * dt * 0.29;
         const swoopRadius = safeCruiserRadius + 62 + Math.sin(time * 0.45 + i * 2.1) * 52;
         const targetY = isPlanetary
           ? THREE.MathUtils.clamp(
@@ -3566,26 +4520,29 @@ export class CombatSystem {
           cruiser.position.z + Math.sin(e.orbitAngle) * swoopRadius,
         );
         desiredDir.subVectors(this.tmpVecB, e.position).normalize();
-        targetSpeed = 48 + Math.sin(time * 0.65 + i) * 5;
-        turnRate = 1.28;
+        targetSpeed = 54 + Math.sin(time * 0.65 + i) * 6;
+        turnRate = 1.35;
       } else if (e.aiState === 'dogfight') {
-        const breakDist = e.isAceDuel ? 88 : 82;
+        const breakDist = e.isAceDuel ? 115 : 88;
         if (distToPlayer < breakDist) {
-          // Dramatic swooping break-off past the player
+          // Screaming Top Gun post-merge vertical sun-climb & high-G break-off!
+          const climbSign = isPlanetary && e.position.y > 260 ? -0.52 : 0.74;
           this.tmpVecB
             .subVectors(e.position, player.position)
             .normalize()
-            .addScaledVector(this.worldUp, (e.isAceDuel ? 0.42 : 0.3) * e.orbitDir);
+            .addScaledVector(this.worldUp, e.isAceDuel ? climbSign : 0.36 * e.orbitDir);
+          this.tmpVecB.x += e.orbitDir * (e.isAceDuel ? 0.42 : 0.28);
           desiredDir.copy(this.tmpVecB).normalize();
-          targetSpeed = e.isAceDuel ? 66 : 58;
-          turnRate = e.isAceDuel ? 1.95 : 1.65;
+          targetSpeed = e.isAceDuel ? 92 : 68;
+          turnRate = e.isAceDuel ? 2.25 : 1.75;
         } else {
-          const flankRadius = e.isAceDuel ? 52 : 38;
-          const flankX = Math.cos(time * 0.85 + i * 2.3) * flankRadius * e.orbitDir;
-          const flankY = Math.sin(time * 0.95 + i * 1.7) * (e.isAceDuel ? 30 : 22);
+          // High-speed swooping dive & vertical arc slash passes
+          const flankRadius = e.isAceDuel ? 86 : 44;
+          const flankX = Math.cos(time * 0.75 + i * 2.3) * flankRadius * e.orbitDir;
+          const flankY = Math.sin(time * 0.82 + i * 1.7) * (e.isAceDuel ? 62 : 26);
           this.tmpVecB
             .copy(player.position)
-            .addScaledVector(player.velocity, e.isAceDuel ? 0.5 : 0.4);
+            .addScaledVector(player.velocity, e.isAceDuel ? 0.58 : 0.42);
           this.tmpVecB.x += flankX;
           this.tmpVecB.y += flankY;
           if (isPlanetary) {
@@ -3593,24 +4550,24 @@ export class CombatSystem {
           }
           desiredDir.subVectors(this.tmpVecB, e.position).normalize();
           if (e.isAceDuel) {
-            targetSpeed = distToPlayer > 320 ? 72 : 58;
-            turnRate = 1.75;
+            targetSpeed = distToPlayer > 310 ? 96 : 84;
+            turnRate = 2.05;
           } else {
-            targetSpeed = distToPlayer > 250 ? 58 : 50;
-            turnRate = 1.5;
+            targetSpeed = distToPlayer > 250 ? 68 : 58;
+            turnRate = 1.62;
           }
         }
       } else {
-        // Readable corkscrew evasive break
-        const cork = Math.sin(time * 4.2 + i * 1.9);
-        const corkY = Math.cos(time * 3.6 + i * 1.3);
+        // High-energy corkscrew break maneuver
+        const cork = Math.sin(time * 4.4 + i * 1.9);
+        const corkY = Math.cos(time * 3.8 + i * 1.3);
         desiredDir
           .copy(e.evadeDir)
-          .addScaledVector(this.worldUp, corkY * 0.42);
-        desiredDir.x += cork * 0.38;
+          .addScaledVector(this.worldUp, corkY * (e.isAceDuel ? 0.52 : 0.42));
+        desiredDir.x += cork * 0.4;
         desiredDir.normalize();
-        targetSpeed = e.isAceDuel ? 76 : 72;
-        turnRate = e.isAceDuel ? 2.15 : 2.05;
+        targetSpeed = e.isAceDuel ? 82 : 74;
+        turnRate = e.isAceDuel ? 2.3 : 2.05;
       }
 
       // Smooth repulsion from Star Cruiser hull
@@ -3622,7 +4579,7 @@ export class CombatSystem {
 
       // Gentle flock separation from fellow raiders
       for (let j = 0; j < this.enemies.length; j++) {
-        if (i === j || !this.enemies[j].alive) continue;
+        if (i === j || !this.enemies[j].alive || this.enemies[j].dying) continue;
         this.tmpVecC.subVectors(e.position, this.enemies[j].position);
         const sepDist = this.tmpVecC.length();
         if (sepDist > 0.1 && sepDist < 34) {
@@ -3634,9 +4591,9 @@ export class CombatSystem {
 
       // Arena tether: Ace Rival stays locked onto the player; regular raiders stay near cruiser
       if (e.isAceDuel) {
-        if (distToPlayer > 520) {
+        if (distToPlayer > 560) {
           this.tmpVecC.subVectors(player.position, e.position).normalize();
-          desiredDir.lerp(this.tmpVecC, 0.72).normalize();
+          desiredDir.lerp(this.tmpVecC, 0.78).normalize();
         }
       } else if (distToCruiser > 600) {
         this.tmpVecC.subVectors(cruiser.position, e.position).normalize();
@@ -3672,9 +4629,24 @@ export class CombatSystem {
         currentDir.lerp(desiredDir, blend).normalize();
       }
 
-      e.speed = THREE.MathUtils.lerp(e.speed, targetSpeed, 1 - Math.exp(-2.8 * dt));
+      e.speed = THREE.MathUtils.lerp(e.speed, targetSpeed, 1 - Math.exp(-3.1 * dt));
       e.velocity.copy(currentDir).multiplyScalar(e.speed);
       e.position.addScaledVector(e.velocity, dt);
+
+      // Keep alive planetary fighters cleanly clear of basalt sea-stacks & rock arches
+      if (terrainPushout && terrainPushout(e.position, 14.0, this.tmpTerrainPush)) {
+        e.position.add(this.tmpTerrainPush);
+        if (this.tmpTerrainPush.lengthSq() > 1e-4) {
+          this.tmpTerrainPush.normalize();
+          const inward = e.velocity.dot(this.tmpTerrainPush);
+          if (inward < 0) {
+            e.velocity.addScaledVector(this.tmpTerrainPush, -inward * 1.25);
+          }
+          if (e.velocity.lengthSq() > 0.01) {
+            currentDir.copy(e.velocity).normalize();
+          }
+        }
+      }
 
       if (isPlanetary) {
         if (e.position.y < 34) {
@@ -3698,12 +4670,33 @@ export class CombatSystem {
 
       e.rig.group.position.copy(e.position);
       e.rig.group.quaternion.copy(e.quaternion);
-      const throttle = THREE.MathUtils.clamp((e.speed - 30) / 50, 0.25, 1.15);
-      e.rig.update(dt, throttle, e.shieldFlash, time, shieldRatio);
+      const throttle = THREE.MathUtils.clamp((e.speed - 35) / 55, 0.35, 1.3);
+      e.rig.update(dt, throttle, e.shieldFlash, time, shieldRatio, hullRatio);
 
-      // Enemy Weapons Fire (readable laser bursts + telegraphed Crimson Plasma Torpedoes)
-      this.updateEnemyFiring(dt, e, player, cruiser, mission, currentDir);
+      // Enemy Weapons Fire (RWR Hunter Missile Lock-On + laser bursts + Crimson Plasma Torpedoes)
+      this.updateEnemyFiring(dt, e, player, cruiser, mission, currentDir, terrainPushout);
+      if (e.lockOnPlayer > maxLockOnPlayer) {
+        maxLockOnPlayer = e.lockOnPlayer;
+      }
     }
+
+    player.enemyLockProgress = maxLockOnPlayer;
+  }
+
+  private isLineOfSightOccluded(
+    from: THREE.Vector3,
+    to: THREE.Vector3,
+    terrainPushout?: TerrainPushoutFn,
+  ): boolean {
+    if (!terrainPushout) return false;
+    for (let s = 1; s <= 3; s++) {
+      const t = s * 0.25;
+      this.tmpTerrainProbe.lerpVectors(from, to, t);
+      if (terrainPushout(this.tmpTerrainProbe, 2.0, this.tmpTerrainPush)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private updateEnemyFiring(
@@ -3713,8 +4706,48 @@ export class CombatSystem {
     cruiser: StarCruiserRig,
     mission: MissionState,
     enemyForward: THREE.Vector3,
+    terrainPushout?: TerrainPushoutFn,
   ): void {
-    // Telegraphed Crimson Plasma Torpedo (~4.5s for Ace Duel, ~5.5s for raiders)
+    // 1. Behind Enemy Lines RWR Lock-On & Relentless Hunter Missile Launch
+    if (enemy.hunterMissileCooldown > 0) {
+      enemy.hunterMissileCooldown = Math.max(0, enemy.hunterMissileCooldown - dt);
+    }
+    const canTrackHunter =
+      (enemy.isAceDuel || enemy.aiState === 'dogfight') &&
+      enemy.aiState !== 'evade' &&
+      enemy.hunterMissileCooldown <= 0;
+
+    if (canTrackHunter) {
+      const toPlayer = this.tmpVecB.subVectors(player.position, enemy.position);
+      const distPlayer = toPlayer.length();
+      const alignment = distPlayer > 0.1 ? toPlayer.dot(enemyForward) / distPlayer : -1;
+      const hasClearBead =
+        distPlayer >= 115 &&
+        distPlayer <= 580 &&
+        alignment > 0.6 &&
+        !this.isLineOfSightOccluded(enemy.position, player.position, terrainPushout);
+
+      if (hasClearBead) {
+        enemy.lockOnPlayer = Math.min(1, enemy.lockOnPlayer + dt / 1.45);
+        if (enemy.lockOnPlayer >= 1.0) {
+          enemy.lockOnPlayer = 0;
+          enemy.hunterMissileCooldown = enemy.isAceDuel
+            ? 6.2 + Math.random() * 1.8
+            : 9.5 + Math.random() * 3.0;
+          const muzzle = enemy.rig.getMuzzleWorldPosition();
+          const launchDir = this.tmpVecC.subVectors(player.position, muzzle).normalize();
+          enemy.rig.triggerMuzzleFlash();
+          this.spawnEnemyHunterMissile(muzzle, launchDir, enemy.id);
+          this.audio.playMissileLaunch(0);
+        }
+      } else {
+        enemy.lockOnPlayer = Math.max(0, enemy.lockOnPlayer - dt * 2.4);
+      }
+    } else {
+      enemy.lockOnPlayer = Math.max(0, enemy.lockOnPlayer - dt * 2.4);
+    }
+
+    // 2. Telegraphed Crimson Plasma Torpedo (~4.5s for Ace Duel, ~5.5s for raiders)
     enemy.torpedoCooldown -= dt;
     if (enemy.torpedoCooldown <= 0 && enemy.aiState !== 'evade') {
       const toPlayer = this.tmpVecB.subVectors(player.position, enemy.position);
@@ -3813,7 +4846,7 @@ export class CombatSystem {
     let bestDist = 560;
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
-      if (!e.alive) continue;
+      if (!e.alive || e.dying) continue;
       const d = e.position.distanceTo(cruiser.position);
       if (d < bestDist) {
         bestDist = d;
@@ -3856,6 +4889,7 @@ export class CombatSystem {
     cruiser: StarCruiserRig,
     mission: MissionState,
     resolveHits: boolean,
+    terrainPushout?: TerrainPushoutFn,
   ): void {
     const playerForward = this.getForwardVector(player.quaternion, this.tmpForward);
     const inRoll =
@@ -3909,7 +4943,7 @@ export class CombatSystem {
             ? this.findEnemyById(p.targetId)
             : null;
 
-          if (target && target.alive) {
+          if (target && target.alive && !target.dying) {
             const distToTarget = p.position.distanceTo(target.position);
 
             // Enemy Ace / Raider flare countermeasure + evasive break when missile closes inside 195u!
@@ -4001,24 +5035,50 @@ export class CombatSystem {
             const nextSpeed = Math.min(MISSILE_SPEED, p.velocity.length() + 360 * pDt);
             p.velocity.normalize().multiplyScalar(nextSpeed);
           }
+
+          // Unique organic corkscrew weave after Stage-2 ignition (tapered near target for crisp hits!)
+          const lockTarget = p.targetId ? this.findEnemyById(p.targetId) : null;
+          const distToLock =
+            lockTarget && lockTarget.alive && !lockTarget.dying
+              ? p.position.distanceTo(lockTarget.position)
+              : 200;
+          const weaveTaper = THREE.MathUtils.clamp((distToLock - 14) / 28, 0.2, 1.0);
+          this.applyMissileCorkscrewWeave(p, pDt, 0.42 * weaveTaper);
         }
 
         const dir = this.tmpVecA.copy(p.velocity).normalize();
         p.mesh.quaternion.setFromUnitVectors(this.unitY, dir);
+        this.tmpQuat.setFromAxisAngle(
+          this.unitY,
+          (p.wobblePhase ?? 0) + p.age * 3.1 * (p.wobbleRollDir ?? 1),
+        );
+        p.mesh.quaternion.multiply(this.tmpQuat);
 
-        // Pulsing Mach shock-diamond plume + explosive flare surge at Stage-2 rocket ignition!
+        // Pulsing Mach shock-diamond plume + explosive flare surge + live nozzle flicker jitter!
         if (p.flareGroup) {
-          p.pulsePhase += pDt * 38;
+          p.pulsePhase += pDt * (36 + ((p.wobbleFreq ?? 7) - 5.5) * 2.2);
+          const jitterPhase = (p.nozzleJitterPhase ?? 0) + p.age * 74;
           const stage2Flash = p.stage2Ignited
             ? Math.max(0, 1 - (p.age - 0.2) * 4.2)
             : 0;
           const stageBoost = p.stage2Ignited ? 1.24 + stage2Flash * 0.72 : 0.68;
-          const flicker = stageBoost * (0.92 + Math.sin(p.pulsePhase) * 0.16);
+          const flicker =
+            stageBoost *
+            (0.9 + Math.sin(p.pulsePhase) * 0.15 + Math.sin(jitterPhase * 1.37) * 0.06);
+          const stretch =
+            flicker * (1.16 + stage2Flash * 0.55 + Math.cos(jitterPhase * 0.91) * 0.09);
           p.flareGroup.scale.set(
-            flicker,
-            flicker * (1.18 + stage2Flash * 0.55),
-            flicker,
+            flicker * (0.95 + Math.sin(jitterPhase) * 0.08),
+            stretch,
+            flicker * (0.95 + Math.cos(jitterPhase) * 0.08),
           );
+          const jAmp = p.stage2Ignited ? 0.055 : 0.025;
+          p.flareGroup.position.set(
+            Math.sin(jitterPhase * 1.13) * jAmp,
+            -2.32 + Math.cos(jitterPhase * 1.71) * jAmp * 0.8,
+            Math.cos(jitterPhase * 0.89) * jAmp,
+          );
+          p.flareGroup.rotation.y = p.pulsePhase * 0.35;
         }
 
         // Tail nozzle world position for crisp ribbon & dense billowing smoke puffs
@@ -4035,11 +5095,102 @@ export class CombatSystem {
         }
       }
 
+      // Relentless Screaming Enemy Hunter Missile (Behind Enemy Lines: 178 u/s, 3.95 rad/s homing, loop-back & last-second break!)
+      if (p.kind === 'enemy_missile') {
+        const distToPlayer = p.position.distanceTo(player.position);
+        if (p.spoofStunTimer && p.spoofStunTimer > 0) {
+          p.spoofStunTimer = Math.max(0, p.spoofStunTimer - pDt);
+        } else if (!p.spoofed) {
+          const desiredDir = this.tmpVecB.subVectors(player.position, p.position).normalize();
+          const currentDir = this.tmpVecC.copy(p.velocity).normalize();
+          const dot = THREE.MathUtils.clamp(currentDir.dot(desiredDir), -1, 1);
+          const ang = Math.acos(dot);
+          const maxTurn = 3.95 * pDt;
+          if (ang > 0.001) {
+            currentDir.lerp(desiredDir, Math.min(1, maxTurn / ang)).normalize();
+          }
+          p.velocity.copy(currentDir).multiplyScalar(ENEMY_MISSILE_SPEED);
+        } else if (!p.flybyPlayed && distToPlayer < 45) {
+          p.flybyPlayed = true;
+          this.audio.playMissileFlyby();
+        }
+
+        // Unique organic corkscrew weave (tapers near terminal intercept so lethality & evasion stay 100% intact!)
+        const hunterWeaveTaper = p.spoofed
+          ? 1.15
+          : THREE.MathUtils.clamp((distToPlayer - 14) / 30, 0.24, 1.0);
+        this.applyMissileCorkscrewWeave(p, pDt, 0.54 * hunterWeaveTaper);
+
+        const dir = this.tmpVecA.copy(p.velocity).normalize();
+        p.mesh.quaternion.setFromUnitVectors(this.unitY, dir);
+        this.tmpQuat.setFromAxisAngle(
+          this.unitY,
+          (p.wobblePhase ?? 0) + p.age * 3.6 * (p.wobbleRollDir ?? 1),
+        );
+        p.mesh.quaternion.multiply(this.tmpQuat);
+
+        if (p.flareGroup) {
+          p.pulsePhase += pDt * (42 + ((p.wobbleFreq ?? 7) - 5.5) * 2.5);
+          const jitterPhase = (p.nozzleJitterPhase ?? 0) + p.age * 86;
+          const flicker =
+            1.28 *
+            (0.89 + Math.sin(p.pulsePhase) * 0.17 + Math.sin(jitterPhase * 1.43) * 0.07);
+          p.flareGroup.scale.set(
+            flicker * (0.94 + Math.sin(jitterPhase) * 0.09),
+            flicker * (1.26 + Math.cos(jitterPhase * 0.93) * 0.11),
+            flicker * (0.94 + Math.cos(jitterPhase) * 0.09),
+          );
+          p.flareGroup.position.set(
+            Math.sin(jitterPhase * 1.19) * 0.062,
+            -2.32 + Math.cos(jitterPhase * 1.67) * 0.048,
+            Math.cos(jitterPhase * 0.91) * 0.062,
+          );
+          p.flareGroup.rotation.y = p.pulsePhase * 0.42;
+        }
+
+        const tailPos = this.tmpVecB.copy(p.position).addScaledVector(dir, -2.8);
+        if (p.ribbon) {
+          this.updateMissileRibbon(p.ribbon, tailPos, pDt);
+        }
+
+        p.trailTimer -= pDt;
+        if (p.trailTimer <= 0) {
+          p.trailTimer = 0.014;
+          const trailColor = Math.random() < 0.78 ? 0xf4f7ff : 0xff5a36;
+          this.vfx.spawnMissileTrail(tailPos, trailColor);
+        }
+      }
+
+      // Shed 1-2 tiny trailing plasma ionization sparks intermittently off every flying laser rod
+      if (
+        p.kind === 'player_laser' ||
+        p.kind === 'player_overcharge' ||
+        p.kind === 'enemy_laser' ||
+        p.kind === 'cruiser_flak'
+      ) {
+        p.trailTimer -= pDt;
+        if (p.trailTimer <= 0) {
+          p.trailTimer =
+            p.kind === 'player_overcharge'
+              ? 0.028 + Math.random() * 0.036
+              : 0.038 + Math.random() * 0.056;
+          const sparkCount = Math.random() < 0.45 ? 2 : 1;
+          this.spawnLaserIonSparks(
+            p.position,
+            p.velocity,
+            p.boltHalfLength ?? 12.0,
+            p.sparkColor ?? 0x62b8ff,
+            sparkCount,
+            p.kind === 'player_overcharge',
+          );
+        }
+      }
+
       // Deflected Supercharged Counter-Shot light homing back to attacker!
       if (p.kind === 'deflected_counter') {
         if (p.targetId) {
           const target = this.findEnemyById(p.targetId);
-          if (target && target.alive) {
+          if (target && target.alive && !target.dying) {
             const desiredDir = this.tmpVecB.subVectors(target.position, p.position).normalize();
             const currentDir = this.tmpVecC.copy(p.velocity).normalize();
             currentDir.lerp(desiredDir, Math.min(1, 5.5 * pDt)).normalize();
@@ -4051,10 +5202,18 @@ export class CombatSystem {
         if (p.trailTimer <= 0) {
           p.trailTimer = 0.024;
           this.vfx.spawnMissileTrail(p.position, 0x4ef8ff);
+          this.spawnLaserIonSparks(
+            p.position,
+            p.velocity,
+            p.boltHalfLength ?? 14.5,
+            p.sparkColor ?? 0x88d8ff,
+            Math.random() < 0.5 ? 2 : 1,
+            true,
+          );
         }
       }
 
-      // Incoming Enemy Homing Torpedo/Missile (dodgeable via ROLL, LOOP, or breaking its 65° seeker cone!)
+      // Incoming Enemy Homing Torpedo (dodgeable via ROLL, LOOP, or breaking its 65° seeker cone!)
       if (p.kind === 'enemy_torpedo') {
         const distToPlayer = p.position.distanceTo(player.position);
         const isEvadingManeuver = inRoll || player.activeManeuver === 'loop';
@@ -4071,7 +5230,7 @@ export class CombatSystem {
           ) {
             p.targetId = 'evaded';
             if (distToPlayer < 145) {
-              this.triggerCallout(player, 'MISSILE EVADED!', 'emerald', 1.1);
+              this.triggerCallout(player, 'TORPEDO EVADED!', 'emerald', 1.1);
             }
           } else {
             const maxTurn = 1.75 * pDt;
@@ -4122,12 +5281,12 @@ export class CombatSystem {
           let magTarget: EnemyEntity | null = p.targetId
             ? this.findEnemyById(p.targetId)
             : null;
-          if (!magTarget || !magTarget.alive) {
+          if (!magTarget || !magTarget.alive || magTarget.dying) {
             magTarget = null;
             let bestDist = 32;
             for (let j = 0; j < this.enemies.length; j++) {
               const e = this.enemies[j];
-              if (!e.alive) continue;
+              if (!e.alive || e.dying) continue;
               const d = e.position.distanceTo(p.position);
               if (d < bestDist) {
                 bestDist = d;
@@ -4207,7 +5366,7 @@ export class CombatSystem {
 
         for (let j = 0; j < this.enemies.length; j++) {
           const enemy = this.enemies[j];
-          if (!enemy.alive) continue;
+          if (!enemy.alive || enemy.dying) continue;
 
           if (this.segmentHitsSphere(prevPos, p.position, enemy.position, hitRadius)) {
             this.computeSegmentSphereHitPoint(
@@ -4255,7 +5414,7 @@ export class CombatSystem {
               );
               for (let k = 0; k < this.enemies.length; k++) {
                 const other = this.enemies[k];
-                if (other === enemy || !other.alive) continue;
+                if (other === enemy || !other.alive || other.dying) continue;
                 if (other.position.distanceTo(impactPoint) < 26) {
                   this.damageEnemy(
                     other,
@@ -4318,7 +5477,7 @@ export class CombatSystem {
       } else if (p.kind === 'cruiser_flak') {
         for (let j = 0; j < this.enemies.length; j++) {
           const enemy = this.enemies[j];
-          if (!enemy.alive) continue;
+          if (!enemy.alive || enemy.dying) continue;
           if (this.segmentHitsSphere(prevPos, p.position, enemy.position, 7.5)) {
             this.computeSegmentSphereHitPoint(
               prevPos,
@@ -4360,6 +5519,41 @@ export class CombatSystem {
             hit = true;
             break;
           }
+        }
+      } else if (p.kind === 'enemy_missile') {
+        // Planetary Canyon Terrain Kill: smash chasing hunter missiles into basalt sea-stacks & rock arches!
+        if (terrainPushout && terrainPushout(p.position, 4.5, this.tmpTerrainPush)) {
+          this.vfx.spawnExplosion(p.position, 2.2, 0xff5a1f);
+          this.vfx.spawnImpactSparks(p.position, 0xffb84d, 18);
+          this.audio.playExplosion(1.6);
+          this.onCameraShake(0.38);
+          if (!p.spoofed) {
+            mission.score += 150;
+            this.triggerCallout(player, 'MISSILE SMASHED INTO ROCK!', 'emerald', 1.45);
+            this.onHaptic?.('evade');
+          }
+          hit = true;
+        } else if (mission.arena === 'planetary' && p.position.y < 14) {
+          this.vfx.spawnExplosion(p.position, 1.85, 0xff6b2b);
+          this.audio.playExplosion(1.3);
+          hit = true;
+        } else if (
+          !p.spoofed &&
+          this.segmentHitsSphere(prevPos, p.position, player.position, 7.5)
+        ) {
+          this.computeSegmentSphereHitPoint(
+            prevPos,
+            p.position,
+            player.position,
+            7.5,
+            this.tmpHitPos,
+          );
+          const impactPoint = this.tmpHitPos.clone();
+          this.vfx.spawnExplosion(impactPoint, 1.95, 0xff3b28);
+          this.vfx.spawnImpactSparks(impactPoint, 0xff9a44, 18);
+          this.audio.playMissileImpact();
+          this.applyPlayerDamage(p.damage, impactPoint, player, mission, 'missile');
+          hit = true;
         }
       } else if (p.kind === 'enemy_laser' || p.kind === 'enemy_torpedo') {
         const distToPlayer = p.position.distanceTo(player.position);
@@ -4447,6 +5641,199 @@ export class CombatSystem {
     }
   }
 
+  private applyMissileCorkscrewWeave(
+    p: Projectile,
+    dt: number,
+    strengthScale: number,
+  ): void {
+    const speedSq = p.velocity.lengthSq();
+    if (speedSq < 1e-3 || strengthScale <= 0) return;
+
+    const speed = Math.sqrt(speedSq);
+    const dir = this.tmpVecC.copy(p.velocity).multiplyScalar(1 / speed);
+    const refAxis = Math.abs(dir.y) > 0.92 ? this.unitX : this.worldUp;
+    this.orientX.crossVectors(dir, refAxis).normalize();
+    this.orientZ.crossVectors(dir, this.orientX).normalize();
+
+    const freq = p.wobbleFreq ?? 7.2;
+    const amp = p.wobbleAmp ?? 0.12;
+    const rollDir = p.wobbleRollDir ?? 1;
+    const phase = (p.wobblePhase ?? 0) + p.age * freq * rollDir;
+    const steer = amp * freq * strengthScale * dt;
+
+    dir
+      .addScaledVector(this.orientX, Math.cos(phase) * steer)
+      .addScaledVector(this.orientZ, Math.sin(phase) * steer)
+      .normalize();
+
+    p.velocity.copy(dir).multiplyScalar(speed);
+  }
+
+  private updateMissileLights(time: number, playerPos: THREE.Vector3): void {
+    let bestEnemy1: Projectile | null = null;
+    let bestEnemy1DistSq = Infinity;
+    let bestEnemy2: Projectile | null = null;
+    let bestEnemy2DistSq = Infinity;
+
+    let bestPlayer1: Projectile | null = null;
+    let bestPlayer1DistSq = Infinity;
+    let bestPlayer2: Projectile | null = null;
+    let bestPlayer2DistSq = Infinity;
+
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const p = this.projectiles[i];
+      if (p.kind === 'enemy_missile') {
+        const dSq = p.position.distanceToSquared(playerPos);
+        if (dSq < bestEnemy1DistSq) {
+          bestEnemy2 = bestEnemy1;
+          bestEnemy2DistSq = bestEnemy1DistSq;
+          bestEnemy1 = p;
+          bestEnemy1DistSq = dSq;
+        } else if (dSq < bestEnemy2DistSq) {
+          bestEnemy2 = p;
+          bestEnemy2DistSq = dSq;
+        }
+      } else if (p.kind === 'missile') {
+        const dSq = p.position.distanceToSquared(playerPos);
+        if (dSq < bestPlayer1DistSq) {
+          bestPlayer2 = bestPlayer1;
+          bestPlayer2DistSq = bestPlayer1DistSq;
+          bestPlayer1 = p;
+          bestPlayer1DistSq = dSq;
+        } else if (dSq < bestPlayer2DistSq) {
+          bestPlayer2 = p;
+          bestPlayer2DistSq = dSq;
+        }
+      }
+    }
+
+    // Prioritize enemy hunter missiles closest to player, then fill with closest player missiles
+    const slot0 = bestEnemy1 ?? bestPlayer1;
+    const slot1 = bestEnemy2 ?? (bestEnemy1 ? bestPlayer1 : bestPlayer2);
+
+    for (let i = 0; i < this.missileLights.length; i++) {
+      const light = this.missileLights[i];
+      const missile = i === 0 ? slot0 : slot1;
+      if (!missile) {
+        light.intensity = 0;
+        continue;
+      }
+
+      // Sit right at the roaring rocket exhaust nozzle so nearby wings & fuselages catch warm rocket light
+      const velLenSq = missile.velocity.lengthSq();
+      if (velLenSq > 1e-3) {
+        this.tmpVecA
+          .copy(missile.velocity)
+          .multiplyScalar(-2.1 / Math.sqrt(velLenSq))
+          .add(missile.position);
+        light.position.copy(this.tmpVecA);
+      } else {
+        light.position.copy(missile.position);
+      }
+
+      const phase = (missile.pulsePhase ?? 0) + time * 33.0 + i * 2.3;
+      const jitter = (missile.nozzleJitterPhase ?? 0) + time * 61.0;
+      const combFlicker = THREE.MathUtils.clamp(
+        0.5 + 0.3 * Math.sin(phase) + 0.2 * Math.sin(jitter * 1.41),
+        0,
+        1,
+      );
+      light.intensity = 10.0 + combFlicker * 8.0;
+      light.color.setHex(missile.kind === 'enemy_missile' ? 0xff6a20 : 0xff7b24);
+    }
+  }
+
+  private spawnLaserIonSparks(
+    boltPos: THREE.Vector3,
+    boltVel: THREE.Vector3,
+    boltHalfLength: number,
+    colorHex: number,
+    count: number,
+    overcharged: boolean,
+  ): void {
+    const speedSq = boltVel.lengthSq();
+    if (speedSq < 1e-3) return;
+    const speed = Math.sqrt(speedSq);
+    const dir = this.tmpSparkDir.copy(boltVel).multiplyScalar(1 / speed);
+
+    for (let k = 0; k < count; k++) {
+      const slot = this.ionSparks[this.ionSparkCursor];
+      this.ionSparkCursor = (this.ionSparkCursor + 1) % this.ionSparks.length;
+
+      // Emit along the trailing half of the laser rod with crisp radial crackle drift
+      const aftOffset = boltHalfLength * (0.28 + Math.random() * 0.78);
+      slot.pos.copy(boltPos).addScaledVector(dir, -aftOffset);
+      slot.pos.x += (Math.random() - 0.5) * 0.85;
+      slot.pos.y += (Math.random() - 0.5) * 0.85;
+      slot.pos.z += (Math.random() - 0.5) * 0.85;
+
+      const lateralSpread = overcharged ? 22 : 16;
+      slot.vel
+        .copy(dir)
+        .multiplyScalar(speed * (0.1 + Math.random() * 0.1));
+      slot.vel.x += (Math.random() - 0.5) * lateralSpread;
+      slot.vel.y += (Math.random() - 0.5) * lateralSpread;
+      slot.vel.z += (Math.random() - 0.5) * lateralSpread;
+
+      slot.active = true;
+      slot.age = 0;
+      slot.lifetime = 0.1 + Math.random() * 0.11;
+      slot.baseLength = (overcharged ? 1.55 : 1.05) + Math.random() * 1.15;
+      slot.baseRadius = (overcharged ? 1.1 : 0.8) + Math.random() * 0.4;
+      slot.baseColor
+        .setHex(Math.random() < 0.25 ? 0xdcf4ff : colorHex)
+        .multiplyScalar(overcharged ? 3.1 : 2.5);
+    }
+  }
+
+  private updateIonSparks(dt: number): void {
+    let anyDirty = false;
+    const drag = Math.exp(-5.4 * dt);
+
+    for (let i = 0; i < this.ionSparks.length; i++) {
+      const slot = this.ionSparks[i];
+      if (!slot.active) continue;
+
+      anyDirty = true;
+      slot.age += dt;
+      if (slot.age >= slot.lifetime) {
+        slot.active = false;
+        this.tmpMat4.makeScale(0, 0, 0);
+        this.ionSparkMesh.setMatrixAt(i, this.tmpMat4);
+        continue;
+      }
+
+      slot.pos.addScaledVector(slot.vel, dt);
+      slot.vel.multiplyScalar(drag);
+
+      const fade = 1 - slot.age / slot.lifetime;
+      const velLenSq = slot.vel.lengthSq();
+      if (velLenSq > 1e-4) {
+        this.tmpSparkDir.copy(slot.vel).multiplyScalar(1 / Math.sqrt(velLenSq));
+      } else {
+        this.tmpSparkDir.copy(this.unitY);
+      }
+      this.tmpQuat.setFromUnitVectors(this.unitY, this.tmpSparkDir);
+      this.tmpSparkScale.set(
+        slot.baseRadius * fade,
+        slot.baseLength * (0.4 + 0.6 * fade),
+        slot.baseRadius * fade,
+      );
+      this.tmpMat4.compose(slot.pos, this.tmpQuat, this.tmpSparkScale);
+      this.ionSparkMesh.setMatrixAt(i, this.tmpMat4);
+
+      this.tmpSparkColor.copy(slot.baseColor).multiplyScalar(fade * fade);
+      this.ionSparkMesh.setColorAt(i, this.tmpSparkColor);
+    }
+
+    if (anyDirty) {
+      this.ionSparkMesh.instanceMatrix.needsUpdate = true;
+      if (this.ionSparkMesh.instanceColor) {
+        this.ionSparkMesh.instanceColor.needsUpdate = true;
+      }
+    }
+  }
+
   private executePerfectDeflect(
     p: Projectile,
     player: PlayerState,
@@ -4461,11 +5848,11 @@ export class CombatSystem {
     let attacker: EnemyEntity | null = p.ownerEnemyId
       ? this.findEnemyById(p.ownerEnemyId)
       : null;
-    if (!attacker || !attacker.alive) {
+    if (!attacker || !attacker.alive || attacker.dying) {
       let bestDist = Infinity;
       for (let i = 0; i < this.enemies.length; i++) {
         const e = this.enemies[i];
-        if (!e.alive) continue;
+        if (!e.alive || e.dying) continue;
         const d = e.position.distanceTo(player.position);
         if (d < bestDist) {
           bestDist = d;
@@ -4481,12 +5868,35 @@ export class CombatSystem {
       counterDir.copy(p.velocity).negate().normalize();
     }
 
-    // Swap mesh to a blazing HDR supercharged blue-violet counter light-rod
+    // Swap mesh to a blazing HDR supercharged blue-violet counter light-rod (unique pre-compiled variant!)
     this.combatRoot.remove(p.mesh);
     const group = new THREE.Group();
-    const bolt = new THREE.Mesh(this.counterBoltGeo, this.counterBoltMat);
+    const lenScale = 0.92 + Math.random() * 0.22;
+    const radScale = 0.94 + Math.random() * 0.16;
+
+    this.lastCounterBoltIdx = this.pickVariantIndex(
+      this.counterBoltMats.length,
+      this.lastCounterBoltIdx,
+    );
+    const counterSparkPalette = [0x68f4ff, 0x9c82ff, 0xd46cff];
+    const sparkColor = counterSparkPalette[this.lastCounterBoltIdx % counterSparkPalette.length];
+
+    const bolt = new THREE.Mesh(
+      this.counterBoltGeo,
+      this.counterBoltMats[this.lastCounterBoltIdx],
+    );
+    bolt.scale.set(radScale, lenScale, radScale);
+    bolt.rotation.y = Math.random() * Math.PI * 2;
+
     const tipGlare = new THREE.Mesh(this.heavyTipGlareGeo, this.counterGlareMat);
-    tipGlare.position.set(0, 32.0 * 0.46, 0);
+    tipGlare.position.set(0, 32.0 * 0.46 * lenScale, 0);
+    const glareScale = 0.9 + Math.random() * 0.3;
+    tipGlare.scale.setScalar(glareScale);
+    tipGlare.rotation.set(
+      (Math.random() - 0.5) * 0.24,
+      Math.random() * Math.PI * 2,
+      (Math.random() - 0.5) * 0.42,
+    );
     group.add(bolt);
     group.add(tipGlare);
     group.position.copy(p.position);
@@ -4504,6 +5914,8 @@ export class CombatSystem {
     p.ownerEnemyId = null;
     p.ringA = undefined;
     p.ringB = undefined;
+    p.boltHalfLength = 32.0 * 0.46 * lenScale;
+    p.sparkColor = sparkColor;
 
     this.vfx.spawnImpactSparks(p.position, 0x4ef8ff, 18);
 
@@ -4543,12 +5955,42 @@ export class CombatSystem {
     }
   }
 
-  private updateIncomingThreats(player: PlayerState): void {
+  private updateIncomingThreats(realDt: number, player: PlayerState): void {
     this.incomingThreats.length = 0;
     let hasDeflectable = false;
+    let closestMissileDist = Infinity;
+    let closestMissileEvadeNow = false;
 
     for (let i = 0; i < this.projectiles.length; i++) {
       const p = this.projectiles[i];
+
+      if (p.kind === 'enemy_missile') {
+        if (p.spoofed) continue;
+        this.tmpVecA.subVectors(player.position, p.position);
+        const dist = this.tmpVecA.length();
+        const closingSpeed =
+          dist > 0.1 ? p.velocity.dot(this.tmpVecA) / dist : ENEMY_MISSILE_SPEED;
+        const timeToImpact =
+          closingSpeed > 18 ? dist / closingSpeed : dist / ENEMY_MISSILE_SPEED;
+        const evadeNow = dist < 140 || timeToImpact < 1.1;
+
+        this.incomingThreats.push({
+          id: p.id,
+          position: p.position.clone(),
+          kind: 'missile',
+          timeToImpact,
+          distance: dist,
+          evadeNow,
+          deflectable: false,
+        });
+
+        if (dist < closestMissileDist) {
+          closestMissileDist = dist;
+          closestMissileEvadeNow = evadeNow;
+        }
+        continue;
+      }
+
       if (p.kind !== 'enemy_laser' && p.kind !== 'enemy_torpedo') continue;
 
       this.tmpVecA.subVectors(player.position, p.position);
@@ -4569,6 +6011,8 @@ export class CombatSystem {
         position: p.position.clone(),
         kind: p.kind === 'enemy_torpedo' ? 'torpedo' : 'bolt',
         timeToImpact,
+        distance: dist,
+        evadeNow: false,
         deflectable,
       });
 
@@ -4584,6 +6028,32 @@ export class CombatSystem {
     }
 
     player.threatIncoming = hasDeflectable;
+    player.incomingMissileDist =
+      closestMissileDist < Infinity ? closestMissileDist : -1;
+    player.incomingMissileEvadeNow = closestMissileEvadeNow;
+
+    if (player.incomingMissileDist > 0) {
+      const urgency = THREE.MathUtils.clamp(
+        1 - (player.incomingMissileDist - 40) / 260,
+        0,
+        1,
+      );
+      this.audio.playRwrWarning('missile', urgency);
+      if (player.incomingMissileEvadeNow) {
+        this.rwrHapticTimer -= realDt;
+        if (this.rwrHapticTimer <= 0) {
+          this.onHaptic?.('rwrAlarm');
+          this.rwrHapticTimer = 0.22;
+        }
+      } else {
+        this.rwrHapticTimer = 0;
+      }
+    } else {
+      this.rwrHapticTimer = 0;
+      if (player.enemyLockProgress > 0.15) {
+        this.audio.playRwrWarning('tracking', player.enemyLockProgress);
+      }
+    }
   }
 
   private stickLimpetToEnemy(enemy: EnemyEntity, player: PlayerState): void {
@@ -4629,7 +6099,7 @@ export class CombatSystem {
     this.damageEnemy(enemy, 115, 1.25, player, mission, true, attachWorldPos, 'missile');
     for (let i = 0; i < this.enemies.length; i++) {
       const other = this.enemies[i];
-      if (other === enemy || !other.alive) continue;
+      if (other === enemy || !other.alive || other.dying) continue;
       if (other.position.distanceTo(pos) < 38) {
         this.damageEnemy(other, 62, 1.0, player, mission, true, attachWorldPos, 'missile');
       }
@@ -4649,7 +6119,7 @@ export class CombatSystem {
     const blastRadius = 62;
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
-      if (!e.alive) continue;
+      if (!e.alive || e.dying) continue;
       const dist = e.position.distanceTo(pos);
       if (dist <= blastRadius) {
         const falloff =
@@ -4669,7 +6139,7 @@ export class CombatSystem {
     hitPos?: THREE.Vector3,
     hitKind: ShieldHitKind = 'laser',
   ): void {
-    if (!enemy.alive) return;
+    if (!enemy.alive || enemy.dying) return;
 
     enemy.hitRevealTimer = 2.5;
 
@@ -4762,79 +6232,45 @@ export class CombatSystem {
     }
 
     if (enemy.hp <= 0) {
-      const hadLimpet = enemy.limpetAttached;
-      if (enemy.limpetMesh) {
-        enemy.rig.group.remove(enemy.limpetMesh);
-        enemy.limpetMesh = null;
-      }
-      enemy.limpetAttached = false;
-      enemy.alive = false;
-      this.combatRoot.remove(enemy.rig.group);
+      // Enter dramatic flaming Dunkirk corkscrew death spiral before full volumetric detonation!
+      enemy.hp = 0;
+      enemy.dying = true;
+      enemy.killedByPlayer = fromPlayer;
+      enemy.deathSpiralTimer = 0.85;
+      enemy.deathSmokeTimer = 0;
+      enemy.lockOnPlayer = 0;
+      enemy.burstRemaining = 0;
+      enemy.stunnedTimer = 0;
 
+      const rollSign = Math.random() < 0.5 ? 1 : -1;
+      enemy.deathSpinVel.set(
+        -(1.6 + Math.random() * 1.1),
+        rollSign * (1.2 + Math.random() * 0.9),
+        rollSign * (7.5 + Math.random() * 3.5),
+      );
+
+      // Initial fiery hit pop & instant smoke burst
+      this.vfx.spawnExplosion(impactPos, 1.15, 0xff7828);
+      this.vfx.spawnImpactSparks(enemy.position, 0xffaa33, 18);
+      this.vfx.spawnHullDamagePlume(enemy.position, true);
+      this.audio.playExplosion(0.85);
+      this.onCameraShake(0.32);
+
+      // Release player lock-on & paint targets immediately so you can snap to the next bandit
       if (player.lockTargetId === enemy.id) {
         player.lockTargetId = null;
         player.lockProgress = 0;
       }
-
-      if (enemy.isAceDuel) {
-        this.vfx.spawnExplosion(enemy.position, 2.5, 0xff7828);
-        this.vfx.spawnExplosion(enemy.position, 1.6, 0x3ef2ff);
-        this.audio.playExplosion(1.85);
-        this.onCameraShake(0.85);
-        player.hitstopTimer = Math.max(player.hitstopTimer, 0.055);
-      } else {
-        this.vfx.spawnExplosion(enemy.position, hadLimpet ? 2.0 : 1.55, 0xff6b2b);
-        if (hadLimpet) {
-          this.vfx.spawnExplosion(enemy.position, 1.3, 0x38f2ff);
+      for (let k = player.paintedTargetIds.length - 1; k >= 0; k--) {
+        if (player.paintedTargetIds[k] === enemy.id) {
+          player.paintedTargetIds.splice(k, 1);
         }
-        this.audio.playExplosion(1.35);
-        this.onCameraShake(0.65);
       }
-
-      mission.kills += 1;
-      mission.enemiesDestroyed += 1;
-      const baseScore = enemy.isAceDuel ? 1000 : 500;
-      mission.score += player.gridTimeActive ? Math.round(baseScore * 1.5) : baseScore;
 
       if (fromPlayer) {
         player.hitConfirmTimer = 1.0;
-        player.killConfirmTimer = 1.0;
-        if (!player.gridTimeActive) {
-          player.mindSync = Math.min(100, player.mindSync + 18);
-        }
         this.audio.playHitConfirm(true);
-        this.onHaptic?.('kill');
-      }
-
-      // Drop rare Nanite Repair Cell (35% normally, 100% if player hull < 65)
-      if (player.hull < 65 || Math.random() < 0.35) {
-        this.spawnRepairPickup(enemy.position, mission.arena === 'planetary');
-      }
-
-      const remainingEnemies = this.enemies.filter((e) => e.alive).length;
-      if (mission.mode === 'mission1') {
-        mission.objectiveText =
-          remainingEnemies > 0
-            ? `Intercept hostile VFP raiders (${mission.enemiesDestroyed}/${mission.enemiesTotal})`
-            : 'Sector clear — GSV Reasonable Force secure';
-      } else if (mission.mode === 'duel' && remainingEnemies === 0) {
-        mission.objectiveText = 'Ace Rival eliminated — Next challenger ready';
-      }
-
-      if (remainingEnemies > 0) {
-        if (!this.firstKillAnnounced) {
-          this.firstKillAnnounced = true;
-          this.setRadio(
-            mission,
-            SPEAKER_MIND,
-            'Scratch one. Frankly, their evasion math was embarrassing.',
-            4.2,
-          );
-        } else {
-          const line = KILL_QUIPS[this.killQuipIndex % KILL_QUIPS.length];
-          this.killQuipIndex += 1;
-          this.setRadio(mission, SPEAKER_MIND, line, 3.8);
-        }
+        this.onHaptic?.('hit');
       }
     } else if (fromPlayer) {
       player.hitConfirmTimer = 1.0;
@@ -4844,6 +6280,93 @@ export class CombatSystem {
       this.audio.playHitConfirm(false);
       if (!shieldJustBroke) {
         this.onHaptic?.('hit');
+      }
+    }
+  }
+
+  private killEnemy(
+    enemy: EnemyEntity,
+    player: PlayerState,
+    mission: MissionState,
+  ): void {
+    if (!enemy.alive) return;
+
+    const hadLimpet = enemy.limpetAttached;
+    if (enemy.limpetMesh) {
+      enemy.rig.group.remove(enemy.limpetMesh);
+      enemy.limpetMesh = null;
+    }
+    enemy.limpetAttached = false;
+    enemy.alive = false;
+    enemy.dying = false;
+    enemy.lockOnPlayer = 0;
+    this.combatRoot.remove(enemy.rig.group);
+
+    if (player.lockTargetId === enemy.id) {
+      player.lockTargetId = null;
+      player.lockProgress = 0;
+    }
+
+    if (enemy.isAceDuel) {
+      this.vfx.spawnExplosion(enemy.position, 2.75, 0xff7828);
+      this.vfx.spawnExplosion(enemy.position, 1.75, 0x3ef2ff);
+      this.vfx.spawnImpactSparks(enemy.position, 0xffd27a, 28);
+      this.audio.playExplosion(1.95);
+      this.onCameraShake(0.88);
+      player.hitstopTimer = Math.max(player.hitstopTimer, 0.055);
+    } else {
+      this.vfx.spawnExplosion(enemy.position, hadLimpet ? 2.15 : 1.75, 0xff6b2b);
+      this.vfx.spawnImpactSparks(enemy.position, 0xffb84d, 20);
+      if (hadLimpet) {
+        this.vfx.spawnExplosion(enemy.position, 1.35, 0x38f2ff);
+      }
+      this.audio.playExplosion(1.45);
+      this.onCameraShake(0.68);
+    }
+
+    mission.kills += 1;
+    mission.enemiesDestroyed += 1;
+    const baseScore = enemy.isAceDuel ? 1000 : 500;
+    mission.score += player.gridTimeActive ? Math.round(baseScore * 1.5) : baseScore;
+
+    if (enemy.killedByPlayer) {
+      player.hitConfirmTimer = 1.0;
+      player.killConfirmTimer = 1.0;
+      if (!player.gridTimeActive) {
+        player.mindSync = Math.min(100, player.mindSync + 18);
+      }
+      this.audio.playHitConfirm(true);
+      this.onHaptic?.('kill');
+    }
+
+    // Drop rare Nanite Repair Cell (35% normally, 100% if player hull < 65)
+    if (player.hull < 65 || Math.random() < 0.35) {
+      this.spawnRepairPickup(enemy.position, mission.arena === 'planetary');
+    }
+
+    const remainingEnemies = this.enemies.filter((e) => e.alive).length;
+    if (mission.mode === 'mission1') {
+      mission.objectiveText =
+        remainingEnemies > 0
+          ? `Intercept hostile VFP raiders (${mission.enemiesDestroyed}/${mission.enemiesTotal})`
+          : 'Sector clear — GSV Reasonable Force secure';
+    } else if (mission.mode === 'duel' && remainingEnemies === 0) {
+      mission.objectiveText = 'Ace Rival eliminated — Next challenger ready';
+    }
+
+    if (remainingEnemies > 0) {
+      if (!this.firstKillAnnounced) {
+        this.firstKillAnnounced = true;
+        this.setRadio(
+          mission,
+          SPEAKER_MIND,
+          'Scratch one. Frankly, their evasion math was embarrassing.',
+          4.2,
+        );
+      } else {
+        const line = KILL_QUIPS[this.killQuipIndex % KILL_QUIPS.length];
+        this.killQuipIndex += 1;
+        this.setRadio(mission, SPEAKER_MIND, line, 3.8);
       }
     }
   }
@@ -5049,7 +6572,7 @@ export class CombatSystem {
     }
     for (let j = 0; j < player.paintedTargetIds.length; j++) {
       const target = this.findEnemyById(player.paintedTargetIds[j]);
-      if (target && target.alive) {
+      if (target && target.alive && !target.dying) {
         target.paintCount += 1;
       }
     }

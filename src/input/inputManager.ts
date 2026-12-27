@@ -565,6 +565,13 @@ export class InputManager {
       event.preventDefault();
     };
 
+    const onStickTouchStart = (): void => {
+      if (this.tuningOpen) return;
+      this.detectedTouch = true;
+      this.haptics?.gestureTap();
+    };
+
+    this.addTouchListener(stickZone, 'touchstart', onStickTouchStart, { passive: true });
     this.addTouchListener(stickZone, 'pointerdown', onDown, { passive: false });
     this.addTouchListener(stickZone, 'pointermove', onMove, { passive: false });
     this.addTouchListener(stickZone, 'pointerup', onUp);
@@ -611,10 +618,18 @@ export class InputManager {
       }
     };
 
+    const onTouchTap = (): void => {
+      if (this.tuningOpen) return;
+      this.detectedTouch = true;
+      this.haptics?.gestureTap();
+    };
+
     const suppressDefault = (event: Event): void => {
       event.preventDefault();
     };
 
+    this.addTouchListener(element, 'touchstart', onTouchTap, { passive: true });
+    this.addTouchListener(element, 'touchend', onTouchTap, { passive: true });
     this.addTouchListener(element, 'pointerdown', onDown, { passive: false });
     this.addTouchListener(element, 'pointerup', onUp);
     this.addTouchListener(element, 'pointercancel', onUp);
@@ -653,10 +668,18 @@ export class InputManager {
       }
     };
 
+    const onTouchTap = (): void => {
+      if (this.tuningOpen) return;
+      this.detectedTouch = true;
+      this.haptics?.gestureTap();
+    };
+
     const suppressDefault = (event: Event): void => {
       event.preventDefault();
     };
 
+    this.addTouchListener(element, 'touchstart', onTouchTap, { passive: true });
+    this.addTouchListener(element, 'touchend', onTouchTap, { passive: true });
     this.addTouchListener(element, 'pointerdown', onDown, { passive: false });
     this.addTouchListener(element, 'pointerup', onUp);
     this.addTouchListener(element, 'pointercancel', onUp);

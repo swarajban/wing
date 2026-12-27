@@ -35,6 +35,9 @@ export class SoundEngine {
   private lastManeuverAt = 0;
   private lastThreatWarningAt = 0;
   private lastDriftAt = 0;
+  private lastRwrAt = 0;
+  private rwrHighTone = false;
+  private lastMissileFlybyAt = 0;
 
   public unlock(): void {
     if (typeof window === 'undefined') return;
@@ -95,7 +98,8 @@ export class SoundEngine {
 
     const now = this.ctx.currentTime;
     const clampedSpeed = Math.max(0, Math.min(1.6, speedRatio));
-    const gExcess = Math.max(0, Math.min(1, (gForce - 1.35) / 5.5));
+    const gExcess = Math.max(0, Math.min(1.35, (gForce - 1.35) / 5.5));
+    const highGStrain = gForce > 4.0 ? Math.min(1, (gForce - 4.0) / 4.5) : 0;
 
     if (!active || !this.enabled) {
       this.turbineGain?.gain.setTargetAtTime(0, now, 0.12);
@@ -121,10 +125,12 @@ export class SoundEngine {
     this.afterburnerFilter?.frequency.setTargetAtTime(burnerCutoff, now, 0.09);
     this.afterburnerGain?.gain.setTargetAtTime(burnerLevel, now, 0.09);
 
-    // Subtle G-force hull vibration / air rush during sharp turns & loops
-    const gCutoff = 520 + gExcess * 1550;
-    const gLevel = gExcess * 0.07;
+    // G-force hull vibration & high-G (4-9G) Top Gun / Dunkirk airframe wind-shear strain
+    const gCutoff = 520 + gExcess * 1550 + highGStrain * 420;
+    const gQ = 2.4 + highGStrain * 1.1;
+    const gLevel = Math.min(0.112, gExcess * 0.07 + highGStrain * highGStrain * 0.019);
     this.gRushFilter?.frequency.setTargetAtTime(gCutoff, now, 0.07);
+    this.gRushFilter?.Q.setTargetAtTime(gQ, now, 0.08);
     this.gRushGain?.gain.setTargetAtTime(gLevel, now, 0.07);
   }
 
@@ -1472,6 +1478,273 @@ export class SoundEngine {
     sGain.connect(dest);
     sub.start(now);
     sub.stop(now + 0.48);
+  }
+
+  public playRwrWarning(stage: 'tracking' | 'missile', urgency = 0.5): void {
+    const ready = this.ensureReady();
+    if (!ready) return;
+    const { ctx, dest, now } = ready;
+
+    const u = Math.max(0, Math.min(1, urgency));
+    const minGap = stage === 'tracking' ? 0.32 : 0.28 - u * 0.185;
+    if (now - this.lastRwrAt < minGap) return;
+    this.lastRwrAt = now;
+
+    if (stage === 'tracking') {
+      // Crisp fighter cockpit RWR lock-acquisition chirp (880 Hz -> 960 Hz, ~0.055s)
+      const tri = ctx.createOscillator();
+      const sq = ctx.createOscillator();
+      const sqMix = ctx.createGain();
+      const bp = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+
+      tri.type = 'triangle';
+      tri.frequency.setValueAtTime(880, now);
+      tri.frequency.exponentialRampToValueAtTime(960, now + 0.052);
+
+      sq.type = 'square';
+      sq.frequency.setValueAtTime(880, now);
+      sq.frequency.exponentialRampToValueAtTime(960, now + 0.052);
+      sqMix.gain.value = 0.36;
+
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1180, now);
+      bp.frequency.exponentialRampToValueAtTime(1320, now + 0.052);
+      bp.Q.value = 2.5;
+
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.12, now + 0.003);
+      gain.gain.linearRampToValueAtTime(0.095, now + 0.036);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.055);
+
+      tri.connect(bp);
+      sq.connect(sqMix);
+      sqMix.connect(bp);
+      bp.connect(gain);
+      gain.connect(dest);
+
+      tri.start(now);
+      sq.start(now);
+      tri.stop(now + 0.062);
+      sq.stop(now + 0.062);
+      return;
+    }
+
+    // Iconic Top Gun / Behind Enemy Lines alternating 1180 Hz / 1560 Hz missile-inbound RWR klaxon
+    this.rwrHighTone = !this.rwrHighTone;
+    const freq = this.rwrHighTone ? 1560 : 1180;
+    const dur = 0.112 - u * 0.048;
+    const peak = 0.135 + u * 0.055;
+
+    const sq = ctx.createOscillator();
+    const tri = ctx.createOscillator();
+    const triMix = ctx.createGain();
+    const bp = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+
+    sq.type = 'square';
+    sq.frequency.setValueAtTime(freq, now);
+
+    tri.type = 'triangle';
+    tri.frequency.setValueAtTime(freq * 1.002, now);
+    triMix.gain.value = 0.45;
+
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(freq * (1.06 + u * 0.14), now);
+    bp.Q.value = 2.0 + u * 2.2;
+
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.003);
+    gain.gain.linearRampToValueAtTime(peak * 0.9, now + dur * 0.72);
+    gain.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+
+    sq.connect(bp);
+    tri.connect(triMix);
+    triMix.connect(bp);
+    bp.connect(gain);
+    gain.connect(dest);
+
+    sq.start(now);
+    tri.start(now);
+    sq.stop(now + dur + 0.008);
+    tri.stop(now + dur + 0.008);
+
+    // High-clarity harmonic overtone that sharpens as missile impact urgency rises
+    const overtone = ctx.createOscillator();
+    const overtoneGain = ctx.createGain();
+    overtone.type = 'sine';
+    overtone.frequency.setValueAtTime(freq * 2, now);
+    overtoneGain.gain.setValueAtTime(0.001, now);
+    overtoneGain.gain.linearRampToValueAtTime(0.015 + u * 0.035, now + 0.003);
+    overtoneGain.gain.exponentialRampToValueAtTime(0.0008, now + dur * 0.8);
+    overtone.connect(overtoneGain);
+    overtoneGain.connect(dest);
+    overtone.start(now);
+    overtone.stop(now + dur * 0.85 + 0.006);
+  }
+
+  public playMissileFlyby(): void {
+    const ready = this.ensureReady();
+    if (!ready) return;
+    const { ctx, dest, now } = ready;
+
+    if (now - this.lastMissileFlybyAt < 0.08) return;
+    this.lastMissileFlybyAt = now;
+
+    // 1. Doppler supersonic air-shearing swoosh (2400 Hz -> 260 Hz over 0.36s)
+    if (this.noiseBuffer) {
+      const noise = ctx.createBufferSource();
+      noise.buffer = this.noiseBuffer;
+
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.Q.value = 1.9;
+      bp.frequency.setValueAtTime(2400, now);
+      bp.frequency.exponentialRampToValueAtTime(260, now + 0.36);
+
+      const nGain = ctx.createGain();
+      nGain.gain.setValueAtTime(0.001, now);
+      nGain.gain.linearRampToValueAtTime(0.34, now + 0.042);
+      nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+
+      noise.connect(bp);
+      bp.connect(nGain);
+      nGain.connect(dest);
+      noise.start(now, Math.random() * 0.6);
+      noise.stop(now + 0.38);
+    }
+
+    // 2. Descending sawtooth solid-rocket motor shriek (1650 Hz -> 210 Hz)
+    const shriek = ctx.createOscillator();
+    const shriekFilter = ctx.createBiquadFilter();
+    const shriekGain = ctx.createGain();
+    shriek.type = 'sawtooth';
+    shriek.frequency.setValueAtTime(1650, now);
+    shriek.frequency.exponentialRampToValueAtTime(210, now + 0.34);
+
+    shriekFilter.type = 'bandpass';
+    shriekFilter.Q.value = 1.7;
+    shriekFilter.frequency.setValueAtTime(2250, now);
+    shriekFilter.frequency.exponentialRampToValueAtTime(360, now + 0.34);
+
+    shriekGain.gain.setValueAtTime(0.001, now);
+    shriekGain.gain.linearRampToValueAtTime(0.165, now + 0.034);
+    shriekGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.36);
+
+    shriek.connect(shriekFilter);
+    shriekFilter.connect(shriekGain);
+    shriekGain.connect(dest);
+    shriek.start(now);
+    shriek.stop(now + 0.38);
+
+    // 3. Brief punchy canopy shockwave sub-bass pressure thump (85 Hz -> 36 Hz)
+    const sub = ctx.createOscillator();
+    const subGain = ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(85, now + 0.008);
+    sub.frequency.exponentialRampToValueAtTime(36, now + 0.16);
+
+    subGain.gain.setValueAtTime(0.001, now + 0.008);
+    subGain.gain.linearRampToValueAtTime(0.34, now + 0.022);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.185);
+
+    sub.connect(subGain);
+    subGain.connect(dest);
+    sub.start(now + 0.008);
+    sub.stop(now + 0.205);
+  }
+
+  public playFlarePop(): void {
+    const ready = this.ensureReady();
+    if (!ready) return;
+    const { ctx, dest, now } = ready;
+
+    // 3 rapid staggered (0ms, 55ms, 110ms) metallic chaff/flare dispenser "pop-pop-pop" transients
+    const offsets = [0, 0.055, 0.11];
+    for (let i = 0; i < offsets.length; i++) {
+      const start = now + offsets[i];
+      const pitch = 1 + i * 0.07;
+
+      // Cartridge ejector punch
+      const pop = ctx.createOscillator();
+      const popGain = ctx.createGain();
+      pop.type = 'triangle';
+      pop.frequency.setValueAtTime(360 * pitch, start);
+      pop.frequency.exponentialRampToValueAtTime(92 * pitch, start + 0.042);
+
+      popGain.gain.setValueAtTime(0.001, start);
+      popGain.gain.linearRampToValueAtTime(0.24, start + 0.003);
+      popGain.gain.exponentialRampToValueAtTime(0.001, start + 0.05);
+
+      pop.connect(popGain);
+      popGain.connect(dest);
+      pop.start(start);
+      pop.stop(start + 0.058);
+
+      // Metallic breech transient snap
+      const snap = ctx.createOscillator();
+      const snapBp = ctx.createBiquadFilter();
+      const snapGain = ctx.createGain();
+      snap.type = 'square';
+      snap.frequency.setValueAtTime(1680 * pitch, start);
+      snap.frequency.exponentialRampToValueAtTime(520 * pitch, start + 0.02);
+
+      snapBp.type = 'bandpass';
+      snapBp.frequency.value = 2100 * pitch;
+      snapBp.Q.value = 2.4;
+
+      snapGain.gain.setValueAtTime(0.001, start);
+      snapGain.gain.linearRampToValueAtTime(0.15, start + 0.002);
+      snapGain.gain.exponentialRampToValueAtTime(0.001, start + 0.026);
+
+      snap.connect(snapBp);
+      snapBp.connect(snapGain);
+      snapGain.connect(dest);
+      snap.start(start);
+      snap.stop(start + 0.032);
+
+      // Pyro cartridge ejection puff
+      if (this.noiseBuffer) {
+        const puff = ctx.createBufferSource();
+        puff.buffer = this.noiseBuffer;
+        const puffBp = ctx.createBiquadFilter();
+        puffBp.type = 'bandpass';
+        puffBp.frequency.value = 2600 * pitch;
+        puffBp.Q.value = 1.6;
+        const puffGain = ctx.createGain();
+        puffGain.gain.setValueAtTime(0.001, start);
+        puffGain.gain.linearRampToValueAtTime(0.14, start + 0.003);
+        puffGain.gain.exponentialRampToValueAtTime(0.001, start + 0.044);
+        puff.connect(puffBp);
+        puffBp.connect(puffGain);
+        puffGain.connect(dest);
+        puff.start(start, Math.random() * 0.6);
+        puff.stop(start + 0.05);
+      }
+    }
+
+    // Bright high-passed magnesium flare ignition sizzle hiss fading over 0.26s
+    if (this.noiseBuffer) {
+      const sizzle = ctx.createBufferSource();
+      sizzle.buffer = this.noiseBuffer;
+
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.setValueAtTime(3400, now + 0.012);
+      hp.frequency.exponentialRampToValueAtTime(2400, now + 0.375);
+
+      const sGain = ctx.createGain();
+      sGain.gain.setValueAtTime(0.001, now + 0.012);
+      sGain.gain.linearRampToValueAtTime(0.16, now + 0.045);
+      sGain.gain.linearRampToValueAtTime(0.14, now + 0.115);
+      sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.375);
+
+      sizzle.connect(hp);
+      hp.connect(sGain);
+      sGain.connect(dest);
+      sizzle.start(now + 0.012, Math.random() * 0.6);
+      sizzle.stop(now + 0.395);
+    }
   }
 
   private ensureReady(): { ctx: AudioContext; dest: AudioNode; now: number } | null {

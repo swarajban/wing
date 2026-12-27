@@ -63,8 +63,10 @@ export interface ControlInput {
 export interface IncomingThreat {
   id: string;
   position: THREE.Vector3;
-  kind: 'bolt' | 'torpedo';
+  kind: 'bolt' | 'torpedo' | 'missile';
   timeToImpact: number;  // seconds
+  distance: number;      // meters from player
+  evadeNow: boolean;     // true inside the critical last-second Behind Enemy Lines break window
   deflectable: boolean;
 }
 
@@ -122,7 +124,7 @@ export interface PlayerState {
   maneuverProgress: number;  // 0..1
   drifting: boolean;
   driftEnergy: number;       // 0..1 visual intensity
-  gForce: number;            // ~1.0 normal, up to 7.5 in loops
+  gForce: number;            // ~1.0 normal, up to 8.5 in high-G loops
   sFoilOpen: number;         // 0 (closed/boost) .. 1 (combat X-stance)
   bankAngle: number;         // visual bank angle in radians
 
@@ -130,7 +132,7 @@ export interface PlayerState {
   altitude: number;
   lowAltitudeWarning: boolean;
 
-  // Combat & Defensive feedback
+  // Combat, RWR & Behind Enemy Lines Defensive Telemetry
   damageFlash: number;
   shieldFlash: number;
   repairFlash: number;
@@ -138,7 +140,10 @@ export interface PlayerState {
   hitstopTimer: number;
   hitConfirmTimer: number;
   killConfirmTimer: number;
-  threatIncoming: boolean;   // true when deflectable threat is in window
+  threatIncoming: boolean;          // true when deflectable threat is in window
+  enemyLockProgress: number;        // 0..1 RWR warning while an enemy Ace is locking onto you
+  incomingMissileDist: number;      // meters to closest chasing enemy missile (-1 if none)
+  incomingMissileEvadeNow: boolean; // true inside critical last-second flare/roll break window
   calloutText: string;
   calloutColor: 'cyan' | 'amber' | 'emerald' | 'crimson';
   calloutTimer: number;

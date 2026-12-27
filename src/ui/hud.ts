@@ -107,6 +107,7 @@ export class TacticalHUD {
   private readonly debriefOverlay: HTMLElement;
   private readonly portraitHint: HTMLElement;
   private readonly vignetteEl: HTMLElement;
+  private readonly gVignetteEl: HTMLElement;
 
   // Title arena selector buttons
   private readonly arenaBtns: Map<ArenaBiome, HTMLButtonElement> = new Map();
@@ -139,6 +140,9 @@ export class TacticalHUD {
   private readonly oobWarningEl: HTMLElement;
   private readonly oobTextEl: HTMLElement;
   private readonly lowAltWarningEl: HTMLElement;
+  private readonly rwrWarningEl: HTMLElement;
+  private readonly rwrTextEl: HTMLElement;
+  private readonly rwrFillEl: HTMLElement;
 
   // Top-right buttons
   private readonly audioBtn: HTMLButtonElement;
@@ -231,6 +235,9 @@ export class TacticalHUD {
   private lastRadioVisible = false;
   private lastOobVisible = false;
   private lastLowAltVisible = false;
+  private lastRwrMode: 'none' | 'tracking' | 'missile' | 'evade' = 'none';
+  private lastRwrText = '';
+  private gStrainSmooth = 0;
   private animClock = 0;
   private paintRingSmooth = 0;
   private maxOverchargeSeen = 4.5;
@@ -264,6 +271,7 @@ export class TacticalHUD {
     this.debriefOverlay = this.q<HTMLElement>('.hud-debrief-overlay');
     this.portraitHint = this.q<HTMLElement>('.hud-portrait-hint');
     this.vignetteEl = this.q<HTMLElement>('.hud-vignette');
+    this.gVignetteEl = this.q<HTMLElement>('.hud-g-vignette');
 
     this.overlayCanvas = this.q<HTMLCanvasElement>('.hud-overlay-canvas');
     const oCtx = this.overlayCanvas.getContext('2d');
@@ -300,6 +308,9 @@ export class TacticalHUD {
     this.oobWarningEl = this.q<HTMLElement>('.hud-oob-warning');
     this.oobTextEl = this.q<HTMLElement>('.hud-oob-text');
     this.lowAltWarningEl = this.q<HTMLElement>('.hud-lowalt-warning');
+    this.rwrWarningEl = this.q<HTMLElement>('.hud-rwr-warning');
+    this.rwrTextEl = this.q<HTMLElement>('.hud-rwr-text');
+    this.rwrFillEl = this.q<HTMLElement>('.hud-rwr-fill');
 
     // Top-right buttons
     const tuneBtn = this.q<HTMLButtonElement>('.hud-btn-tune');
@@ -607,6 +618,13 @@ export class TacticalHUD {
       this.prevTotalPaintCount = 0;
       this.lockSnapFlashTimer = 0;
       this.lockSnapTargetId = null;
+      if (this.lastRwrMode !== 'none') {
+        this.lastRwrMode = 'none';
+        this.lastRwrText = '';
+        this.rwrWarningEl.classList.remove('is-visible', 'is-evade-now', 'is-missile', 'is-tracking');
+      }
+      this.touchElements.rollBtn.classList.remove('is-evade-now');
+      this.touchElements.loopBtn.classList.remove('is-evade-now');
       this.overlayCtx.clearRect(0, 0, this.overlayW, this.overlayH);
       return;
     }
@@ -636,7 +654,7 @@ export class TacticalHUD {
     this.updateTouchButtonStates(player, missiles, input);
 
     // Draw 3D radar & screen-space avionics
-    this.drawRadar(player, mission, enemies, pickups);
+    this.drawRadar(player, mission, enemies, pickups, threats);
     this.drawOverlayAvionics(player, mission, enemies, pickups, threats, missiles, camera, aimLeadWorld, input);
   }
 
@@ -744,6 +762,8 @@ export class TacticalHUD {
 
   private updateVignette(player: PlayerState, mission: MissionState, isFlight: boolean): void {
     if (!isFlight) {
+      this.gStrainSmooth = 0;
+      this.gVignetteEl.style.opacity = '0';
       this.vignetteEl.style.setProperty('--shield-flash', '0');
       this.vignetteEl.style.setProperty('--damage-flash', '0');
       this.vignetteEl.style.setProperty('--repair-flash', '0');
@@ -754,7 +774,11 @@ export class TacticalHUD {
       return;
     }
 
-    const gStress = clamp((player.gForce - 3.2) / 4.3, 0, 1);
+    const gStrainTarget = clamp((player.gForce - 4.0) / 4.5, 0, 1);
+    this.gStrainSmooth += (gStrainTarget - this.gStrainSmooth) * 0.18;
+    if (this.gStrainSmooth < 0.002) this.gStrainSmooth = 0;
+    this.gVignetteEl.style.opacity = (this.gStrainSmooth * 0.44).toFixed(3);
+
     const alertActive = mission.outOfBoundsWarning || (mission.arena === 'planetary' && player.lowAltitudeWarning);
     const oobPulse = alertActive ? 0.48 + 0.36 * Math.sin(this.animClock * 10) : 0;
     const gridVal = player.gridTimeActive ? 0.78 + 0.22 * Math.sin(this.animClock * 5) : 0;
@@ -762,7 +786,7 @@ export class TacticalHUD {
     this.vignetteEl.style.setProperty('--shield-flash', clamp(player.shieldFlash, 0, 1).toFixed(3));
     this.vignetteEl.style.setProperty('--damage-flash', clamp(player.damageFlash, 0, 1).toFixed(3));
     this.vignetteEl.style.setProperty('--repair-flash', clamp(player.repairFlash, 0, 1).toFixed(3));
-    this.vignetteEl.style.setProperty('--g-stress', gStress.toFixed(3));
+    this.vignetteEl.style.setProperty('--g-stress', '0');
     this.vignetteEl.style.setProperty('--oob-pulse', oobPulse.toFixed(3));
     this.vignetteEl.style.setProperty('--grid-time', gridVal.toFixed(3));
     this.vignetteEl.classList.toggle('is-grid-time', player.gridTimeActive);
@@ -860,6 +884,43 @@ export class TacticalHUD {
     if (showLowAlt !== this.lastLowAltVisible) {
       this.lastLowAltVisible = showLowAlt;
       this.lowAltWarningEl.classList.toggle('is-visible', showLowAlt);
+    }
+
+    // Top Gun / Behind Enemy Lines RWR Missile Alarm & Lock Warning
+    let rwrMode: 'none' | 'tracking' | 'missile' | 'evade' = 'none';
+    let rwrText = '';
+    if (player.incomingMissileEvadeNow) {
+      rwrMode = 'evade';
+      const distM = Math.max(0, Math.round(player.incomingMissileDist));
+      rwrText =
+        player.incomingMissileDist > 0
+          ? `⚡ EVADE NOW · ROLL / LOOP · ${distM}m ⚡`
+          : '⚡ EVADE NOW · ROLL / LOOP ⚡';
+    } else if (player.incomingMissileDist > 0) {
+      rwrMode = 'missile';
+      const distM = Math.max(0, Math.round(player.incomingMissileDist));
+      rwrText = `▲ MISSILE INBOUND · ${distM}m ▲`;
+    } else if (player.enemyLockProgress > 0.15) {
+      rwrMode = 'tracking';
+      rwrText = '⚠ RWR LOCK WARNING';
+    }
+
+    if (rwrMode !== this.lastRwrMode) {
+      this.lastRwrMode = rwrMode;
+      this.rwrWarningEl.classList.toggle('is-visible', rwrMode !== 'none');
+      this.rwrWarningEl.classList.toggle('is-evade-now', rwrMode === 'evade');
+      this.rwrWarningEl.classList.toggle('is-missile', rwrMode === 'missile');
+      this.rwrWarningEl.classList.toggle('is-tracking', rwrMode === 'tracking');
+    }
+
+    if (rwrMode !== 'none' && rwrText !== this.lastRwrText) {
+      this.lastRwrText = rwrText;
+      this.rwrTextEl.textContent = rwrText;
+    }
+
+    if (rwrMode === 'tracking') {
+      const lockFill = clamp(player.enemyLockProgress, 0, 1);
+      this.rwrFillEl.style.transform = `scaleX(${lockFill.toFixed(3)})`;
     }
   }
 
@@ -1029,6 +1090,8 @@ export class TacticalHUD {
       'is-threat-alert',
       this.mechanics.perfectDeflect && player.threatIncoming,
     );
+    this.touchElements.rollBtn.classList.toggle('is-evade-now', player.incomingMissileEvadeNow);
+    this.touchElements.loopBtn.classList.toggle('is-evade-now', player.incomingMissileEvadeNow);
 
     // Mind Grid-Time button
     if (this.mechanics.gridTime) {
@@ -1085,6 +1148,7 @@ export class TacticalHUD {
     mission: MissionState,
     enemies: EnemySnapshot[],
     pickups: PickupSnapshot[],
+    threats: IncomingThreat[],
   ): void {
     const size = this.radarSize;
     if (size <= 0) return;
@@ -1146,7 +1210,7 @@ export class TacticalHUD {
     const plotBlip = (
       worldPos: THREE.Vector3,
       color: string,
-      kind: 'enemy' | 'locked' | 'painted' | 'cruiser' | 'repair',
+      kind: 'enemy' | 'locked' | 'painted' | 'cruiser' | 'repair' | 'missile',
     ): void => {
       _vDelta.copy(worldPos).sub(player.position).applyQuaternion(_qInvPlayer);
 
@@ -1200,6 +1264,27 @@ export class TacticalHUD {
         ctx.moveTo(baseX, dotY - 2.6);
         ctx.lineTo(baseX, dotY + 2.6);
         ctx.stroke();
+      } else if (kind === 'missile') {
+        const pulse = Math.sin(this.animClock * 20) > 0;
+        const ringR = 4.2 + ((this.animClock * 10) % 3.4);
+        ctx.save();
+        ctx.strokeStyle = pulse ? '#ffffff' : COLOR_CRIMSON;
+        ctx.lineWidth = 1.25;
+        ctx.shadowColor = COLOR_CRIMSON;
+        ctx.shadowBlur = 7;
+        ctx.beginPath();
+        ctx.arc(baseX, dotY, ringR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.fillStyle = pulse ? '#ffffff' : COLOR_CRIMSON;
+        ctx.beginPath();
+        ctx.moveTo(baseX, dotY - 3.2);
+        ctx.lineTo(baseX + 3.2, dotY);
+        ctx.lineTo(baseX, dotY + 3.2);
+        ctx.lineTo(baseX - 3.2, dotY);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
       } else {
         ctx.fillStyle = color;
         ctx.beginPath();
@@ -1233,6 +1318,13 @@ export class TacticalHUD {
       } else {
         const isLocked = player.lockTargetId === e.id;
         plotBlip(e.position, isLocked ? COLOR_AMBER : COLOR_CRIMSON, isLocked ? 'locked' : 'enemy');
+      }
+    }
+
+    for (let i = 0; i < threats.length; i++) {
+      const t = threats[i];
+      if (t.kind === 'missile') {
+        plotBlip(t.position, COLOR_CRIMSON, 'missile');
       }
     }
 
@@ -1310,9 +1402,10 @@ export class TacticalHUD {
       this.drawSwarmPaintRing(ctx, retX, retY, player, w, h);
     }
 
-    // 7. Incoming Threat Directional Danger Arcs around reticle
+    // 7. Incoming Threat Directional Danger Arcs + 3D Chasing Enemy Missile Trackers
     if (threats.length > 0) {
       this.drawIncomingThreatArcs(ctx, retX, retY, threats);
+      this.drawIncomingMissileMarkers(ctx, threats, camera, w, h);
     }
 
     // 8. Lead aim pip & predictor tether
@@ -2379,12 +2472,14 @@ export class TacticalHUD {
       const lw = 2.4 + urgency * 3.8;
 
       const isTorpedo = threat.kind === 'torpedo';
-      const isUrgent = threat.timeToImpact < 1.1;
-      const color = isUrgent ? COLOR_CRIMSON : COLOR_AMBER;
+      const isMissile = threat.kind === 'missile';
+      const isUrgent = threat.timeToImpact < 1.1 || threat.evadeNow || isMissile;
+      const evadeFlash = threat.evadeNow && Math.sin(this.animClock * 26) > 0;
+      const color = evadeFlash ? COLOR_GOLD : isUrgent ? COLOR_CRIMSON : COLOR_AMBER;
 
       ctx.strokeStyle = color;
       ctx.globalAlpha = clamp((0.42 + urgency * 0.58) * pulse, 0.25, 1);
-      ctx.lineWidth = lw;
+      ctx.lineWidth = isMissile ? lw + 1.1 : lw;
       ctx.lineCap = 'round';
       ctx.shadowColor = color;
       ctx.shadowBlur = 8 + urgency * 10;
@@ -2393,11 +2488,11 @@ export class TacticalHUD {
       ctx.arc(0, 0, arcR, angle - halfSpan, angle + halfSpan);
       ctx.stroke();
 
-      // Secondary inner chevron tick on urgent or torpedo threats
-      if (isTorpedo || isUrgent) {
+      // Secondary inner chevron tick on urgent, missile, or torpedo threats
+      if (isTorpedo || isMissile || isUrgent) {
         ctx.save();
         ctx.rotate(angle);
-        ctx.fillStyle = isUrgent ? '#ffffff' : COLOR_AMBER;
+        ctx.fillStyle = evadeFlash ? COLOR_GOLD : isUrgent ? '#ffffff' : COLOR_AMBER;
         const tipX = arcR - 5;
         ctx.beginPath();
         ctx.moveTo(tipX - 5, 0);
@@ -2410,6 +2505,223 @@ export class TacticalHUD {
     }
 
     ctx.restore();
+  }
+
+  private drawIncomingMissileMarkers(
+    ctx: CanvasRenderingContext2D,
+    threats: IncomingThreat[],
+    camera: THREE.PerspectiveCamera,
+    w: number,
+    h: number,
+  ): void {
+    for (let i = 0; i < threats.length; i++) {
+      const threat = threats[i];
+      if (threat.kind !== 'missile') continue;
+
+      const p = this.projectToScreen(threat.position, camera, w, h);
+      const distM = Math.max(0, Math.round(threat.distance));
+      const evade = threat.evadeNow;
+      const flash = Math.sin(this.animClock * (evade ? 26 : 16) + i * 1.1) > 0;
+
+      if (p.onScreen) {
+        const mx = p.x;
+        const my = p.y;
+        const pulse = Math.sin(this.animClock * (evade ? 24 : 16) + i * 1.4);
+        const r = (evade ? 10.5 : 8.5) + pulse * 1.5;
+
+        ctx.save();
+
+        // Pulsing outer alarm ring when inside the critical EVADE NOW break window
+        if (evade) {
+          const ringColor = flash ? COLOR_GOLD : COLOR_CRIMSON;
+          const expandR = r + 5 + ((this.animClock * 22 + i * 3) % 10);
+          const expandAlpha = clamp(1 - (expandR - (r + 5)) / 10, 0.15, 0.95);
+
+          ctx.strokeStyle = ringColor;
+          ctx.globalAlpha = expandAlpha;
+          ctx.shadowColor = ringColor;
+          ctx.shadowBlur = 14;
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.arc(mx, my, expandR, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.globalAlpha = 0.95;
+          ctx.strokeStyle = flash ? '#ffffff' : COLOR_GOLD;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(mx, my, r + 5.5, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        // Smoked dark backing outline for sunlit readability
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = 'rgba(10, 4, 8, 0.82)';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(mx, my - r);
+        ctx.lineTo(mx + r, my);
+        ctx.lineTo(mx, my + r);
+        ctx.lineTo(mx - r, my);
+        ctx.closePath();
+        ctx.stroke();
+
+        // Flashing crimson (or blazing crimson-gold) diamond
+        const strokeCol = evade && flash ? COLOR_GOLD : flash ? '#ff99a4' : COLOR_CRIMSON;
+        ctx.strokeStyle = strokeCol;
+        ctx.fillStyle = evade ? 'rgba(255, 59, 78, 0.34)' : 'rgba(255, 59, 78, 0.22)';
+        ctx.shadowColor = evade && flash ? COLOR_GOLD : COLOR_CRIMSON;
+        ctx.shadowBlur = evade ? 16 : 11;
+        ctx.lineWidth = 2.1;
+        ctx.beginPath();
+        ctx.moveTo(mx, my - r);
+        ctx.lineTo(mx + r, my);
+        ctx.lineTo(mx, my + r);
+        ctx.lineTo(mx - r, my);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        // Hot center core pip
+        ctx.fillStyle = flash ? '#ffffff' : COLOR_CRIMSON;
+        ctx.beginPath();
+        ctx.arc(mx, my, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+
+        // Crisp distance tag + EVADE! micro-badge when critical
+        const distY = my - r - (evade ? 15 : 12);
+        this.drawPillBadge(
+          ctx,
+          mx,
+          distY,
+          `${distM}m`,
+          evade && flash ? '#ffffff' : '#ffccd2',
+          evade ? (flash ? COLOR_GOLD : COLOR_CRIMSON) : COLOR_CRIMSON,
+          '700 9.5px "JetBrains Mono", monospace',
+          5.5,
+          14,
+        );
+
+        if (evade) {
+          this.drawPillBadge(
+            ctx,
+            mx,
+            distY - 16,
+            'EVADE!',
+            flash ? '#ffffff' : COLOR_GOLD,
+            flash ? COLOR_GOLD : COLOR_CRIMSON,
+            '700 10px "Rajdhani", sans-serif',
+            6.5,
+            15,
+          );
+        }
+
+        ctx.restore();
+        continue;
+      }
+
+      // Off-screen chasing enemy missile: bold pulsing directional chevron clamped to screen edge
+      const cx = w * 0.5;
+      const cy = h * 0.5;
+      let dx = p.x - cx;
+      let dy = p.y - cy;
+      if (Math.hypot(dx, dy) < 1) {
+        _vDelta.copy(threat.position).sub(_vCamPos).applyQuaternion(_qInvCam);
+        dx = _vDelta.x;
+        dy = -_vDelta.y;
+        if (Math.hypot(dx, dy) < 0.01) {
+          dx = 0;
+          dy = 1; // dead-six behind tail -> bottom edge
+        }
+      }
+      const angle = Math.atan2(dy, dx);
+
+      const padX = Math.max(40, w * 0.058);
+      const padY = Math.max(42, h * 0.095);
+      const rx = w * 0.5 - padX;
+      const ry = h * 0.5 - padY;
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const tx = Math.abs(cos) > 0.0001 ? rx / Math.abs(cos) : 1e6;
+      const ty = Math.abs(sin) > 0.0001 ? ry / Math.abs(sin) : 1e6;
+      const t = Math.min(tx, ty);
+
+      const ex = cx + cos * t;
+      const ey = cy + sin * t;
+      const pulse = Math.sin(this.animClock * (evade ? 24 : 16) + i * 1.3);
+      const chevSize = evade ? 14.5 + pulse * 2.1 : 12.5 + pulse * 1.4;
+      const mainColor = evade && flash ? COLOR_GOLD : COLOR_CRIMSON;
+
+      ctx.save();
+      ctx.translate(ex, ey);
+      ctx.rotate(angle);
+
+      // Secondary trailing alarm echo chevron during EVADE NOW
+      if (evade) {
+        ctx.strokeStyle = flash ? COLOR_CRIMSON : COLOR_GOLD;
+        ctx.lineWidth = 2.2;
+        ctx.shadowColor = mainColor;
+        ctx.shadowBlur = 12;
+        ctx.beginPath();
+        ctx.moveTo(-chevSize * 0.95, -chevSize * 0.62);
+        ctx.lineTo(-chevSize * 0.28, 0);
+        ctx.lineTo(-chevSize * 0.95, chevSize * 0.62);
+        ctx.stroke();
+      }
+
+      // Smoked dark backing stroke for contrast over bright skies
+      ctx.strokeStyle = 'rgba(10, 4, 8, 0.85)';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(chevSize, 0);
+      ctx.lineTo(-chevSize * 0.65, -chevSize * 0.72);
+      ctx.lineTo(-chevSize * 0.22, 0);
+      ctx.lineTo(-chevSize * 0.65, chevSize * 0.72);
+      ctx.closePath();
+      ctx.stroke();
+
+      // Blazing pulsing crimson / crimson-gold chevron
+      ctx.fillStyle = mainColor;
+      ctx.shadowColor = mainColor;
+      ctx.shadowBlur = evade ? 16 : 11;
+      ctx.fill();
+
+      // Crisp inner hot white spearhead
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = flash ? '#ffffff' : 'rgba(255, 224, 228, 0.85)';
+      ctx.beginPath();
+      ctx.moveTo(chevSize * 0.6, 0);
+      ctx.lineTo(-chevSize * 0.22, -chevSize * 0.26);
+      ctx.lineTo(-chevSize * 0.06, 0);
+      ctx.lineTo(-chevSize * 0.22, chevSize * 0.26);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      // Clamped label pill inward from the chevron: "MSL 118m" or blazing crimson-gold "EVADE!"
+      const labelText = evade ? 'EVADE!' : `MSL ${distM}m`;
+      const lx = clamp(ex - cos * 34, 46, w - 46);
+      const ly = clamp(ey - sin * 26, 26, h - 26);
+
+      ctx.save();
+      if (evade) {
+        ctx.shadowColor = flash ? COLOR_GOLD : COLOR_CRIMSON;
+        ctx.shadowBlur = 12;
+      }
+      this.drawPillBadge(
+        ctx,
+        lx,
+        ly,
+        labelText,
+        evade ? (flash ? '#ffffff' : COLOR_GOLD) : flash ? '#ffffff' : '#ff9ca6',
+        evade ? (flash ? COLOR_GOLD : COLOR_CRIMSON) : COLOR_CRIMSON,
+        evade ? '700 11px "Rajdhani", sans-serif' : '700 9.5px "JetBrains Mono", monospace',
+        evade ? 7.5 : 6,
+        evade ? 17 : 15,
+      );
+      ctx.restore();
+    }
   }
 
   private drawLeadPip(
@@ -2878,6 +3190,9 @@ export class TacticalHUD {
       <!-- Full-screen reactive FX vignette -->
       <div class="hud-vignette" aria-hidden="true"></div>
 
+      <!-- 8-9G Top Gun Peripheral Cockpit Strain Vignette -->
+      <div class="hud-g-vignette" aria-hidden="true"></div>
+
       <!-- Active In-Flight HUD Layer -->
       <div class="hud-active-layer">
         <canvas class="hud-overlay-canvas" aria-hidden="true"></canvas>
@@ -2953,6 +3268,14 @@ export class TacticalHUD {
         <div class="hud-lowalt-warning" role="alert">
           <span class="hud-oob-icon">▲</span>
           <span>PULL UP // LOW ALT</span>
+        </div>
+
+        <!-- Top Gun / Behind Enemy Lines RWR Missile Alarm & Lock Warning -->
+        <div class="hud-rwr-warning" role="alert" aria-live="assertive">
+          <div class="hud-rwr-text hud-mono">⚠ RWR LOCK WARNING</div>
+          <div class="hud-rwr-track" aria-hidden="true">
+            <div class="hud-rwr-fill"></div>
+          </div>
         </div>
 
         <!-- Top-Right: Compact Flight Lab & Audio Controls -->

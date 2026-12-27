@@ -17,10 +17,18 @@ const PLANET_RADIUS = 4200;
 const PLANET_CENTER = new THREE.Vector3(180, -4450, -950);
 const CRUISER_CENTER = new THREE.Vector3(0, -35, -460);
 
-const STAR_COUNT = 3600;
+const STAR_COUNT = 8600;
 const DUST_COUNT = 320;
 const DUST_BOX_SIZE = 220;
 const DUST_HALF_BOX = DUST_BOX_SIZE * 0.5;
+
+// Shared galactic coordinate frame: tilted plane sweeping diagonally across the upper-right obsidian sky
+const GALACTIC_NORMAL = new THREE.Vector3(0.42, 0.80, 0.43).normalize();
+const GALACTIC_CORE_SEED = new THREE.Vector3(0.54, 0.22, -0.82);
+const GALACTIC_CORE_DIR = GALACTIC_CORE_SEED.clone()
+  .addScaledVector(GALACTIC_NORMAL, -GALACTIC_CORE_SEED.dot(GALACTIC_NORMAL))
+  .normalize();
+const GALACTIC_V = new THREE.Vector3().crossVectors(GALACTIC_NORMAL, GALACTIC_CORE_DIR).normalize();
 
 /** Deterministic seeded PRNG so the orbital field is always cleanly art-directed. */
 function createSeededRandom(seed: number): () => number {
@@ -244,9 +252,9 @@ function createAnamorphicFlareTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/** Creates a pitch-black obsidian deep-space sky dome with tight golden-amber solar corona glow. */
+/** Creates a pitch-black obsidian deep-space sky dome with an aligned ultra-subtle dusty Milky Way band and solar corona. */
 function createSpaceSkyDome(sunDirection: THREE.Vector3): THREE.Mesh {
-  const skyGeo = new THREE.SphereGeometry(7800, 40, 28);
+  const skyGeo = new THREE.SphereGeometry(7800, 48, 32);
   const skyMat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     depthWrite: false,
@@ -254,6 +262,9 @@ function createSpaceSkyDome(sunDirection: THREE.Vector3): THREE.Mesh {
     fog: false,
     uniforms: {
       uSunDir: { value: sunDirection.clone() },
+      uGalacticNormal: { value: GALACTIC_NORMAL.clone() },
+      uGalacticCore: { value: GALACTIC_CORE_DIR.clone() },
+      uGalacticV: { value: GALACTIC_V.clone() },
     },
     vertexShader: /* glsl */ `
       varying vec3 vDir;
@@ -264,6 +275,9 @@ function createSpaceSkyDome(sunDirection: THREE.Vector3): THREE.Mesh {
     `,
     fragmentShader: /* glsl */ `
       uniform vec3 uSunDir;
+      uniform vec3 uGalacticNormal;
+      uniform vec3 uGalacticCore;
+      uniform vec3 uGalacticV;
       varying vec3 vDir;
 
       float hash31(vec3 p) {
@@ -309,22 +323,52 @@ function createSpaceSkyDome(sunDirection: THREE.Vector3): THREE.Mesh {
       void main() {
         vec3 dir = normalize(vDir);
 
-        // True IMAX pitch-black obsidian void so stars, horizon rim, and metallic ships pop
-        vec3 col = vec3(0.001, 0.002, 0.005);
+        // True obsidian deep-space zenith so stars, horizon rim, and metallic ships pop
+        vec3 col = vec3(0.001, 0.002, 0.0045);
 
-        // Whisper-subtle cosmic dust band (kept ultra-dark so deep space remains pitch-black obsidian)
-        vec3 bandNormal = normalize(vec3(-0.34, 0.82, 0.46));
-        float bandDist = abs(dot(dir, bandNormal));
-        float bandMask = exp(-bandDist * bandDist * 20.0);
+        // Photorealistic ultra-subtle Milky Way aligned identically with the clustered starfield plane
+        float galLat = dot(dir, uGalacticNormal);
+        float galCoreAlign = clamp(dot(dir, uGalacticCore), -1.0, 1.0);
+        float coreBulge = pow(0.5 + 0.5 * galCoreAlign, 3.0);
 
-        float n1 = fbm(dir * 3.6 + vec3(2.1, -1.3, 0.7));
-        float n2 = fbm(dir * 8.2 - vec3(4.2, 1.9, 3.1));
-        float dustLane = smoothstep(0.46, 0.78, n1);
-        float darkRift = smoothstep(0.46, 0.78, n2);
+        // Thick outer unresolved star halo + tighter inner galactic disk slightly swollen near core
+        float bandTightness = mix(34.0, 18.0, coreBulge * 0.65);
+        float innerBand = exp(-galLat * galLat * bandTightness);
+        float outerHalo = exp(-galLat * galLat * 7.2);
 
-        vec3 faintIndigo = vec3(0.006, 0.011, 0.024) * bandMask * dustLane;
-        float riftCarve = 1.0 - darkRift * bandMask * 0.72;
-        col += faintIndigo * riftCarve;
+        // Galactic-frame coordinates elongate spiral star-clouds & dark rifts naturally along the plane
+        vec3 galCoord = vec3(
+          dot(dir, uGalacticCore),
+          galLat * 2.35,
+          dot(dir, uGalacticV)
+        );
+        vec3 mwWarp = vec3(
+          fbm(galCoord * 3.2 + vec3(1.7, -2.1, 0.9)),
+          fbm(galCoord * 3.2 + vec3(-3.2, 1.4, 2.6)),
+          fbm(galCoord * 3.2 + vec3(2.3, 3.1, -1.8))
+        ) - 0.5;
+
+        float starCloudsMacro = fbm(galCoord * 4.4 + mwWarp * 1.15);
+        float starCloudsFine = fbm(galCoord * 12.0 + mwWarp * 1.55);
+        float cloudDensity = smoothstep(0.28, 0.80, starCloudsMacro * 0.62 + starCloudsFine * 0.38);
+
+        // Delicate dark molecular dust-lane rifts (Great Rift style) carving sinuous absorption lanes
+        float riftMacro = fbm(galCoord * 6.5 + mwWarp * 1.35 + vec3(5.2, -1.7, 3.4));
+        float riftFilaments = fbm(galCoord * 16.5 - mwWarp * 1.20 + vec3(-2.8, 4.1, -6.3));
+        float midplaneMask = exp(-galLat * galLat * 145.0);
+        float darkRift = smoothstep(0.41, 0.72, riftMacro * 0.64 + riftFilaments * 0.36);
+        float dustCarve = 1.0 - darkRift * (0.48 * innerBand + 0.44 * midplaneMask);
+
+        // Faint silver-indigo outer spiral arms warming subtly toward the dusty galactic core
+        vec3 silverIndigo = vec3(0.022, 0.031, 0.052);
+        vec3 warmCoreDust = vec3(0.058, 0.047, 0.034);
+        vec3 mwTint = mix(silverIndigo, warmCoreDust, coreBulge * 0.72);
+
+        vec3 mwGlow = mwTint * (outerHalo * 0.24 + innerBand * (0.34 + 0.94 * cloudDensity)) * (0.62 + 0.64 * coreBulge);
+        mwGlow *= clamp(dustCarve, 0.14, 1.0);
+
+        // Strictly cap Milky Way glow <= 0.065 so deep space stays photorealistic obsidian
+        col += min(mwGlow, vec3(0.065));
 
         // Tight warm golden-amber solar corona scattering closely hugging the sun disc
         float sunDot = clamp(dot(dir, uSunDir), 0.0, 1.0);
@@ -342,78 +386,317 @@ function createSpaceSkyDome(sunDirection: THREE.Vector3): THREE.Mesh {
   return skyMesh;
 }
 
-/** Creates 3600 crisp pinpoint 3D stars with realistic stellar color temperatures. */
+type ClusterSpectralMode = 'obCluster' | 'mixedCluster' | 'jewelCluster';
+
+interface StarClusterSpec {
+  dir: THREE.Vector3;
+  sigmaRad: number;
+  weight: number;
+  mode: ClusterSpectralMode;
+  eccentricity: number;
+  angle: number;
+}
+
+/** Projects galactic longitude (lonRad from core) & latitude (latRad from plane) onto unit sphere. */
+function dirFromGalactic(lonRad: number, latRad: number): THREE.Vector3 {
+  const cosLat = Math.cos(latRad);
+  const sinLat = Math.sin(latRad);
+  const cosLon = Math.cos(lonRad);
+  const sinLon = Math.sin(lonRad);
+  return new THREE.Vector3()
+    .addScaledVector(GALACTIC_CORE_DIR, cosLat * cosLon)
+    .addScaledVector(GALACTIC_V, cosLat * sinLon)
+    .addScaledVector(GALACTIC_NORMAL, sinLat)
+    .normalize();
+}
+
+/**
+ * Creates 8,600 astronomically realistic clustered 3D stars:
+ * - ~46% concentrated in a Gaussian band along the tilted galactic plane
+ * - ~18% in 14 realistic open star clusters & OB associations (Pleiades/Orion/Jewel-Box style) + 28 close binary pairs
+ * - ~36% isotropic deep-field background stars
+ * - Authentic power-law apparent magnitude distribution & blackbody spectral palette
+ * - Vacuum-space steadiness & subtle optical 4-point diffraction/Airy-disc glints on brightest ~1.5% hero stars
+ */
 function createStarfield(): { points: THREE.Points; material: THREE.ShaderMaterial } {
   const rand = createSeededRandom(133742);
   const positions = new Float32Array(STAR_COUNT * 3);
   const colors = new Float32Array(STAR_COUNT * 3);
   const sizes = new Float32Array(STAR_COUNT);
   const phases = new Float32Array(STAR_COUNT);
+  const glints = new Float32Array(STAR_COUNT);
 
-  const bandNormal = new THREE.Vector3(-0.34, 0.82, 0.46).normalize();
-  const tempDir = new THREE.Vector3();
-  const palette = [
-    new THREE.Color(0xb4d8ff), // cool ice-blue
-    new THREE.Color(0xd8ecff), // pale white-blue
-    new THREE.Color(0xffffff), // pure crisp white
-    new THREE.Color(0xfff4e2), // soft solar white
-    new THREE.Color(0xffdfa8), // warm amber-gold
+  const gaussianRand = (): number => {
+    const u1 = Math.max(rand(), 1e-7);
+    const u2 = rand();
+    return Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(Math.PI * 2.0 * u2);
+  };
+
+  // True astrophysical blackbody spectral palette (O/B, A, F/G, K, M)
+  const specOB = new THREE.Color(0xbad8ff); // O/B ice-blue
+  const specA = new THREE.Color(0xf6f9ff);  // A pure white
+  const specFG = new THREE.Color(0xfff3dc); // F/G warm solar white
+  const specK = new THREE.Color(0xffd29d);  // K golden-amber
+  const specM = new THREE.Color(0xffb485);  // M subtle pale red-orange
+
+  const pickSpectralColor = (
+    population: 'field' | 'galactic' | ClusterSpectralMode
+  ): THREE.Color => {
+    const p = rand();
+    if (population === 'obCluster') {
+      if (p < 0.56) return specOB;
+      if (p < 0.88) return specA;
+      if (p < 0.96) return specFG;
+      return specK;
+    }
+    if (population === 'jewelCluster') {
+      if (p < 0.34) return specOB;
+      if (p < 0.68) return specA;
+      if (p < 0.84) return specFG;
+      if (p < 0.95) return specK;
+      return specM;
+    }
+    if (population === 'mixedCluster') {
+      if (p < 0.28) return specOB;
+      if (p < 0.62) return specA;
+      if (p < 0.84) return specFG;
+      if (p < 0.95) return specK;
+      return specM;
+    }
+    if (population === 'galactic') {
+      if (p < 0.24) return specOB;
+      if (p < 0.54) return specA;
+      if (p < 0.79) return specFG;
+      if (p < 0.93) return specK;
+      return specM;
+    }
+    // Isotropic deep-field background
+    if (p < 0.14) return specOB;
+    if (p < 0.42) return specA;
+    if (p < 0.72) return specFG;
+    if (p < 0.90) return specK;
+    return specM;
+  };
+
+  // 14 realistic open star clusters & OB associations across the galactic plane & deep sky
+  const clusters: StarClusterSpec[] = [
+    // Prominent forward upper-right Milky Way & obsidian sky clusters
+    { dir: dirFromGalactic(-0.18, 0.055), sigmaRad: 0.022, weight: 1.35, mode: 'obCluster', eccentricity: 1.24, angle: 0.4 },   // Pleiades-style OB knot
+    { dir: dirFromGalactic(-0.48, -0.085), sigmaRad: 0.036, weight: 1.45, mode: 'obCluster', eccentricity: 1.32, angle: 1.1 },  // Orion-OB1 association
+    { dir: dirFromGalactic(0.08, -0.018), sigmaRad: 0.044, weight: 1.55, mode: 'mixedCluster', eccentricity: 1.28, angle: 0.2 }, // Galactic core star cloud
+    { dir: dirFromGalactic(0.34, 0.042), sigmaRad: 0.021, weight: 1.10, mode: 'jewelCluster', eccentricity: 1.14, angle: 2.0 },  // Jewel Box open cluster
+    { dir: dirFromGalactic(-0.76, 0.032), sigmaRad: 0.017, weight: 1.00, mode: 'obCluster', eccentricity: 1.12, angle: 0.8 },    // Double Cluster A (h Persei)
+    { dir: dirFromGalactic(-0.69, 0.056), sigmaRad: 0.017, weight: 0.95, mode: 'obCluster', eccentricity: 1.16, angle: 2.3 },    // Double Cluster B (chi Persei)
+    { dir: new THREE.Vector3(-0.56, 0.58, -0.59).normalize(), sigmaRad: 0.032, weight: 1.00, mode: 'mixedCluster', eccentricity: 1.18, angle: 1.5 }, // Upper-left Beehive cluster
+    // Wider sky & outer galactic arm associations
+    { dir: dirFromGalactic(0.68, -0.068), sigmaRad: 0.038, weight: 1.05, mode: 'jewelCluster', eccentricity: 1.22, angle: 0.6 },
+    { dir: dirFromGalactic(1.06, 0.022), sigmaRad: 0.030, weight: 0.95, mode: 'obCluster', eccentricity: 1.26, angle: 1.9 },
+    { dir: dirFromGalactic(1.74, -0.042), sigmaRad: 0.028, weight: 0.90, mode: 'mixedCluster', eccentricity: 1.15, angle: 2.7 },
+    { dir: dirFromGalactic(2.62, 0.030), sigmaRad: 0.034, weight: 0.95, mode: 'obCluster', eccentricity: 1.20, angle: 0.3 },
+    { dir: dirFromGalactic(-2.12, -0.052), sigmaRad: 0.026, weight: 0.90, mode: 'obCluster', eccentricity: 1.18, angle: 1.2 },
+    { dir: new THREE.Vector3(0.08, 0.92, 0.38).normalize(), sigmaRad: 0.032, weight: 0.85, mode: 'mixedCluster', eccentricity: 1.14, angle: 2.1 },
+    { dir: new THREE.Vector3(-0.62, -0.22, 0.75).normalize(), sigmaRad: 0.030, weight: 0.85, mode: 'jewelCluster', eccentricity: 1.20, angle: 0.9 },
   ];
 
-  for (let i = 0; i < STAR_COUNT; i++) {
-    const onBand = i < STAR_COUNT * 0.34;
-    let x = 0;
-    let y = 0;
-    let z = 0;
+  // Precompute local tangent basis for each cluster
+  const clusterBases = clusters.map((c) => {
+    const ref = Math.abs(c.dir.y) < 0.85 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+    const u = new THREE.Vector3().crossVectors(ref, c.dir).normalize();
+    const v = new THREE.Vector3().crossVectors(c.dir, u).normalize();
+    return { u, v };
+  });
 
-    if (onBand) {
-      for (let attempt = 0; attempt < 6; attempt++) {
-        const u = rand() * 2 - 1;
-        const theta = rand() * Math.PI * 2;
-        const s = Math.sqrt(1 - u * u);
-        tempDir.set(s * Math.cos(theta), u, s * Math.sin(theta));
-        if (Math.abs(tempDir.dot(bandNormal)) < 0.25) {
-          break;
-        }
+  // Population budgets: ~46% galactic plane, ~18% open clusters + binary pairs, ~36% isotropic deep field
+  const galacticCount = Math.round(STAR_COUNT * 0.46); // 3,956
+  const binaryPairs = 28;                              // 56 stars (28 close pairs)
+  const clusterTotalCount = Math.round(STAR_COUNT * 0.18) - binaryPairs * 2; // 1,492
+
+  const totalClusterWeight = clusters.reduce((acc, c) => acc + c.weight, 0);
+  const clusterCounts = clusters.map((c) => Math.max(40, Math.round((c.weight / totalClusterWeight) * clusterTotalCount)));
+  // Adjust first cluster count so sum equals clusterTotalCount exactly
+  const assignedClusterStars = clusterCounts.reduce((acc, n) => acc + n, 0);
+  clusterCounts[0] += clusterTotalCount - assignedClusterStars;
+
+  const tempDir = new THREE.Vector3();
+  const tempColor = new THREE.Color();
+  const upRef = new THREE.Vector3(0, 1, 0);
+  const altRef = new THREE.Vector3(1, 0, 0);
+  const binU = new THREE.Vector3();
+  const binV = new THREE.Vector3();
+
+  let writeIdx = 0;
+
+  const writeStar = (
+    dir: THREE.Vector3,
+    baseColor: THREE.Color,
+    magRollOverride?: number
+  ): void => {
+    if (writeIdx >= STAR_COUNT) return;
+    const i = writeIdx++;
+
+    const radius = 6050 + rand() * 1350;
+    positions[i * 3] = dir.x * radius;
+    positions[i * 3 + 1] = dir.y * radius;
+    positions[i * 3 + 2] = dir.z * radius;
+
+    // Authentic power-law apparent magnitude distribution:
+    // ~78% razor-fine pinprick dust, ~18% crisp medium stars, ~4% bright 1st-magnitude hero stars
+    // (with top ~1.5% receiving subtle 4-point optical diffraction/Airy-disc glints)
+    const magRoll = magRollOverride !== undefined ? magRollOverride : rand();
+    let brightness = 0.4;
+    let size = 1.0;
+    let glint = 0.0;
+
+    if (magRoll >= 0.985) {
+      // Top ~1.5% 1st-magnitude hero stars with delicate optical 4-point diffraction glints
+      glint = 0.42 + rand() * 0.58;
+      size = 6.2 + rand() * 2.8;
+      brightness = 0.88 + rand() * 0.16;
+    } else if (magRoll >= 0.96) {
+      // Remaining ~2.5% bright 1st/2nd-magnitude stars (crisp pinpoint, no spikes)
+      size = 2.45 + rand() * 1.15;
+      brightness = 0.80 + rand() * 0.20;
+    } else if (magRoll >= 0.78) {
+      // ~18% crisp medium stars
+      const t = (magRoll - 0.78) / 0.18;
+      size = 1.38 + Math.pow(t, 1.4) * 0.96;
+      brightness = 0.56 + t * 0.28;
+    } else {
+      // ~78% razor-fine faint pinprick star dust
+      const t = magRoll / 0.78;
+      size = 0.68 + Math.pow(t, 2.1) * 0.66;
+      brightness = 0.22 + Math.pow(t, 1.75) * 0.34;
+    }
+
+    // Subtle per-star spectral micro-variation so no two stars share identical RGB
+    tempColor.copy(baseColor);
+    const tintShift = (rand() - 0.5) * 0.05;
+    colors[i * 3] = THREE.MathUtils.clamp((tempColor.r + tintShift) * brightness, 0, 1.15);
+    colors[i * 3 + 1] = THREE.MathUtils.clamp(tempColor.g * brightness, 0, 1.15);
+    colors[i * 3 + 2] = THREE.MathUtils.clamp((tempColor.b - tintShift) * brightness, 0, 1.15);
+
+    sizes[i] = size;
+    phases[i] = rand() * Math.PI * 2;
+    glints[i] = glint;
+  };
+
+  // 1. ~46% Galactic Plane Concentration (tight thin-disk core + softer thick-disk wings, denser toward core)
+  for (let i = 0; i < galacticCount; i++) {
+    const isThinDisk = rand() < 0.66;
+    const latSigma = isThinDisk ? 0.072 : 0.185;
+    const lat = THREE.MathUtils.clamp(gaussianRand() * latSigma, -1.15, 1.15);
+
+    // Mild concentration toward galactic core longitude (lon = 0 in upper-right sky)
+    let lon = (rand() * 2 - 1) * Math.PI;
+    if (rand() < 0.45) {
+      lon = gaussianRand() * 0.95;
+    }
+
+    const cosLat = Math.cos(lat);
+    const sinLat = Math.sin(lat);
+    tempDir
+      .set(0, 0, 0)
+      .addScaledVector(GALACTIC_CORE_DIR, cosLat * Math.cos(lon))
+      .addScaledVector(GALACTIC_V, cosLat * Math.sin(lon))
+      .addScaledVector(GALACTIC_NORMAL, sinLat)
+      .normalize();
+
+    // Subtle natural dark-rift density thinning right along patchy dust lanes
+    const riftWave = Math.sin(lon * 3.1 + 0.7) * 0.025 + Math.cos(lon * 6.4 - 1.1) * 0.015;
+    const inDarkRift = Math.abs(lat - riftWave) < 0.026 && Math.cos(lon) > -0.25 && rand() < 0.58;
+    const magRoll = inDarkRift ? rand() * 0.72 : undefined;
+
+    writeStar(tempDir, pickSpectralColor('galactic'), magRoll);
+  }
+
+  // 2. 14 Realistic Open Star Clusters & OB Associations
+  for (let cIdx = 0; cIdx < clusters.length; cIdx++) {
+    const cluster = clusters[cIdx];
+    const basis = clusterBases[cIdx];
+    const count = clusterCounts[cIdx];
+    const cosA = Math.cos(cluster.angle);
+    const sinA = Math.sin(cluster.angle);
+
+    for (let s = 0; s < count; s++) {
+      // Dense core (55%) + softer outer cluster halo (45%) with realistic Gaussian falloff
+      const radialScale = s < count * 0.55 ? cluster.sigmaRad * 0.55 : cluster.sigmaRad * 1.18;
+      const gx = gaussianRand() * radialScale * cluster.eccentricity;
+      const gy = gaussianRand() * (radialScale / cluster.eccentricity);
+      const du = gx * cosA - gy * sinA;
+      const dv = gx * sinA + gy * cosA;
+
+      tempDir
+        .copy(cluster.dir)
+        .addScaledVector(basis.u, du)
+        .addScaledVector(basis.v, dv)
+        .normalize();
+
+      // Anchor each cluster with 2-3 bright cluster-core jewel members + authentic faint member skirt
+      let magOverride: number | undefined;
+      let starColor = pickSpectralColor(cluster.mode);
+      if (s === 0) {
+        magOverride = 0.987 + rand() * 0.012; // Hero cluster jewel with delicate optical glint
+        starColor = cluster.mode === 'jewelCluster' ? specK : specOB;
+      } else if (s <= 2) {
+        magOverride = 0.962 + rand() * 0.022;
+        starColor = cluster.mode === 'obCluster' ? specOB : specA;
+      } else if (s <= 9) {
+        magOverride = 0.80 + rand() * 0.16;
       }
-      x = tempDir.x;
-      y = tempDir.y;
-      z = tempDir.z;
+
+      writeStar(tempDir, starColor, magOverride);
+    }
+  }
+
+  // 3. 28 Close Visual/Physical Binary Star Pairs (e.g. Albireo-style golden K + ice-blue B/A pairs)
+  for (let b = 0; b < binaryPairs; b++) {
+    // Place ~60% near the forward/galactic sky and ~40% across the deep sky
+    if (b < 17) {
+      const lon = gaussianRand() * 0.85;
+      const lat = gaussianRand() * 0.22;
+      const cosLat = Math.cos(lat);
+      tempDir
+        .set(0, 0, 0)
+        .addScaledVector(GALACTIC_CORE_DIR, cosLat * Math.cos(lon))
+        .addScaledVector(GALACTIC_V, cosLat * Math.sin(lon))
+        .addScaledVector(GALACTIC_NORMAL, Math.sin(lat))
+        .normalize();
     } else {
       const u = rand() * 2 - 1;
       const theta = rand() * Math.PI * 2;
       const s = Math.sqrt(1 - u * u);
-      x = s * Math.cos(theta);
-      y = u;
-      z = s * Math.sin(theta);
+      tempDir.set(s * Math.cos(theta), u, s * Math.sin(theta));
     }
 
-    const radius = 6000 + rand() * 1400;
-    positions[i * 3] = x * radius;
-    positions[i * 3 + 1] = y * radius;
-    positions[i * 3 + 2] = z * radius;
+    const ref = Math.abs(tempDir.y) < 0.85 ? upRef : altRef;
+    binU.crossVectors(ref, tempDir).normalize();
+    binV.crossVectors(tempDir, binU).normalize();
 
-    const pick = rand();
-    const color =
-      pick < 0.2
-        ? palette[0]
-        : pick < 0.44
-          ? palette[1]
-          : pick < 0.78
-            ? palette[2]
-            : pick < 0.91
-              ? palette[3]
-              : palette[4];
+    const pairStyle = rand();
+    const primaryCol = pairStyle < 0.45 ? specK : pairStyle < 0.8 ? specOB : specFG;
+    const secondaryCol = pairStyle < 0.45 ? specOB : pairStyle < 0.8 ? specA : specK;
 
-    const brightness = 0.52 + Math.pow(rand(), 1.9) * 0.48;
-    colors[i * 3] = color.r * brightness;
-    colors[i * 3 + 1] = color.g * brightness;
-    colors[i * 3 + 2] = color.b * brightness;
+    // Primary star
+    const primaryMag = b < 6 ? 0.986 + rand() * 0.012 : 0.84 + rand() * 0.14;
+    writeStar(tempDir, primaryCol, primaryMag);
 
-    // Fine 70mm astrophotography pinpoint distribution
-    const sizeRoll = rand();
-    sizes[i] = sizeRoll > 0.972 ? 3.1 + rand() * 1.7 : 0.95 + Math.pow(sizeRoll, 2.7) * 1.85;
-    phases[i] = rand() * Math.PI * 2;
+    // Close companion offset by 0.0028..0.0062 radians (~10-21 arcminutes visual separation)
+    const sep = 0.0028 + rand() * 0.0034;
+    const pa = rand() * Math.PI * 2;
+    tempDir
+      .addScaledVector(binU, Math.cos(pa) * sep)
+      .addScaledVector(binV, Math.sin(pa) * sep)
+      .normalize();
+    writeStar(tempDir, secondaryCol, 0.76 + rand() * 0.16);
+  }
+
+  // 4. ~36% Isotropic Deep-Field Background Stars
+  while (writeIdx < STAR_COUNT) {
+    const u = rand() * 2 - 1;
+    const theta = rand() * Math.PI * 2;
+    const s = Math.sqrt(1 - u * u);
+    tempDir.set(s * Math.cos(theta), u, s * Math.sin(theta));
+    writeStar(tempDir, pickSpectralColor('field'));
   }
 
   const geo = new THREE.BufferGeometry();
@@ -421,6 +704,7 @@ function createStarfield(): { points: THREE.Points; material: THREE.ShaderMateri
   geo.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
   geo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
   geo.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
+  geo.setAttribute('aGlint', new THREE.BufferAttribute(glints, 1));
 
   const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
 
@@ -437,14 +721,19 @@ function createStarfield(): { points: THREE.Points; material: THREE.ShaderMateri
       attribute vec3 aColor;
       attribute float aSize;
       attribute float aPhase;
+      attribute float aGlint;
       uniform float uTime;
       uniform float uPixelRatio;
       varying vec3 vColor;
-      varying float vTwinkle;
+      varying float vSteady;
+      varying float vGlint;
 
       void main() {
         vColor = aColor;
-        vTwinkle = 0.88 + 0.12 * sin(uTime * 1.3 + aPhase);
+        vGlint = aGlint;
+        // Vacuum-space steadiness: bright/medium stars rock-steady, only tiniest pinpricks show barely perceptible sub-pixel scintillation
+        float microScint = (1.0 - smoothstep(0.82, 1.85, aSize)) * 0.036;
+        vSteady = 1.0 - microScint * (0.5 + 0.5 * sin(uTime * 0.8 + aPhase));
         vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
         gl_PointSize = aSize * uPixelRatio;
         gl_Position = projectionMatrix * mvPos;
@@ -452,16 +741,39 @@ function createStarfield(): { points: THREE.Points; material: THREE.ShaderMateri
     `,
     fragmentShader: /* glsl */ `
       varying vec3 vColor;
-      varying float vTwinkle;
+      varying float vSteady;
+      varying float vGlint;
 
       void main() {
         vec2 c = gl_PointCoord - vec2(0.5);
-        float d2 = dot(c, c);
-        if (d2 > 0.25) discard;
-        float core = exp(-d2 * 30.0);
-        float halo = exp(-d2 * 9.5) * 0.36;
-        float alpha = clamp((core + halo) * vTwinkle, 0.0, 1.0);
-        gl_FragColor = vec4(vColor * (1.05 + core * 0.55), alpha);
+        float r = length(c);
+        if (r > 0.5) discard;
+        float d2 = r * r;
+
+        // Hero stars use a larger sprite solely to contain optical rays; tighten nucleus exponent so star stays pinpoint
+        float isHero = step(0.01, vGlint);
+        float coreExp = mix(34.0, 92.0, isHero);
+        float haloExp = mix(10.5, 28.0, isHero);
+
+        float core = exp(-d2 * coreExp);
+        float airyHalo = exp(-d2 * haloExp) * mix(0.30, 0.22, isHero);
+
+        // Subtle Hasselblad/IMAX 4-point optical diffraction & first Airy ring on brightest ~1.5% hero stars
+        float diffraction = 0.0;
+        if (vGlint > 0.01) {
+          // ~18 deg rotated aperture diffraction cross so rays look genuinely optical, never pixel-grid aligned
+          vec2 rc = vec2(c.x * 0.951 - c.y * 0.309, c.x * 0.309 + c.y * 0.951);
+          float edgeMask = smoothstep(0.49, 0.15, r);
+          float rayH = exp(-abs(rc.y) * 44.0) * exp(-abs(rc.x) * 7.6);
+          float rayV = exp(-abs(rc.x) * 44.0) * exp(-abs(rc.y) * 7.6);
+          float airyRing = exp(-pow((r - 0.145) * 28.0, 2.0)) * 0.075;
+          diffraction = ((rayH + rayV) * 0.32 + airyRing) * edgeMask * vGlint;
+        }
+
+        float alpha = clamp((core + airyHalo + diffraction) * vSteady, 0.0, 1.0);
+        // Strictly controlled below excessive bloom glare for authentic Hasselblad orbital exposure
+        vec3 rgb = min(vColor * (1.02 + core * 0.30 + diffraction * 0.24), vec3(1.14));
+        gl_FragColor = vec4(rgb, alpha);
       }
     `,
   });
@@ -476,6 +788,12 @@ const PLANET_NOISE_GLSL = /* glsl */ `
     p = fract(p * 0.1031);
     p += dot(p, p.yzx + 33.33);
     return fract((p.x + p.y) * p.z);
+  }
+
+  vec3 pHash33(vec3 p) {
+    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.xxy + p.yxx) * p.zyx);
   }
 
   float pNoise3(vec3 p) {
@@ -497,6 +815,25 @@ const PLANET_NOISE_GLSL = /* glsl */ `
     float x01 = mix(n001, n101, u.x);
     float x11 = mix(n011, n111, u.x);
     return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
+  }
+
+  // Fast 8-tap mathematically seam-free 3D cellular Voronoi distance for ISS marine stratocumulus cells
+  float pCellDist3(vec3 p) {
+    vec3 base = floor(p - 0.5);
+    vec3 f = p - base;
+    float minD2 = 4.0;
+    for (int z = 0; z < 2; z++) {
+      for (int y = 0; y < 2; y++) {
+        for (int x = 0; x < 2; x++) {
+          vec3 off = vec3(float(x), float(y), float(z));
+          vec3 rnd = pHash33(base + off);
+          vec3 pt = off + 0.5 + (rnd - 0.5) * 0.56;
+          vec3 diff = pt - f;
+          minD2 = min(minD2, dot(diff, diff));
+        }
+      }
+    }
+    return sqrt(minD2);
   }
 
   float pFbm2(vec3 p) {
@@ -528,7 +865,7 @@ const PLANET_NOISE_GLSL = /* glsl */ `
     return v;
   }
 
-  // Fast 3-octave ridged multi-fractal for razor-sharp tectonic mountain spines, fjord ridges & cloud striations
+  // Fast 3-octave ridged multi-fractal for razor-sharp tectonic mountain spines, fjord ridges & alpine crests
   float pRidged3(vec3 p) {
     float v = 0.0;
     float a = 0.56;
@@ -544,7 +881,7 @@ const PLANET_NOISE_GLSL = /* glsl */ `
     return v;
   }
 
-  // Evaluates a distortion-free 3D tangent-plane spiral hurricane eye, convective striations & cirrus outflow on unit sphere P
+  // Evaluates a distortion-free 3D tangent-plane spiral hurricane eye, stadium-effect eyewall & cirrus outflow on unit sphere P
   vec2 evalCyclone(vec3 p, vec3 center, float radiusRad, float spin, float eyeRatio, float pxScale, float pxFine) {
     float dotC = dot(p, center);
     float cosR = cos(radiusRad);
@@ -568,102 +905,135 @@ const PLANET_NOISE_GLSL = /* glsl */ `
     float ry = px * sn + py * cs;
 
     vec3 sp = center * dotC + uAxis * rx + vAxis * ry;
-    float turbMacro = pFbm3(sp * 36.0 + vec3(2.4, -1.7, 3.1));
-    float turbFine = pFbm3(sp * 96.0 + vec3(-4.1, 3.2, -1.8));
-    // High-frequency convective cloud-wall striations & filamentous cirrus bands (140 + 320 Hz, AA-gated)
-    float stria140 = pNoise3(sp * 142.0 + vec3(1.8, -3.4, 2.2));
-    float stria320 = pNoise3(sp * 320.0 + vec3(-5.2, 2.7, -4.1));
-    float striaWave = (stria140 - 0.5) * 0.55 * pxScale + (stria320 - 0.5) * 0.36 * pxFine;
+    float turbMacro = pFbm3(sp * 38.0 + vec3(2.4, -1.7, 3.1));
+    float turbFine = pFbm3(sp * 102.0 + vec3(-4.1, 3.2, -1.8));
+    // High-frequency convective eyewall striations & overshooting turrets (150 + 340 Hz, AA-gated)
+    float stria150 = pxScale > 0.01 ? pNoise3(sp * 150.0 + vec3(1.8, -3.4, 2.2)) : 0.5;
+    float stria340 = pxFine > 0.01 ? pNoise3(sp * 340.0 + vec3(-5.2, 2.7, -4.1)) : 0.5;
+    float striaWave = (stria150 - 0.5) * 0.58 * pxScale + (stria340 - 0.5) * 0.40 * pxFine;
 
-    float theta = atan(ry, rx) + (turbMacro - 0.5) * 1.55 + striaWave * 0.28;
-    float logR = log(rn + 0.034) + (turbFine - 0.5) * 0.22 + (stria140 - 0.5) * 0.06 * pxScale;
-    float dir = sign(spin);
+    float theta = atan(ry, rx) + (turbMacro - 0.5) * 1.52 + striaWave * 0.30;
+    float logR = log(rn + 0.032) + (turbFine - 0.5) * 0.22 + (stria150 - 0.5) * 0.06 * pxScale;
+    float dirSign = sign(spin);
 
-    float armsA = 0.5 + 0.5 * sin(theta * 2.0 - logR * 4.8 * dir);
-    float armsB = 0.5 + 0.5 * sin(theta * 3.0 - logR * 8.2 * dir + 1.3);
-    float armsC = 0.5 + 0.5 * sin(theta * 5.0 - logR * 14.5 * dir + turbFine * 2.2);
-    float arms = pow(clamp(armsA * 0.56 + armsB * 0.30 + armsC * 0.14 * pxScale, 0.0, 1.0), 1.38);
+    float armsA = 0.5 + 0.5 * sin(theta * 2.0 - logR * 5.0 * dirSign);
+    float armsB = 0.5 + 0.5 * sin(theta * 3.0 - logR * 8.6 * dirSign + 1.3);
+    float armsC = 0.5 + 0.5 * sin(theta * 5.0 - logR * 15.2 * dirSign + turbFine * 2.4);
+    float arms = pow(clamp(armsA * 0.54 + armsB * 0.31 + armsC * 0.15 * pxScale, 0.0, 1.0), 1.42);
 
-    // Razor-crisp dark-teal ocean eye clarity framed by a dense convective eyewall collar
-    float eyeMask = smoothstep(
-      eyeRatio * 0.66,
-      eyeRatio * 1.24,
-      rn + (turbMacro - 0.5) * 0.020 + (stria140 - 0.5) * 0.008 * pxScale
-    );
-    float eyeDist = (rn - eyeRatio * 1.26) / (eyeRatio * 0.72);
+    // Razor-crisp dark-teal ocean eye clarity framed by a towering concentric stadium-effect eyewall collar
+    float eyeEdge = rn + (turbMacro - 0.5) * 0.018 + (stria150 - 0.5) * 0.008 * pxScale;
+    float eyeMask = smoothstep(eyeRatio * 0.64, eyeRatio * 1.18, eyeEdge);
+    float eyeDist = (rn - eyeRatio * 1.24) / (eyeRatio * 0.68);
+    float outerRingDist = (rn - eyeRatio * 2.15) / (eyeRatio * 0.85);
     float eyewall =
-      exp(-(eyeDist * eyeDist)) *
-      (0.76 + 0.34 * turbFine + striaWave * 0.65);
+      exp(-(eyeDist * eyeDist)) * (0.84 + 0.34 * turbFine + striaWave * 0.72) +
+      exp(-(outerRingDist * outerRingDist)) * (0.34 + 0.26 * armsB) * (0.68 + 0.32 * turbFine);
 
     // Crisp outer filamentous cirrus outflow wisps streaming off the cyclone skirt
-    float outflowMask = smoothstep(0.32, 0.88, rn) * pow(invR, 0.55);
+    float outflowMask = smoothstep(0.30, 0.88, rn) * pow(invR, 0.52);
     float outflowWisp =
-      pow(clamp(armsC * 0.65 + (1.0 - abs(stria140 * 2.0 - 1.0)) * 0.45, 0.0, 1.0), 1.8) *
-      outflowMask * (0.28 + 0.24 * pxScale);
+      pow(clamp(armsC * 0.64 + (1.0 - abs(stria150 * 2.0 - 1.0)) * 0.46, 0.0, 1.0), 1.85) *
+      outflowMask * (0.30 + 0.26 * pxScale);
 
-    float cloudBreakup = smoothstep(0.24, 0.76, turbMacro * 0.50 + turbFine * 0.50 + striaWave * 0.45);
+    float cloudBreakup = smoothstep(0.24, 0.76, turbMacro * 0.48 + turbFine * 0.52 + striaWave * 0.48);
     float density =
-      (eyewall * 0.96 +
-       pow(invR, 0.70) * (0.14 + 0.86 * arms) * (0.26 + 0.96 * cloudBreakup) +
+      (eyewall * 0.98 +
+       pow(invR, 0.68) * (0.14 + 0.86 * arms) * (0.25 + 0.98 * cloudBreakup) +
        outflowWisp) * eyeMask;
     return vec2(clamp(density, 0.0, 1.0), eyeMask);
   }
 
-  // Shared 3D orbital cloud density field (evaluated by both the volumetric cloud deck and surface drop-shadows)
-  float evalOrbitalCloud(vec3 p, float time, float pxScale, float pxFine) {
+  // 3-Layer ISS orbital cloud morphology:
+  //   x = total cloud density
+  //   y = towering cumulonimbus / hurricane eyewall altitude factor (for deep multi-step self-shadowing)
+  //   z = high-altitude jet-stream cirrus fraction
+  //   w = open/closed marine stratocumulus cellular fraction
+  vec4 evalOrbitalCloudLayers(vec3 p, float time, float pxScale, float pxFine) {
     // Gentle atmospheric super-rotation drift along orbital wind vector
     float drift = time * 0.00055;
     float cd = cos(drift);
     float sd = sin(drift);
     vec3 q = vec3(p.x * cd - p.z * sd, p.y, p.x * sd + p.z * cd);
 
-    // Hero swirling hurricane right beneath the VX-9 Valkyrie's right wing (matching reference art!)
-    vec2 cyc1 = evalCyclone(q, normalize(vec3(0.072, 0.992, 0.098)), 0.076, 8.6, 0.095, pxScale, pxFine);
-    // Secondary swirling horizon storm on left-forward limb
-    vec2 cyc2 = evalCyclone(q, normalize(vec3(-0.185, 0.974, -0.105)), 0.088, -7.4, 0.10, pxScale, pxFine);
-    // Distant right-horizon cyclone
-    vec2 cyc3 = evalCyclone(q, normalize(vec3(0.24, 0.955, -0.17)), 0.082, 7.0, 0.095, pxScale, pxFine);
+    // Hero swirling hurricane right beneath the VX-9 Valkyrie's right wing + secondary horizon storms
+    vec2 cyc1 = evalCyclone(q, normalize(vec3(0.072, 0.992, 0.098)), 0.078, 8.8, 0.092, pxScale, pxFine);
+    vec2 cyc2 = evalCyclone(q, normalize(vec3(-0.185, 0.974, -0.105)), 0.088, -7.4, 0.098, pxScale, pxFine);
+    vec2 cyc3 = evalCyclone(q, normalize(vec3(0.24, 0.955, -0.17)), 0.082, 7.0, 0.094, pxScale, pxFine);
 
     float vortex = max(cyc1.x, max(cyc2.x * 0.92, cyc3.x * 0.88));
     float eyeCarve = min(cyc1.y, min(cyc2.y, cyc3.y));
 
-    // Fast 2-octave macro domain warp so cumulus banks twist organically without wasting ALU
+    // Macro synoptic domain warp for organic frontal cloud bands
     vec3 warp = vec3(
       pFbm2(q * 14.0 + vec3(4.1, -2.3, 1.7)),
       pFbm2(q * 14.0 + vec3(-3.2, 5.4, -2.8)),
       pFbm2(q * 14.0 + vec3(1.9, -4.1, 6.2))
     ) - 0.5;
 
-    float macroBanks = pFbm3(q * 18.0 + warp * 1.15);
+    // LAYER 2: Towering Billowing Cumulonimbus & Synoptic Frontal Cloud Decks
+    float macroBanks = pFbm3(q * 17.5 + warp * 1.18);
     float cumulusTurrets = pFbm5(q * 46.0 + warp * 1.65);
 
-    // High-frequency puffy cumulus turret cells (95 + 220 + 460 Hz, zero-mean AA-gated so distant limb never shimmers)
-    float cell95 = pNoise3(q * 95.0 + warp * 2.05);
-    float cell220 = pNoise3(q * 220.0 + warp * 2.55);
-    float cell460 = pNoise3(q * 460.0 + warp * 3.05);
-    float billow95 = (smoothstep(0.18, 0.86, cell95) - 0.5) * 0.165 * pxScale;
-    float billow220 = (smoothstep(0.20, 0.84, cell220) - 0.5) * 0.110 * pxFine;
-    float billow460 = (cell460 - 0.5) * 0.068 * pxFine;
+    float cell95 = pxScale > 0.01 ? pNoise3(q * 96.0 + warp * 2.05) : 0.5;
+    float cell220 = pxFine > 0.01 ? pNoise3(q * 225.0 + warp * 2.55) : 0.5;
+    float cell460 = pxFine > 0.01 ? pNoise3(q * 465.0 + warp * 3.05) : 0.5;
+    float billow95 = (smoothstep(0.18, 0.86, cell95) - 0.5) * 0.175 * pxScale;
+    float billow220 = (smoothstep(0.20, 0.84, cell220) - 0.5) * 0.118 * pxFine;
+    float billow460 = (cell460 - 0.5) * 0.072 * pxFine;
 
-    float rawCumulus = macroBanks * 0.54 + cumulusTurrets * 0.36 + 0.05 + billow95 + billow220 + billow460;
-    float cumulusMask = smoothstep(0.492, 0.682, rawCumulus) * eyeCarve;
+    float rawCumulus = macroBanks * 0.53 + cumulusTurrets * 0.37 + 0.05 + billow95 + billow220 + billow460;
+    float cumulusMask = smoothstep(0.495, 0.680, rawCumulus) * eyeCarve;
+    float anvilTower = smoothstep(0.555, 0.785, rawCumulus) * eyeCarve;
 
-    // Crisp filamentous high-altitude cirrus streaks
-    float cirrusBase = pFbm3(vec3(q.x * 38.0 + warp.z * 2.4, q.y * 74.0, q.z * 26.0 - warp.x * 2.2));
-    float cirrusWisp = (1.0 - abs(pNoise3(vec3(q.x * 135.0 + warp.z * 3.1, q.y * 230.0, q.z * 92.0)) * 2.0 - 1.0));
-    float cirrus = cirrusBase + (cirrusWisp - 0.5) * 0.16 * pxScale;
-    float cirrusMask = smoothstep(0.565, 0.785, cirrus) * 0.38 * eyeCarve;
+    // LAYER 1: Organic Marine Stratocumulus Popcorn Clouds (natural broken ocean cumulus patches — zero circular rings!)
+    float stratZone = smoothstep(0.40, 0.72, pFbm2(q * 11.2 + vec3(-3.8, 2.1, 4.9)));
+    float marineStrat = 0.0;
+    if (stratZone > 0.02 && pxScale > 0.04) {
+      vec3 stratWarp = warp * 1.85 + vec3(cell95 - 0.5, cell220 - 0.5, cell95 - 0.5) * 0.45;
+      float cellA = pCellDist3(q * 74.0 + stratWarp);
+      float cellB = pxFine > 0.05 ? pCellDist3(q * 156.0 + stratWarp * 1.45) : 0.42;
 
-    return clamp(max(max(cumulusMask, cirrusMask), vortex * 0.97), 0.0, 1.0);
+      // Natural patchy marine popcorn cumulus domes with organic tattered edges
+      float closedCells = smoothstep(0.48, 0.14, cellA) * (0.62 + 0.38 * smoothstep(0.54, 0.16, cellB) * pxFine);
+      float puffBreakup = smoothstep(0.34, 0.76, cell95 * 0.58 + cell220 * 0.42);
+      marineStrat = closedCells * (0.42 + 0.68 * puffBreakup) * 0.72 * stratZone * (0.30 + 0.70 * pxScale) * eyeCarve;
+    }
+
+    // LAYER 3: Stretched High-Altitude Jet-Stream Cirrus Wisps flowing along curved Rossby streamlines
+    float jetWave = sin(q.x * 6.4 + q.z * 4.1) * 0.13 + cos(q.z * 7.6 - q.x * 3.2) * 0.085;
+    vec3 jetP = vec3(
+      q.x * 24.0 + warp.z * 2.2,
+      (q.y + jetWave) * 76.0 + warp.y * 1.7,
+      q.z * 18.0 - warp.x * 2.0
+    );
+    float jetCorridor = smoothstep(0.40, 0.74, pFbm2(vec3(q.x * 6.8, (q.y + jetWave) * 15.0, q.z * 6.8) + vec3(2.4, -3.1, 1.5)));
+    float cirrusSheet = pFbm3(jetP);
+    float cirrusFibers = pxScale > 0.01 ? (1.0 - abs(pNoise3(jetP * vec3(2.4, 3.6, 2.2) + vec3(4.1, -2.7, 3.3)) * 2.0 - 1.0)) : 0.5;
+    float cirrusFine = pxFine > 0.01 ? (1.0 - abs(pNoise3(jetP * vec3(4.6, 7.0, 4.2) - vec3(1.9, 5.2, -3.8)) * 2.0 - 1.0)) : 0.5;
+    float cirrusRaw = cirrusSheet * 0.64 + (cirrusFibers - 0.5) * 0.34 * pxScale + (cirrusFine - 0.5) * 0.18 * pxFine;
+    float cirrusMask = smoothstep(0.545, 0.795, cirrusRaw) * (0.28 + 0.72 * jetCorridor) * 0.44 * eyeCarve;
+
+    float lowerDeck = max(max(cumulusMask, marineStrat * 0.84), vortex * 0.98);
+    float totalDensity = clamp(max(lowerDeck, cirrusMask) + cirrusMask * 0.20 * (1.0 - lowerDeck), 0.0, 1.0);
+    float towerHeight = clamp(max(vortex * 1.08, max(cumulusMask * 0.72 + anvilTower * 0.34, marineStrat * 0.36)), 0.0, 1.0);
+    float cirrusOnly = clamp(cirrusMask * (1.0 - smoothstep(0.14, 0.62, lowerDeck)) * 2.1, 0.0, 1.0);
+
+    return vec4(totalDensity, towerHeight, cirrusOnly, marineStrat);
+  }
+
+  // Scalar orbital cloud density wrapper shared by surface projected drop-shadows
+  float evalOrbitalCloud(vec3 p, float time, float pxScale, float pxFine) {
+    return evalOrbitalCloudLayers(p, time, pxScale, pxFine).x;
   }
 `;
 
 /**
  * Builds the colossal sunlit orbital planet using infinite-resolution procedural GPU GLSL shaders:
- * - Razor-sharp 4K satellite continents, fjord coastlines, turquoise coral shelves, braided river deltas & ridged mountain ranges
- * - Anti-aliased micro-wave golden-champagne ocean solar glint (bloom-safe, zero white mirror ball)
- * - True projected 3D cloud drop-shadows cast directly onto the ocean and landmasses below
- * - Sculptural sunlit billowing cumulus cloud deck & hyper-crisp swirling hurricane eye under the right wing
+ * - Genuine 8K ISS-style continents, dendritic river valleys, coastal sediment plumes, turquoise reefs & snow-dusted alpine ranges
+ * - Mesoscale ocean wind-slick variation along the golden solar reflection corridor (champagne-gold calms vs amber ripples)
+ * - Geometrically projected 3D cloud drop-shadows cast directly onto the ocean and landmasses below
+ * - 3-layer volumetric orbital cloud deck (marine stratocumulus cells, towering cumulonimbus/hurricane eyewalls, jet-stream cirrus)
  * - Razor-thin bloom-safe azure/golden Fresnel horizon atmosphere
  */
 function createPlanetSystem(sunDirection: THREE.Vector3): {
@@ -674,7 +1044,7 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
   const planetGroup = new THREE.Group();
   planetGroup.position.copy(PLANET_CENTER);
 
-  // 1. Infinite-resolution 4K GPU procedural planetary surface (continents, ridged mountains, reefs, ocean glint, cloud shadows)
+  // 1. Infinite-resolution 8K GPU procedural planetary surface (water wind-slicks, sediment plumes, rivers, alpine ranges, cloud shadows)
   const surfaceGeo = new THREE.SphereGeometry(PLANET_RADIUS, 128, 84);
   const surfaceMat = new THREE.ShaderMaterial({
     uniforms: {
@@ -708,7 +1078,7 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
         vec3 V = normalize(cameraPosition - vWorldPos);
         vec3 L = normalize(uSunDir);
 
-        // Screen-space derivative anti-aliasing keeps low-orbit terrain 4K-sharp with zero distant horizon moire
+        // Screen-space derivative anti-aliasing keeps low-orbit terrain 8K-sharp with zero distant horizon moire
         float fw = length(fwidth(P));
         float pxScale180 = clamp(1.0 - fw * 180.0, 0.0, 1.0);
         float pxScale380 = clamp(1.0 - fw * 380.0, 0.0, 1.0);
@@ -739,10 +1109,10 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
           (grain380 - 0.5) * 0.022 * pxScale380 +
           (grain780 - 0.5) * 0.011 * pxScale780;
 
-        // Tiny offshore archipelago island chains hugging continental shelves
-        float shelfBand = smoothstep(0.472, 0.520, baseElev) * (1.0 - smoothstep(0.525, 0.548, baseElev));
+        // Crisp offshore archipelago island chains breaking up the sunlit ocean corridor
+        float shelfBand = smoothstep(0.465, 0.520, baseElev) * (1.0 - smoothstep(0.525, 0.548, baseElev));
         float islandChain = pRidged3(P * 124.0 + cWarp * 2.2);
-        float archipelagoBoost = smoothstep(0.54, 0.84, islandChain) * shelfBand * 0.044 * (0.40 + 0.60 * pxScale180);
+        float archipelagoBoost = smoothstep(0.52, 0.84, islandChain) * shelfBand * 0.048 * (0.40 + 0.60 * pxScale180);
 
         float elev = baseElev + archipelagoBoost;
 
@@ -751,66 +1121,88 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
         elev -= smoothstep(0.11, 0.02, bayDist) * 0.11;
 
         float seaLevel = 0.526;
-        float isLand = smoothstep(seaLevel - 0.0025, seaLevel + 0.0035, elev);
+        float isLand = smoothstep(seaLevel - 0.0022, seaLevel + 0.0032, elev);
         float oceanMask = 1.0 - isLand;
 
-        // Sculpt mountain spine relief across continent interiors
+        // Dendritic river drainage valleys & lowland braided river deltas (evaluated early to feed coastal sediment plumes!)
+        float rValA = abs(pFbm2(P * 44.0 + cWarp * 1.85) * 2.0 - 1.0);
+        float rValB = abs(pNoise3(P * 94.0 + cWarp * 2.25) * 2.0 - 1.0);
+        float mainRiver = 1.0 - smoothstep(0.016, 0.082, rValA);
+        float tribRiver = (1.0 - smoothstep(0.020, 0.092, rValB)) * pxScale180;
+
+        // Sculpt mountain spine relief and carve river drainage valleys across continent interiors
         float inlandMask = smoothstep(seaLevel + 0.006, seaLevel + 0.072, elev);
         float mtnRelief = (mountainBelt * 0.60 + ridgeSpurs * 0.28 + microRidges * 0.12) * inlandMask;
-        float elevWithMtn = elev + mtnRelief * 0.14;
+        float prelimHNorm = clamp((elev + mtnRelief * 0.14 - seaLevel) / 0.28, 0.0, 1.0);
+        float valleyCarve = max(mainRiver, tribRiver * 0.65) * smoothstep(0.44, 0.01, prelimHNorm);
+        float elevWithMtn = elev + mtnRelief * 0.145 - valleyCarve * 0.016 * isLand;
 
-        // Deep pelagic teal-indigo ocean -> crisp turquoise coral-shelf gradients & coastal surf shoals
-        float depth = clamp((seaLevel - elev) / 0.175, 0.0, 1.0);
+        // Deep pelagic teal-indigo ocean -> crisp turquoise coral shelves & turbid coastal river sediment plumes
+        float coastDist = max(seaLevel - elev, 0.0);
+        float depth = clamp(coastDist / 0.175, 0.0, 1.0);
         float midShelf = pow(1.0 - depth, 2.2);
-        float coralShelf = pow(1.0 - depth, 5.2);
-        float reefPattern = smoothstep(0.30, 0.80, fineCoast * 0.52 + microCoast * 0.48);
+        float coralShelf = pow(1.0 - depth, 5.4);
+        float reefPattern = smoothstep(0.28, 0.80, fineCoast * 0.52 + microCoast * 0.48);
 
-        vec3 abyssOcean = vec3(0.022, 0.060, 0.098);
-        vec3 deepOcean = vec3(0.038, 0.098, 0.145);
-        vec3 midOcean = vec3(0.064, 0.168, 0.218);
-        vec3 turquoiseReef = vec3(0.112, 0.358, 0.378);
-        vec3 cyanShoal = vec3(0.185, 0.468, 0.455);
+        vec3 abyssOcean = vec3(0.018, 0.052, 0.092);
+        vec3 deepOcean = vec3(0.034, 0.092, 0.142);
+        vec3 midOcean = vec3(0.058, 0.162, 0.214);
+        vec3 turquoiseReef = vec3(0.105, 0.365, 0.382);
+        vec3 cyanShoal = vec3(0.175, 0.478, 0.462);
 
         vec3 oceanAlbedo = mix(abyssOcean, deepOcean, smoothstep(0.86, 0.34, depth));
         oceanAlbedo = mix(oceanAlbedo, midOcean, midShelf * 0.84);
         oceanAlbedo = mix(oceanAlbedo, turquoiseReef, coralShelf * (0.56 + 0.44 * reefPattern));
-        oceanAlbedo = mix(oceanAlbedo, cyanShoal, coralShelf * coralShelf * reefPattern * 0.66);
+        oceanAlbedo = mix(oceanAlbedo, cyanShoal, coralShelf * coralShelf * reefPattern * 0.68);
 
-        // Razor-crisp bright turquoise shoreline shallow rim hugging fjords & tiny islands
-        float shoreShoal = smoothstep(0.011, 0.0, max(seaLevel - elev, 0.0)) * oceanMask;
-        oceanAlbedo = mix(oceanAlbedo, vec3(0.45, 0.65, 0.67), shoreShoal * (0.34 + 0.46 * microCoast) * pxScale180);
+        // Coastal sediment plumes dispersing outward near river mouths into shallow coastal water
+        float mouthField = 1.0 - smoothstep(0.0, 0.19, rValA);
+        float plumeSwirl = pFbm2(P * 78.0 + cWarp * 2.1 + vec3(2.8, -1.9, 4.2));
+        float plumeReach = smoothstep(0.048, 0.0, coastDist) * oceanMask;
+        float sedimentPlume = mouthField * plumeReach * smoothstep(0.30, 0.78, plumeSwirl) * (0.52 + 0.48 * pxScale180);
+        vec3 siltJade = vec3(0.23, 0.41, 0.35);
+        vec3 siltOchre = vec3(0.47, 0.41, 0.27);
+        vec3 plumeCol = mix(siltJade, siltOchre, smoothstep(0.022, 0.0, coastDist) * 0.78);
+        oceanAlbedo = mix(oceanAlbedo, plumeCol, clamp(sedimentPlume * 0.72, 0.0, 0.72));
 
-        // Rich fine 4K land biomes: emerald-olive coastal forests, warm ochre plateaus, braided river deltas & alpine rock
+        // Razor-crisp bright turquoise shoreline shallow rim hugging fjords & archipelago islands
+        float shoreShoal = smoothstep(0.011, 0.0, coastDist) * oceanMask;
+        oceanAlbedo = mix(oceanAlbedo, vec3(0.46, 0.66, 0.68), shoreShoal * (0.34 + 0.46 * microCoast) * pxScale180);
+
+        // Rich 8K orbital land biomes: dark-emerald temperate forests, sunlit arid ochre basins, river valleys & snow-dusted alpine ranges
         float hNorm = clamp((elevWithMtn - seaLevel) / 0.28, 0.0, 1.0);
         float arid = smoothstep(0.34, 0.70, pFbm3(P * 22.0 + vec3(-5.1, 2.3, 4.0)));
+        float riverWater = mainRiver * smoothstep(0.22, 0.0, hNorm) * isLand * (0.48 + 0.52 * pxScale180);
+        float riverBank = valleyCarve * isLand * (0.45 + 0.55 * pxScale180);
 
-        // Dendritic canyon valleys & pale braided river deltas near lowlands
-        float riverChannel = 1.0 - smoothstep(0.06, 0.24, abs(pNoise3(P * 68.0 + cWarp * 1.9) - 0.5) * 2.0);
-        float riverDelta = riverChannel * smoothstep(0.32, 0.02, hNorm) * isLand * (0.42 + 0.58 * pxScale180);
+        vec3 deepEmerald = vec3(0.056, 0.116, 0.072);
+        vec3 temperateCanopy = vec3(0.148, 0.198, 0.114);
+        vec3 lushLand = mix(deepEmerald, temperateCanopy, clamp(fineCoast * 0.62 + microCoast * 0.38, 0.0, 1.0));
 
-        vec3 deepForest = vec3(0.088, 0.138, 0.090);
-        vec3 oliveCanopy = vec3(0.182, 0.215, 0.132);
-        vec3 lushLand = mix(deepForest, oliveCanopy, clamp(fineCoast * 0.62 + microCoast * 0.38, 0.0, 1.0));
-
-        vec3 sandstone = vec3(0.360, 0.284, 0.186);
-        vec3 paleOchre = vec3(0.510, 0.422, 0.295);
-        vec3 dryLand = mix(sandstone, paleOchre, clamp(mountainBelt * 0.52 + grain380 * 0.48, 0.0, 1.0));
+        vec3 warmBasin = vec3(0.385, 0.288, 0.180);
+        vec3 sunlitOchre = vec3(0.545, 0.438, 0.294);
+        vec3 dryLand = mix(warmBasin, sunlitOchre, clamp(mountainBelt * 0.50 + grain380 * 0.50, 0.0, 1.0));
+        // Subtle pale alluvial salt-flat basins in arid lowlands
+        float saltPan = smoothstep(0.62, 0.88, fineCoast) * smoothstep(0.22, 0.04, hNorm) * arid;
+        dryLand = mix(dryLand, vec3(0.62, 0.56, 0.44), saltPan * 0.42);
 
         vec3 landAlbedo = mix(lushLand, dryLand, arid);
-        landAlbedo = mix(landAlbedo, vec3(0.24, 0.32, 0.25), riverDelta * 0.44 * (1.0 - arid * 0.55));
-        landAlbedo = mix(landAlbedo, vec3(0.48, 0.42, 0.31), riverDelta * 0.34 * arid);
+        // Lush riparian corridors & crisp river threads carving through valleys
+        landAlbedo = mix(landAlbedo, vec3(0.12, 0.22, 0.13), riverBank * 0.46);
+        landAlbedo = mix(landAlbedo, vec3(0.08, 0.22, 0.26), riverWater * 0.64);
 
-        // Pale warm coastal sandbars & beaches
-        float shoreLine = smoothstep(0.044, 0.0, hNorm) * isLand;
-        landAlbedo = mix(landAlbedo, vec3(0.56, 0.49, 0.35), shoreLine * (0.36 + 0.32 * microCoast));
+        // Pale warm coastal sandbars & barrier beaches
+        float shoreLine = smoothstep(0.040, 0.0, hNorm) * isLand;
+        landAlbedo = mix(landAlbedo, vec3(0.56, 0.49, 0.35), shoreLine * (0.34 + 0.34 * microCoast));
 
-        // Exposed granite-slate mountain spines & crisp high-altitude scree/snow crests
-        float alpineRock = smoothstep(0.36, 0.74, hNorm) * smoothstep(0.30, 0.72, mountainBelt * 0.64 + ridgeSpurs * 0.36);
-        landAlbedo = mix(landAlbedo, vec3(0.43, 0.40, 0.36), alpineRock * 0.66);
-        float snowCrest = smoothstep(0.76, 0.94, hNorm + (ridgeSpurs - 0.5) * 0.18) * (1.0 - arid * 0.64);
-        landAlbedo = mix(landAlbedo, vec3(0.78, 0.80, 0.82), snowCrest * 0.52);
+        // Exposed granite-slate escarpments & sharp snow-dusted ridged alpine ranges
+        float ridgeCrest = mountainBelt * 0.62 + ridgeSpurs * 0.38;
+        float alpineRock = smoothstep(0.34, 0.72, hNorm) * smoothstep(0.28, 0.70, ridgeCrest);
+        landAlbedo = mix(landAlbedo, vec3(0.41, 0.39, 0.36), alpineRock * 0.68);
+        float snowLine = smoothstep(0.66, 0.90, hNorm + (ridgeSpurs - 0.44) * 0.24 + microRidges * 0.08) * (1.0 - arid * 0.58);
+        landAlbedo = mix(landAlbedo, vec3(0.84, 0.86, 0.89), snowLine * 0.72);
 
-        // Fine 4K mineral & forest-canopy micro-grain (380 + 780 Hz, zero-mean AA-attenuated)
+        // Fine 8K mineral & forest-canopy micro-grain (380 + 780 Hz, zero-mean AA-attenuated)
         float landGrain =
           (grain380 - 0.5) * 0.22 * pxScale380 +
           (grain780 - 0.5) * 0.15 * pxScale780;
@@ -819,17 +1211,17 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
         // Razor-crisp directional mountain & valley shading:
         // 1) Finite-difference elevation gradient along tangent sunlight vector tL (crisp leeward shadows, zero quad artifacts)
         vec3 tL = normalize(L - N * dot(L, N) + vec3(1e-5));
-        float sunEps = max(0.00055, fw * 1.30);
+        float sunEps = max(0.00052, fw * 1.25);
         vec3 pSun = normalize(P + tL * sunEps);
         float mtnSun =
           pRidged3(pSun * 32.0 + cWarp * 1.45 + vec3(-2.4, 3.8, 1.9)) * 0.60 +
           pRidged3(pSun * 96.0 + cWarp * 1.85) * 0.28;
         float coastSun = mix(0.5, pNoise3(pSun * 190.0 + cWarp * 2.4), pxScale180);
         float macroSlope =
-          ((mountainBelt * 0.60 + ridgeSpurs * 0.28) - mtnSun) * inlandMask * 2.75 +
-          (microCoast - coastSun) * 0.30 * pxScale180;
+          ((mountainBelt * 0.60 + ridgeSpurs * 0.28) - mtnSun) * inlandMask * 2.95 +
+          (microCoast - coastSun) * 0.32 * pxScale180;
 
-        // 2) Screen-space derivative micro-normal perturbation from full 4K elevation field
+        // 2) Screen-space derivative micro-normal perturbation from full 8K elevation + valley field
         vec3 dPosX = dFdx(vWorldPos);
         vec3 dPosY = dFdy(vWorldPos);
         float dElevX = dFdx(elevWithMtn);
@@ -839,46 +1231,64 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
         float det = dot(dPosX, r1);
         float detSign = det >= 0.0 ? 1.0 : -1.0;
         vec3 surfGrad = (r1 * dElevX + r2 * dElevY) / (abs(det) + 1e-4) * detSign;
-        float microSlope = clamp(dot(-surfGrad, L) * 16.0 * pxScale380, -0.22, 0.26);
+        float microSlope = clamp(dot(-surfGrad, L) * 17.5 * pxScale380, -0.24, 0.28);
 
-        float topoShade = clamp(1.0 + (macroSlope + microSlope) * isLand, 0.44, 1.54);
+        float topoShade = clamp(1.0 + (macroSlope + microSlope) * isLand, 0.42, 1.56);
 
         vec3 baseAlbedo = mix(oceanAlbedo, landAlbedo, isLand);
-
-        // Projected 3D floating cloud drop-shadow cast along -uSunDir onto the ocean & continents below!
-        vec3 shadowSampleP = normalize(P + L * 0.0058);
-        float cloudShadow = evalOrbitalCloud(shadowSampleP, uTime, pxScale180 * 0.85, pxScale380 * 0.55);
-        float shadowFactor = 1.0 - smoothstep(0.06, 0.84, cloudShadow) * 0.58;
 
         // Physically grounded orbital sunlight + soft atmospheric terminator wrap
         float ndotl = dot(N, L);
         float sunDiff = smoothstep(-0.14, 0.82, ndotl) * topoShade;
         float daySide = smoothstep(-0.18, 0.35, ndotl);
+
+        // Geometrically projected 2-tap 3D cloud drop-shadows cast directly onto water & land below!
+        float shadowDist = 0.0062 / max(ndotl, 0.34);
+        vec3 shadP1 = normalize(P + tL * shadowDist);
+        vec3 shadP2 = normalize(P + tL * (shadowDist * 1.24));
+        float cShadCore = evalOrbitalCloud(shadP1, uTime, pxScale180 * 0.85, pxScale380 * 0.45);
+        float cShadPenumbra = evalOrbitalCloud(shadP2, uTime, pxScale180 * 0.55, 0.0);
+        float cloudOcc = max(cShadCore, cShadPenumbra * 0.65);
+        float shadowFactor = 1.0 - smoothstep(0.05, 0.80, cloudOcc) * 0.66;
+
         vec3 sunColor = vec3(1.0, 0.92, 0.78);
-        vec3 ambientColor = vec3(0.055, 0.11, 0.165);
+        vec3 ambientColor = vec3(0.052, 0.105, 0.162);
 
-        vec3 litSurface = baseAlbedo * (ambientColor + sunColor * sunDiff * 1.42 * shadowFactor);
+        vec3 litSurface = baseAlbedo * (ambientColor + sunColor * sunDiff * 1.44 * shadowFactor);
 
-        // Shimmering micro-wave golden-champagne ocean solar glint (320 + 680 Hz capillary glitter, bloom-safe!)
+        // Realistic ISS ocean wind-slick variation along the golden solar reflection corridor:
+        // calm glassy patches (including island/coastal wind-lees) glint warm champagne-gold,
+        // while neighboring rougher wind-rippled sea scatters softer amber light!
+        float windField = pFbm3(P * 24.0 + cWarp * 1.15 + vec3(3.2, -1.8, 2.7));
+        float leeCalm = smoothstep(0.065, 0.0, coastDist) * 0.36;
+        float windRough = clamp(windField - leeCalm, 0.0, 1.0);
+        float slickMask = smoothstep(0.56, 0.22, windRough);
+
         vec3 H = normalize(L + V);
-        float waveNoise = pFbm3(P * 125.0 + vec3(uTime * 0.032, 0.0, -uTime * 0.022));
-        float capWaveA = pNoise3(P * 320.0 + vec3(uTime * 0.065, -uTime * 0.030, uTime * 0.045));
-        float capWaveB = pNoise3(P * 680.0 - vec3(uTime * 0.095, uTime * 0.040, -uTime * 0.075));
-        float capPerturb =
-          (capWaveA - 0.5) * 0.055 * pxScale380 +
-          (capWaveB - 0.5) * 0.042 * pxScale780;
+        float waveNoise = pFbm3(P * 128.0 + vec3(uTime * 0.028, 0.0, -uTime * 0.020));
+        float capWaveA = pNoise3(P * 320.0 + vec3(uTime * 0.055, -uTime * 0.025, uTime * 0.038));
+        float capWaveB = pNoise3(P * 680.0 - vec3(uTime * 0.082, uTime * 0.035, -uTime * 0.065));
 
-        float ndoth = clamp(dot(N, H) + (waveNoise - 0.5) * 0.058 + capPerturb, 0.0, 1.0);
-        float broadGlint = pow(ndoth, 20.0) * 0.44;
-        float tightGlint = pow(ndoth, 110.0) * (0.42 + 0.34 * capWaveA * pxScale380);
-        float glitterPeak = smoothstep(0.56, 0.92, capWaveA * 0.55 + capWaveB * 0.45);
-        float microGlitter = pow(ndoth, 260.0) * (0.34 + 0.86 * glitterPeak) * pxScale380;
+        float roughScale = mix(1.26, 0.42, slickMask);
+        float capPerturb =
+          ((capWaveA - 0.5) * 0.052 * pxScale380 +
+           (capWaveB - 0.5) * 0.038 * pxScale780) * roughScale;
+
+        float ndoth = clamp(dot(N, H) + (waveNoise - 0.5) * 0.055 * roughScale + capPerturb, 0.0, 1.0);
+
+        float roughAmberSheen = pow(ndoth, 18.0) * mix(0.46, 0.18, slickMask);
+        float glassyChampagne = pow(ndoth, mix(72.0, 148.0, slickMask)) * mix(0.28, 0.72, slickMask);
+        float glitterPeak = smoothstep(0.54, 0.90, capWaveA * 0.55 + capWaveB * 0.45);
+        float microGlitter = pow(ndoth, 280.0) * (0.28 + 0.88 * glitterPeak) * mix(0.55, 1.15, slickMask) * pxScale380;
+
+        // Also allow subtle specular glint along wide sunlit river channels
+        float waterSpecMask = clamp(oceanMask + riverWater * 0.45, 0.0, 1.0);
 
         vec3 glintCol =
-          (vec3(1.0, 0.84, 0.58) * broadGlint +
-           vec3(1.0, 0.90, 0.70) * tightGlint +
-           vec3(1.0, 0.95, 0.84) * microGlitter) *
-          oceanMask * daySide * shadowFactor;
+          (vec3(0.98, 0.76, 0.46) * roughAmberSheen +
+           vec3(1.00, 0.88, 0.64) * glassyChampagne +
+           vec3(1.00, 0.95, 0.84) * microGlitter) *
+          waterSpecMask * daySide * shadowFactor;
 
         litSurface += glintCol;
 
@@ -889,7 +1299,7 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
         vec3 hazeColor = mix(vec3(0.28, 0.54, 0.76), vec3(0.86, 0.72, 0.50), sunForward * 0.62);
         litSurface = mix(litSurface, hazeColor, clamp(horizonHaze * 0.58, 0.0, 0.62));
 
-        // Keep strictly below bloom threshold (1.18) so the ocean glints gold without white bloom blotches
+        // Keep strictly <= 0.96 (bloom-safe) so ocean glints warm champagne-gold without white bloom blotches
         litSurface = min(litSurface, vec3(0.96));
         gl_FragColor = vec4(litSurface, 1.0);
       }
@@ -899,7 +1309,7 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
   surfaceMesh.renderOrder = 0;
   planetGroup.add(surfaceMesh);
 
-  // 2. Volumetric-feel sunlit billowing 4K orbital cloud deck + swirling hero hurricane eye (radius 4226)
+  // 2. Volumetric 3-layer ISS orbital cloud deck + swirling hero hurricane eye (radius 4226)
   const cloudGeo = new THREE.SphereGeometry(PLANET_RADIUS + 26, 112, 72);
   const cloudMat = new THREE.ShaderMaterial({
     transparent: true,
@@ -939,40 +1349,64 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
         float pxScale180 = clamp(1.0 - fw * 180.0, 0.0, 1.0);
         float pxScale380 = clamp(1.0 - fw * 380.0, 0.0, 1.0);
 
-        float density = evalOrbitalCloud(P, uTime, pxScale180, pxScale380);
+        vec4 c0 = evalOrbitalCloudLayers(P, uTime, pxScale180, pxScale380);
+        float density = c0.x;
         if (density < 0.015) discard;
 
-        // Sharp directional cumulus turret volumetric shading along tangent sun direction tL
+        float towerH = c0.y;
+        float cirrusOnly = c0.z;
+        float marineCell = c0.w;
+
+        // Multi-step volumetric light-march along tangent sun vector tL for authentic Beer-Lambert self-shadowing
         vec3 tL = normalize(L - N * dot(L, N) + vec3(1e-5));
-        float sunStep = mix(0.0013, 0.0026, 1.0 - pxScale180);
-        float sunSample = evalOrbitalCloud(normalize(P + tL * sunStep), uTime, pxScale180 * 0.85, pxScale380 * 0.65);
-        float slopeLight = clamp(0.58 + (density - sunSample) * 1.95, 0.18, 1.26);
+        float stepBase = mix(0.0011, 0.0024, 1.0 - pxScale180);
+        vec4 s1 = evalOrbitalCloudLayers(normalize(P + tL * stepBase), uTime, pxScale180 * 0.85, pxScale380 * 0.50);
+        vec4 s2 = evalOrbitalCloudLayers(normalize(P + tL * (stepBase * 2.55)), uTime, pxScale180 * 0.60, 0.0);
+        vec4 s3 = evalOrbitalCloudLayers(normalize(P + tL * (stepBase * 5.20)), uTime, pxScale180 * 0.35, 0.0);
+
+        float opticalOcc = s1.x * 0.48 + s2.x * 0.34 + s3.x * 0.18;
+        float heightDelta = (towerH - s1.y) * 1.48 + (density - s1.x) * 1.12;
+        float beerTrans = exp(-opticalOcc * (1.55 + 0.65 * towerH));
+        float sunLit = clamp(beerTrans * 0.72 + 0.34 + heightDelta * 0.62, 0.08, 1.24);
+        // High-altitude thin jet-stream cirrus stays brighter & more translucent than dense lower turrets
+        sunLit = mix(sunLit, clamp(0.84 + (density - s1.x) * 0.45, 0.55, 1.08), cirrusOnly * 0.78);
 
         float ndotl = dot(N, L);
         float daySide = smoothstep(-0.18, 0.42, ndotl);
         float terminator = smoothstep(-0.16, 0.14, ndotl) * (1.0 - smoothstep(0.14, 0.48, ndotl));
         float sunForward = pow(clamp(dot(-V, L), 0.0, 1.0), 3.8);
 
-        // Crisp warm-ivory sunlit turret tops vs cool steel-blue shadowed sides
-        vec3 cloudLit = mix(
-          vec3(0.95, 0.94, 0.91),
-          vec3(1.00, 0.87, 0.68),
-          clamp(terminator * 0.55 + sunForward * 0.45, 0.0, 0.82)
+        // 3-tone photographic cloud ramp: warm ivory sunlit crowns -> soft mid-grey flanks -> deep cool steel-blue shadowed undersides
+        vec3 crownIvory = mix(
+          vec3(0.95, 0.935, 0.90),
+          vec3(0.99, 0.85, 0.65),
+          clamp(terminator * 0.58 + sunForward * 0.44, 0.0, 0.84)
         );
-        vec3 cloudShadowCol = vec3(0.22, 0.32, 0.45);
+        vec3 flankGrey = mix(vec3(0.56, 0.61, 0.69), vec3(0.70, 0.58, 0.50), terminator * 0.50);
+        vec3 underShadow = vec3(0.16, 0.25, 0.38);
 
-        vec3 col = mix(cloudShadowCol, cloudLit, clamp(slopeLight * (0.24 + 0.76 * daySide), 0.0, 1.0));
-        // Subtle sunlit silver-lining boost on dense crisp cumulus turret peaks
-        float turretHighlight = smoothstep(0.72, 1.22, slopeLight) * smoothstep(0.45, 0.92, density) * daySide;
-        col += vec3(0.12, 0.11, 0.09) * turretHighlight;
+        float litFactor = clamp(sunLit * (0.20 + 0.80 * daySide), 0.0, 1.0);
+        vec3 col = mix(underShadow, flankGrey, smoothstep(0.06, 0.56, litFactor));
+        col = mix(col, crownIvory, smoothstep(0.46, 0.96, litFactor));
+
+        // Sunlit warm-ivory crown pop on towering cumulonimbus & eyewall crests
+        float crownPop = smoothstep(0.74, 1.18, sunLit) * smoothstep(0.36, 0.88, density) * daySide;
+        col += vec3(0.11, 0.10, 0.08) * crownPop;
+
+        // Silky high-altitude ice-crystal sheen on jet-stream cirrus wisps
+        float cirrusScat = cirrusOnly * (0.14 + 0.24 * sunForward) * daySide;
+        col = mix(col, vec3(0.92, 0.94, 0.97), clamp(cirrusScat, 0.0, 0.45));
+
+        // Crisp cellular top highlight so marine stratocumulus clusters read clearly over dark ocean
+        col += vec3(0.055) * smoothstep(0.26, 0.84, marineCell) * daySide;
 
         // Soft orbital horizon integration
         float viewDot = clamp(dot(N, V), 0.0, 1.0);
         float limbFade = smoothstep(0.02, 0.18, viewDot);
-        float alpha = clamp(density * 0.95 * limbFade, 0.0, 0.95);
+        float alpha = clamp(density * (0.94 - cirrusOnly * 0.26) * limbFade, 0.0, 0.94);
 
-        // Strictly bloom-safe so swirling clouds retain crisp volumetric sculptural contrast
-        col = min(col * (0.14 + 0.86 * daySide), vec3(0.94));
+        // Strictly <= 0.94 bloom-safe so swirling clouds retain razor-sharp sculptural contrast
+        col = min(col * (0.13 + 0.87 * daySide), vec3(0.94));
         gl_FragColor = vec4(col, alpha);
       }
     `,
