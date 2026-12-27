@@ -85,6 +85,7 @@ export interface PlayerState {
   // Always-available FPS Arsenal
   missileAmmo: number;
   maxMissileAmmo: number;
+  missileCooldown: number;   // seconds remaining before next missile/salvo
   activeSpecial: SpecialWeaponType;
   limpetAmmo: number;
   maxLimpetAmmo: number;

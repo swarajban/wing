@@ -85,7 +85,7 @@ export function createDefaultTuning(): FlightTuning {
   return {
     ...FLIGHT_PRESETS.starfox,
     arena: 'orbital',
-    invertY: true,
+    invertY: false,
     sFoilAutoOpen: true,
     graphicsQuality: 'high',
     audioEnabled: true,

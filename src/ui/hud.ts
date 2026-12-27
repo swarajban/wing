@@ -22,6 +22,7 @@ export interface HUDCallbacks {
   onNextWave: () => void;
   onToggleTuning: () => void;
   onToggleAudio: () => void;
+  onReturnToTitle?: () => void;
   onToggleFullscreen?: () => void;
   onInstallPWA?: () => Promise<'prompted' | 'ios-guide' | 'unsupported'>;
 }
@@ -396,6 +397,9 @@ export class TacticalHUD {
     });
     this.debriefRestartBtn.addEventListener('click', () => {
       this.callbacks.onRestart();
+    });
+    this.q<HTMLButtonElement>('[data-action="return-title"]').addEventListener('click', () => {
+      this.callbacks.onReturnToTitle?.();
     });
     tuneBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1003,14 +1007,18 @@ export class TacticalHUD {
     this.lastMissileCount = missiles.length;
 
     const paintCount = player.paintedTargetIds.length;
-    const isPainting = player.isPaintingMissiles || input.holdMissile;
+    const isReloading = player.missileCooldown > 0.05;
+    const isPainting = !isReloading && (player.isPaintingMissiles || input.holdMissile);
     const missilesInFlight = missiles.length > 0 || this.missileLaunchFlashTimer > 0;
     this.touchElements.missileBtn.classList.toggle('is-painting', isPainting);
     this.touchElements.missileBtn.classList.toggle('is-locked', paintCount > 0);
     this.touchElements.missileBtn.classList.toggle('is-in-flight', missilesInFlight);
-    this.touchElements.missileBtn.classList.toggle('is-empty', player.missileAmmo <= 0);
+    this.touchElements.missileBtn.classList.toggle('is-empty', player.missileAmmo <= 0 || isReloading);
 
-    if (paintCount > 0) {
+    if (isReloading) {
+      this.missilePaintBadgeEl.classList.remove('is-visible');
+      this.missileHintEl.textContent = `${player.missileCooldown.toFixed(1)}s`;
+    } else if (paintCount > 0) {
       this.missilePaintBadgeEl.textContent = `×${paintCount}`;
       this.missilePaintBadgeEl.classList.add('is-visible');
       this.missileHintEl.textContent = 'REL';
@@ -2860,6 +2868,9 @@ export class TacticalHUD {
             </button>
             <button type="button" class="hud-cta hud-btn-ghost" data-action="debrief-sandbox">
               FLIGHT SANDBOX
+            </button>
+            <button type="button" class="hud-cta hud-btn-ghost" data-action="return-title">
+              MAIN MENU
             </button>
           </div>
         </div>

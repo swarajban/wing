@@ -22,7 +22,8 @@ import { TacticalHUD } from './ui/hud';
 import { TuningLab } from './ui/tuningLab';
 import { PWAManager } from './pwa/pwaManager';
 
-const TUNING_STORAGE_KEY = 'wing_valkyrie_tuning_v4';
+const TUNING_STORAGE_KEY = 'wing_valkyrie_settings_v1';
+const LEGACY_TUNING_KEY = 'wing_valkyrie_tuning_v4';
 
 const ORBITAL_CRUISER_POS = new THREE.Vector3(0, -35, -460);
 const PLANETARY_CRUISER_POS = new THREE.Vector3(0, 260, -520);
@@ -31,16 +32,34 @@ function loadSavedTuning(): FlightTuning {
   const defaults = createDefaultTuning();
   try {
     const raw = window.localStorage.getItem(TUNING_STORAGE_KEY);
-    if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Partial<FlightTuning>;
-    return {
-      ...defaults,
-      ...parsed,
-      mechanics: {
-        ...DEFAULT_MECHANICS,
-        ...(parsed.mechanics ?? {}),
-      },
-    };
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<FlightTuning>;
+      return {
+        ...defaults,
+        ...parsed,
+        mechanics: {
+          ...DEFAULT_MECHANICS,
+          ...(parsed.mechanics ?? {}),
+        },
+      };
+    }
+    // One-time migration from legacy v4 key (preserving slider tweaks while flipping default Y back to false)
+    const legacyRaw = window.localStorage.getItem(LEGACY_TUNING_KEY);
+    if (legacyRaw) {
+      const parsed = JSON.parse(legacyRaw) as Partial<FlightTuning>;
+      const migrated: FlightTuning = {
+        ...defaults,
+        ...parsed,
+        invertY: false,
+        mechanics: {
+          ...DEFAULT_MECHANICS,
+          ...(parsed.mechanics ?? {}),
+        },
+      };
+      saveTuning(migrated);
+      return migrated;
+    }
+    return defaults;
   } catch {
     return defaults;
   }
@@ -199,6 +218,22 @@ function bootstrap(): void {
 
   const pwa = new PWAManager();
 
+  const returnToTitle = () => {
+    combat.clear();
+    vfx.clear();
+    mission.phase = 'title';
+    mission.radioTimer = 0;
+    mission.outOfBoundsWarning = false;
+    flightController.reset(player, tuning.arena);
+    valkyrie.group.position.copy(player.position);
+    valkyrie.group.quaternion.copy(player.quaternion);
+    cameraRig.reset(player, tuning);
+    tuningLab.setOpen(false);
+    inputManager.setTuningOpen(false);
+    hud.showTitle(true);
+    pwa.setFlightActive(false);
+  };
+
   const startSession = (mode: GameMode, arena?: ArenaBiome) => {
     audio.unlock();
     const targetArena = arena ?? tuning.arena;
@@ -236,6 +271,7 @@ function bootstrap(): void {
       tuningLab.sync(tuning);
       saveTuning(tuning);
     },
+    onReturnToTitle: returnToTitle,
     onToggleFullscreen: () => {
       void pwa.toggleFullscreen();
     },
@@ -282,6 +318,7 @@ function bootstrap(): void {
         combat.spawnNextWave(mission);
       }
     },
+    onReturnToTitle: returnToTitle,
     onClose: () => {
       tuningLab.setOpen(false);
       inputManager.setTuningOpen(false);
@@ -378,8 +415,18 @@ function bootstrap(): void {
 
       hud.update(player, mission, [], [], [], [], camera, null, input);
     } else if (mission.phase === 'active') {
-      // Visceral micro-hitstop on Perfect Deflect
-      if (player.hitstopTimer > 0) {
+      // Pause active simulation cleanly whenever Flight Feel Lab drawer is open!
+      if (tuningLab.isOpen()) {
+        audio.updateEngine(0.12, false, 1.0, false);
+        cameraRig.update(realDt, player, tuning, 'gameplay', elapsed);
+        const enemies = combat.getEnemySnapshots(player.position);
+        const pickups = combat.getPickupSnapshots();
+        const threats = combat.getIncomingThreats();
+        const missiles = combat.getMissileSnapshots();
+        const leadWorld = combat.getAimLeadPoint(player.lockTargetId, player.position);
+        hud.update(player, mission, enemies, pickups, threats, missiles, camera, leadWorld, input);
+      } else if (player.hitstopTimer > 0) {
+        // Visceral micro-hitstop on Perfect Deflect
         player.hitstopTimer = Math.max(0, player.hitstopTimer - realDt);
         cameraRig.update(realDt * 0.25, player, tuning, 'gameplay', elapsed);
         const enemies = combat.getEnemySnapshots(player.position);

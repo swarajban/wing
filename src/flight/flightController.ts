@@ -93,6 +93,7 @@ export function createInitialPlayerState(): PlayerState {
     // Always-available FPS Arsenal
     missileAmmo: 12,
     maxMissileAmmo: 12,
+    missileCooldown: 0,
     activeSpecial: 'limpet',
     limpetAmmo: 4,
     maxLimpetAmmo: 4,
@@ -114,7 +115,7 @@ export function createInitialPlayerState(): PlayerState {
     // Hold-to-Paint Multi-Lock Swarm Missiles
     isPaintingMissiles: false,
     paintedTargetIds: [],
-    maxPaintLocks: 6,
+    maxPaintLocks: 4,
     lockTargetId: null,
     lockProgress: 0,
 
@@ -227,6 +228,7 @@ export class FlightController {
     state.bankAngle = 0;
     state.altitude = Math.max(0, spawn.y);
     state.lowAltitudeWarning = false;
+    state.missileCooldown = 0;
   }
 
   public update(

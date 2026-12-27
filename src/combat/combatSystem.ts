@@ -1021,10 +1021,10 @@ export class CombatSystem {
       player.empCooldown = Math.max(0, player.empCooldown - realDt);
     }
 
-    // Regenerate 1 swarm missile every 8s (up to 12)
+    // Regenerate 1 swarm missile every 11s (up to 12)
     if (player.missileAmmo < player.maxMissileAmmo) {
       this.missileRegenTimer += realDt;
-      if (this.missileRegenTimer >= 8) {
+      if (this.missileRegenTimer >= 11) {
         this.missileRegenTimer = 0;
         player.missileAmmo = Math.min(player.maxMissileAmmo, player.missileAmmo + 1);
       }
@@ -1109,7 +1109,7 @@ export class CombatSystem {
 
   private updateLockOn(dt: number, player: PlayerState): void {
     const forward = this.getForwardVector(player.quaternion, this.tmpForward);
-    const maxAngleRad = THREE.MathUtils.degToRad(16);
+    const maxAngleRad = THREE.MathUtils.degToRad(12);
     const cosLimit = Math.cos(maxAngleRad);
 
     let bestEnemy: EnemyEntity | null = null;
@@ -1137,7 +1137,7 @@ export class CombatSystem {
     if (bestEnemy) {
       if (player.lockTargetId === bestEnemy.id) {
         const wasLocked = player.lockProgress >= 1;
-        player.lockProgress = Math.min(1, player.lockProgress + dt / 0.65);
+        player.lockProgress = Math.min(1, player.lockProgress + dt / 0.95);
 
         if (!wasLocked && player.lockProgress >= 1 && !player.isPaintingMissiles) {
           this.audio.playLockBeep(true);
@@ -1146,19 +1146,19 @@ export class CombatSystem {
           this.lockBeepTimer -= dt;
           if (this.lockBeepTimer <= 0) {
             this.audio.playLockBeep(false);
-            this.lockBeepTimer = 0.17;
+            this.lockBeepTimer = 0.19;
           }
         }
       } else {
         player.lockTargetId = bestEnemy.id;
-        player.lockProgress = 0.08;
+        player.lockProgress = 0.06;
         if (!player.isPaintingMissiles) {
           this.audio.playLockBeep(false);
         }
-        this.lockBeepTimer = 0.17;
+        this.lockBeepTimer = 0.19;
       }
     } else {
-      player.lockProgress = Math.max(0, player.lockProgress - dt * 1.9);
+      player.lockProgress = Math.max(0, player.lockProgress - dt * 2.4);
       if (player.lockProgress <= 0) {
         player.lockTargetId = null;
       }
@@ -1174,7 +1174,12 @@ export class CombatSystem {
   ): void {
     const forward = this.getForwardVector(player.quaternion, this.tmpForward);
 
-    // Process queued staggered rapid-fire swarm salvo launches (0.085s apart!)
+    // Tick down missile tube reload cooldown
+    if (player.missileCooldown > 0) {
+      player.missileCooldown = Math.max(0, player.missileCooldown - realDt);
+    }
+
+    // Process queued staggered rapid-fire swarm salvo launches (0.11s apart!)
     for (let i = this.pendingMissileQueue.length - 1; i >= 0; i--) {
       const item = this.pendingMissileQueue[i];
       item.delay -= realDt;
@@ -1191,8 +1196,10 @@ export class CombatSystem {
       }
     }
 
-    // HOLD MSL: Multi-lock painting
-    if (input.holdMissile && player.missileAmmo > 0) {
+    const tubesReady = player.missileCooldown <= 0.01;
+
+    // HOLD MSL: Multi-lock painting (only when reload tubes are ready)
+    if (input.holdMissile && player.missileAmmo > 0 && tubesReady) {
       if (tuning.mechanics.swarmPaint) {
         player.isPaintingMissiles = true;
 
@@ -1215,7 +1222,7 @@ export class CombatSystem {
           if (picked) {
             player.paintedTargetIds.push(picked.id);
             this.audio.playPaintLock(player.paintedTargetIds.length);
-            this.paintTimer = player.gridTimeActive ? 0.13 : 0.32;
+            this.paintTimer = player.gridTimeActive ? 0.22 : 0.52;
           } else {
             this.paintTimer = 0.08;
           }
@@ -1223,6 +1230,9 @@ export class CombatSystem {
       } else {
         player.isPaintingMissiles = false;
       }
+    } else if (!tubesReady && player.isPaintingMissiles) {
+      player.isPaintingMissiles = false;
+      player.paintedTargetIds = [];
     }
 
     // RELEASE MSL: Homing ONLY when locked; unlocked quick-taps fire dumb-fire rockets straight ahead!
@@ -1230,9 +1240,12 @@ export class CombatSystem {
       player.isPaintingMissiles = false;
       this.paintTimer = 0;
 
-      if (player.paintedTargetIds.length > 0 && player.missileAmmo > 0) {
+      if (!tubesReady) {
+        player.paintedTargetIds = [];
+      } else if (player.paintedTargetIds.length > 0 && player.missileAmmo > 0) {
         const launchCount = Math.min(player.paintedTargetIds.length, player.missileAmmo);
         player.missileAmmo -= launchCount;
+        player.missileCooldown = 2.6 + (launchCount - 1) * 0.45;
 
         for (let i = 0; i < launchCount; i++) {
           const targetId = player.paintedTargetIds[i];
@@ -1247,7 +1260,7 @@ export class CombatSystem {
             );
           } else {
             this.pendingMissileQueue.push({
-              delay: i * 0.085,
+              delay: i * 0.11,
               targetId,
               splayIndex: i,
               totalCount: launchCount,
@@ -1264,6 +1277,7 @@ export class CombatSystem {
       } else if (player.missileAmmo > 0) {
         // Quick-tap: ONLY home if primary reticle already has full lock (lockProgress >= 1); otherwise dumb-fire!
         player.missileAmmo -= 1;
+        player.missileCooldown = 2.6;
         let targetId: string | null = null;
         if (player.lockTargetId && player.lockProgress >= 1) {
           const locked = this.findEnemyById(player.lockTargetId);
@@ -1338,7 +1352,7 @@ export class CombatSystem {
     player: PlayerState,
     forward: THREE.Vector3,
   ): EnemyEntity | null {
-    const cosLimit = Math.cos(THREE.MathUtils.degToRad(16));
+    const cosLimit = Math.cos(THREE.MathUtils.degToRad(12));
     const candidates: Array<{ enemy: EnemyEntity; dot: number; count: number }> = [];
 
     for (let i = 0; i < this.enemies.length; i++) {
@@ -1391,7 +1405,7 @@ export class CombatSystem {
 
     const forward = this.getForwardVector(player.quaternion, this.tmpForward);
 
-    // Primary fire: rapid quad wingtip plasma lasers (or Overcharged Ion-Burners!)
+    // Primary fire: deliberate quad wingtip plasma lasers (or Overcharged Ion-Burners!)
     if (input.firePrimary && this.primaryCooldown <= 0 && !player.laserOverheated) {
       const overcharged = player.overchargeTimer > 0;
       const muzzles = valkyrie.getMuzzleWorldPositions();
@@ -1419,8 +1433,8 @@ export class CombatSystem {
       }
 
       this.audio.playLaser();
-      this.primaryCooldown = overcharged ? 0.095 : 0.11;
-      const heatGain = overcharged ? 0.012 : 0.055;
+      this.primaryCooldown = overcharged ? 0.13 : 0.16;
+      const heatGain = overcharged ? 0.015 : 0.068;
       player.laserHeat = Math.min(1, player.laserHeat + heatGain);
       if (player.laserHeat >= 1) {
         player.laserOverheated = true;

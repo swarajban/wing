@@ -13,6 +13,7 @@ export interface TuningLabCallbacks {
   onSwitchMode: (mode: GameMode) => void;
   onSwitchArena: (arena: ArenaBiome) => void;
   onRespawnWave: () => void;
+  onReturnToTitle: () => void;
   onClose: () => void;
 }
 
@@ -284,6 +285,8 @@ export class TuningLab {
   private readonly sliders: SliderControl[] = [];
   private readonly invertYInput: HTMLInputElement;
   private readonly sFoilInput: HTMLInputElement;
+  private readonly savedBadgeEl: HTMLElement;
+  private savedFlashTimeout: number | null = null;
 
   constructor(root: HTMLElement, initial: FlightTuning, callbacks: TuningLabCallbacks) {
     this.root = root;
@@ -295,6 +298,7 @@ export class TuningLab {
     this.drawerEl = this.q<HTMLElement>('.tuning-drawer');
     this.invertYInput = this.q<HTMLInputElement>('[data-toggle="invertY"]');
     this.sFoilInput = this.q<HTMLInputElement>('[data-toggle="sFoilAutoOpen"]');
+    this.savedBadgeEl = this.q<HTMLElement>('.lab-saved-badge');
 
     // Prevent touch/pointer interaction inside drawer from triggering flight stick underneath
     const stopProp = (e: Event): void => {
@@ -302,6 +306,12 @@ export class TuningLab {
     };
     this.drawerEl.addEventListener('pointerdown', stopProp);
     this.drawerEl.addEventListener('touchstart', stopProp, { passive: true });
+
+    // Return to Start Screen button
+    this.q<HTMLButtonElement>('[data-action="return-title"]').addEventListener('click', () => {
+      this.setOpen(false);
+      this.callbacks.onReturnToTitle();
+    });
 
     // Close button
     this.q<HTMLButtonElement>('[data-action="close-lab"]').addEventListener('click', () => {
@@ -458,6 +468,18 @@ export class TuningLab {
 
   private emitChange(): void {
     this.callbacks.onChange(cloneTuning(this.tuning));
+    this.flashSavedBadge();
+  }
+
+  private flashSavedBadge(): void {
+    this.savedBadgeEl.classList.add('is-visible');
+    if (this.savedFlashTimeout !== null) {
+      window.clearTimeout(this.savedFlashTimeout);
+    }
+    this.savedFlashTimeout = window.setTimeout(() => {
+      this.savedBadgeEl.classList.remove('is-visible');
+      this.savedFlashTimeout = null;
+    }, 1150);
   }
 
   private renderState(): void {
@@ -608,15 +630,23 @@ export class TuningLab {
       <aside class="tuning-drawer" aria-label="Flight Feel Tuning Lab" aria-hidden="true">
         <header class="lab-header">
           <div class="lab-title-group">
-            <span class="lab-eyebrow">ROU SUBTLETY OPTIONAL</span>
+            <div class="lab-status-row">
+              <span class="lab-paused-badge">PAUSED</span>
+              <span class="lab-saved-badge">SAVED</span>
+            </div>
             <h2 class="lab-title">FLIGHT FEEL LAB</h2>
           </div>
-          <button type="button" class="lab-close-btn" data-action="close-lab" aria-label="Close Flight Lab">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-              <line x1="18" y1="6" x2="6" y2="18" />
-              <line x1="6" y1="6" x2="18" y2="18" />
-            </svg>
-          </button>
+          <div class="lab-header-actions">
+            <button type="button" class="lab-menu-btn" data-action="return-title">
+              MAIN MENU
+            </button>
+            <button type="button" class="lab-close-btn" data-action="close-lab" aria-label="Close Flight Lab">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
         </header>
 
         <div class="lab-scroll-body">
