@@ -28,7 +28,6 @@ const BOOST_DEPLETED_RECOVER_ENERGY = 14;
 const DRIFT_DRAG_PER_SEC = 0.75;
 const DRIFT_TURN_MULTIPLIER = 2.35;
 const DRIFT_SURGE_DURATION = 0.52;
-const APEX_SLINGSHOT_DURATION = 0.42;
 
 const OCEAN_FLOOR_Y = 14;
 const OCEAN_CUSHION_Y = 25;
@@ -125,13 +124,11 @@ export function createInitialPlayerState(): PlayerState {
     gridTimeActive: false,
     gridTimeRemaining: 0,
 
-    // Maneuvers, Corner Speed & Kinetic Drift-Flip
+    // Maneuvers & Kinetic Drift-Flip
     activeManeuver: 'none',
     maneuverProgress: 0,
     drifting: false,
     driftEnergy: 0,
-    cornerSpeedFactor: 0,
-    isApexTurning: false,
     gForce: 1.0,
     sFoilOpen: 1,
     bankAngle: 0,
@@ -149,7 +146,6 @@ export function createInitialPlayerState(): PlayerState {
     hitConfirmTimer: 0,
     killConfirmTimer: 0,
     threatIncoming: false,
-    banditOnSix: false,
     calloutText: '',
     calloutColor: 'cyan',
     calloutTimer: 0,
@@ -174,10 +170,6 @@ export class FlightController {
   private wasDrifting = false;
   private driftSnapBlend = 0;
   private driftSurgeTimer = 0;
-
-  // Corner Speed apex turn charge & slingshot exit surge state
-  private apexCharge = 0;
-  private apexSlingshotTimer = 0;
 
   // Planetary dive/climb gravity energy bonus
   private gravitySpeedBonus = 0;
@@ -218,8 +210,6 @@ export class FlightController {
     this.wasDrifting = false;
     this.driftSnapBlend = 0;
     this.driftSurgeTimer = 0;
-    this.apexCharge = 0;
-    this.apexSlingshotTimer = 0;
     this.gravitySpeedBonus = 0;
 
     state.position.copy(spawn);
@@ -233,15 +223,12 @@ export class FlightController {
     state.maneuverProgress = 0;
     state.drifting = false;
     state.driftEnergy = 0;
-    state.cornerSpeedFactor = 0;
-    state.isApexTurning = false;
     state.gForce = 1.0;
     state.sFoilOpen = 1;
     state.bankAngle = 0;
     state.altitude = Math.max(0, spawn.y);
     state.lowAltitudeWarning = false;
     state.missileCooldown = 0;
-    state.banditOnSix = false;
   }
 
   public update(
@@ -266,9 +253,6 @@ export class FlightController {
     }
     if (this.driftSurgeTimer > 0) {
       this.driftSurgeTimer = Math.max(0, this.driftSurgeTimer - safeDt);
-    }
-    if (this.apexSlingshotTimer > 0) {
-      this.apexSlingshotTimer = Math.max(0, this.apexSlingshotTimer - safeDt);
     }
 
     // Input shaping: deadzone + exponential precision curve + ultra-snappy smoothing
@@ -378,12 +362,7 @@ export class FlightController {
       (input.brake || input.drift) &&
       !canBoost &&
       state.activeManeuver !== 'loop';
-
-    // Apex Slingshot Exit Surge: punching BST right after carving an apex turn unleashes an instant exit kick
-    if (canBoost && this.apexCharge > 0.32 && !isDrifting) {
-      this.apexSlingshotTimer = APEX_SLINGSHOT_DURATION;
-      this.apexCharge = 0;
-    }
+    const turnMultiplier = isDrifting ? DRIFT_TURN_MULTIPLIER : isBraking ? 1.22 : 1.0;
 
     // Current ship basis vectors before integration
     this.forward.copy(LOCAL_FORWARD).applyQuaternion(state.quaternion).normalize();
@@ -425,13 +404,6 @@ export class FlightController {
       speedResponse = Math.max(speedResponse, 6.8);
     }
 
-    // Apex Slingshot Exit Surge: punchy +18% acceleration kick on boost exit out of a corner-speed turn
-    if (this.apexSlingshotTimer > 0 && !isDrifting && !isBraking) {
-      const slingshotRatio = this.apexSlingshotTimer / APEX_SLINGSHOT_DURATION;
-      targetSpeed += (tuning.boostSpeed - tuning.cruiseSpeed) * 0.16 * slingshotRatio;
-      speedResponse = Math.max(speedResponse, 8.2);
-    }
-
     // Planetary gravity energy: diving accelerates smoothly up to +38%, steep climbs bleed speed
     if (tuning.arena === 'planetary' && !isDrifting) {
       const diveFactor = -this.forward.y; // +1 straight down, -1 straight up
@@ -460,59 +432,6 @@ export class FlightController {
     } else {
       state.speed += (targetSpeed - state.speed) * (1 - Math.exp(-speedResponse * safeDt));
     }
-
-    // Dynamic Corner Speed Turn-Fighting Curve:
-    // Peak razor-tight 1.68x turn rate in the BRK/corner sweet spot, crisp 1.0x at cruise,
-    // smoothly widening to 0.56x heavy-G arc at full afterburner boost.
-    const cornerCenter = tuning.brakeSpeed + (tuning.cruiseSpeed - tuning.brakeSpeed) * 0.44;
-    const cornerHalfWidth = Math.max(8, (tuning.cruiseSpeed - tuning.brakeSpeed) * 0.38);
-    let cornerSpeedFactor = clamp(
-      Math.exp(-Math.pow((state.speed - cornerCenter) / cornerHalfWidth, 2.0)),
-      0,
-      1,
-    );
-    if (isBraking && state.speed <= cornerCenter + 4) {
-      cornerSpeedFactor = Math.max(cornerSpeedFactor, 0.88);
-    }
-
-    const boostRatio = clamp(
-      (state.speed - tuning.cruiseSpeed) / Math.max(1, tuning.boostSpeed - tuning.cruiseSpeed),
-      0,
-      1,
-    );
-    const overspeedPenalty = 1.0 - 0.44 * Math.pow(boostRatio, 0.85);
-    const cruiseCornerBaseline = Math.exp(
-      -Math.pow((tuning.cruiseSpeed - cornerCenter) / cornerHalfWidth, 2.0),
-    );
-    const cornerTurnBlend =
-      state.speed <= tuning.cruiseSpeed
-        ? clamp(
-            (cornerSpeedFactor - cruiseCornerBaseline) / Math.max(0.001, 1 - cruiseCornerBaseline),
-            0,
-            1,
-          )
-        : 0;
-    const speedTurnMult =
-      state.speed <= tuning.cruiseSpeed
-        ? THREE.MathUtils.lerp(1.0, 1.68, cornerTurnBlend)
-        : overspeedPenalty;
-    const turnMultiplier = isDrifting ? DRIFT_TURN_MULTIPLIER : speedTurnMult;
-
-    const smoothedStickMag = Math.hypot(this.smoothedStickX, this.smoothedStickY);
-    const isApexTurning =
-      !isDrifting &&
-      cornerSpeedFactor > 0.56 &&
-      smoothedStickMag > 0.34 &&
-      state.activeManeuver === 'none';
-
-    if (isApexTurning && !canBoost && this.apexSlingshotTimer <= 0) {
-      this.apexCharge = Math.min(1, this.apexCharge + safeDt * 1.45);
-    } else {
-      this.apexCharge = Math.max(0, this.apexCharge - safeDt * 0.65);
-    }
-
-    state.cornerSpeedFactor = cornerSpeedFactor;
-    state.isApexTurning = isApexTurning;
 
     // Normalized throttle: 0 (brake) .. 1.0 (cruise) .. 1.5 (boost)
     if (state.speed <= tuning.cruiseSpeed) {
@@ -659,20 +578,19 @@ export class FlightController {
           this.maneuverCooldown = 0.22;
         }
       } else {
-        // Speed-coupled crisp visual banking roll (+16% extra carve tilt during apex turns)
+        // Speed-coupled crisp visual banking roll
         const speedBankScale = isDrifting
           ? 1.18
           : clamp(state.speed / Math.max(1, tuning.cruiseSpeed), 0.72, 1.25);
-        const apexBankBoost = isApexTurning ? 1.16 : 1.0;
         const targetBank = clamp(
-          -this.smoothedStickX * tuning.bankStrength * speedBankScale * apexBankBoost,
+          -this.smoothedStickX * tuning.bankStrength * speedBankScale,
           -1.45,
           1.45,
         );
         state.bankAngle += (targetBank - state.bankAngle) * (1 - Math.exp(-9.5 * turnDt));
       }
 
-      // Dynamic arcade G-force telemetry (with extra stomach-drop weight in apex turns)
+      // Dynamic arcade G-force telemetry
       const turnRate = Math.hypot(pitchRate, yawRate);
       const longitudinalAccel = (state.speed - this.prevSpeed) / safeDt;
       targetGForce =
@@ -680,7 +598,6 @@ export class FlightController {
         (state.speed * turnRate) / 48 +
         Math.max(0, longitudinalAccel) / 42 +
         (isDrifting ? 0.85 : 0) +
-        (isApexTurning ? 1.45 * cornerSpeedFactor : 0) +
         (state.activeManeuver !== 'none' ? 2.4 * Math.sin(Math.PI * state.maneuverProgress) : 0);
     }
 

@@ -73,8 +73,6 @@ interface PendingSalvoMissile {
   totalCount: number;
 }
 
-type AceManeuver = 'joust' | 'break_turn' | 'scissors' | 'tail_hunt' | 'yo_yo';
-
 interface EnemyEntity {
   id: string;
   name: string;
@@ -93,14 +91,6 @@ interface EnemyEntity {
   isAceDuel: boolean;
   halfHullAnnounced: boolean;
   aiState: 'strafe_cruiser' | 'dogfight' | 'evade' | 'stunned';
-  aceManeuver: AceManeuver;
-  aceManeuverTimer: number;
-  underTailTime: number;
-  breakDir: THREE.Vector3;
-  scissorsPhase: number;
-  yoYoClimbTimer: number;
-  tailHuntLostTime: number;
-  recentRearHits: number;
   stateTimer: number;
   stunnedTimer: number;
   stunSparkTimer: number;
@@ -202,12 +192,6 @@ const DEFLECT_QUIPS = [
   'Returned to sender! I do love rude ballistics.',
   'Textbook shield parry. Shields topped up and pride thoroughly inflated.',
   'Deflected straight back down their throat. Subtlety remains optional.',
-];
-
-const BANDIT_SIX_QUIPS = [
-  'Overshoot! Bandit sliding onto our six — feather BRK to carve inside or hit ROLL!',
-  "They're hunting our tail, pilot. Break hard into corner speed or pull a LOOP!",
-  'Hostile on our six! Feather BRK for an apex reversal or hit ROLL to break their lock!',
 ];
 
 const PLAYER_LASER_SPEED = 460;
@@ -1134,9 +1118,6 @@ export class CombatSystem {
   private ventQuipCooldown = 0;
   private deflectQuipCooldown = 0;
   private shieldQuipCooldown = 0;
-  private banditOnSixRadioCooldown = 0;
-  private wasBanditOnSix = false;
-  private banditOnSixQuipIndex = 0;
   private lowCruiserWarned = false;
   private firstKillAnnounced = false;
   private killQuipIndex = 0;
@@ -1157,12 +1138,6 @@ export class CombatSystem {
   private readonly tmpVecB = new THREE.Vector3();
   private readonly tmpVecC = new THREE.Vector3();
   private readonly tmpVecD = new THREE.Vector3();
-  private readonly tmpPlayerForward = new THREE.Vector3();
-  private readonly tmpToEnemy = new THREE.Vector3();
-  private readonly tmpToPlayer = new THREE.Vector3();
-  private readonly tmpEnemyForward = new THREE.Vector3();
-  private readonly tmpAceTarget = new THREE.Vector3();
-  private readonly tmpAceSide = new THREE.Vector3();
   private readonly tmpHitPos = new THREE.Vector3();
   private readonly tmpHitNormal = new THREE.Vector3();
   private readonly tmpHitSurface = new THREE.Vector3();
@@ -1500,7 +1475,6 @@ export class CombatSystem {
     player.hitConfirmTimer = 0;
     player.killConfirmTimer = 0;
     player.threatIncoming = false;
-    player.banditOnSix = false;
     player.calloutText = '';
     player.calloutColor = 'cyan';
     player.calloutTimer = 0;
@@ -1527,8 +1501,6 @@ export class CombatSystem {
     this.ventQuipCooldown = 0;
     this.deflectQuipCooldown = 0;
     this.shieldQuipCooldown = 0;
-    this.banditOnSixRadioCooldown = 0;
-    this.wasBanditOnSix = false;
     this.lowCruiserWarned = false;
     this.firstKillAnnounced = false;
     this.pendingRadio = null;
@@ -1688,8 +1660,6 @@ export class CombatSystem {
     if (mission.phase !== 'active') {
       this.incomingThreats.length = 0;
       player.threatIncoming = false;
-      player.banditOnSix = false;
-      this.wasBanditOnSix = false;
       this.updateProjectiles(step, realStep, player, tuning, cruiser, mission, false);
       this.updatePickups(step, time, player, mission, false);
       return;
@@ -1843,8 +1813,6 @@ export class CombatSystem {
     this.incomingThreats.length = 0;
     this.announcedThreatIds.clear();
     this.pendingRadio = null;
-    this.banditOnSixRadioCooldown = 0;
-    this.wasBanditOnSix = false;
     this.vfx.clear();
   }
 
@@ -3301,14 +3269,6 @@ export class CombatSystem {
       isAceDuel: true,
       halfHullAnnounced: false,
       aiState: 'dogfight',
-      aceManeuver: 'joust',
-      aceManeuverTimer: 2.2,
-      underTailTime: 0,
-      breakDir: new THREE.Vector3(1, 0.25, 0).normalize(),
-      scissorsPhase: 0,
-      yoYoClimbTimer: 0,
-      tailHuntLostTime: 0,
-      recentRearHits: 0,
       stateTimer: 6.5,
       stunnedTimer: 0,
       stunSparkTimer: 0,
@@ -3403,14 +3363,6 @@ export class CombatSystem {
         isAceDuel: false,
         halfHullAnnounced: false,
         aiState: i === 2 && !isWaveOne ? 'dogfight' : 'strafe_cruiser',
-        aceManeuver: 'joust',
-        aceManeuverTimer: 2.2,
-        underTailTime: 0,
-        breakDir: new THREE.Vector3(1, 0.25, 0).normalize(),
-        scissorsPhase: 0,
-        yoYoClimbTimer: 0,
-        tailHuntLostTime: 0,
-        recentRearHits: 0,
         stateTimer: 4.5 + Math.random() * 4.5,
         stunnedTimer: 0,
         stunSparkTimer: 0,
@@ -3446,8 +3398,6 @@ export class CombatSystem {
   ): void {
     const safeCruiserRadius = Math.max(95, cruiser.boundingRadius + 46);
     const isPlanetary = mission.arena === 'planetary';
-    const playerForward = this.getForwardVector(player.quaternion, this.tmpPlayerForward);
-    let anyBanditOnSix = false;
 
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
@@ -3551,12 +3501,6 @@ export class CombatSystem {
         if (e.stunnedTimer <= 0) {
           e.aiState = 'dogfight';
           e.stateTimer = 4.5;
-          e.aceManeuver = 'joust';
-          e.aceManeuverTimer = 1.6;
-          e.underTailTime = 0;
-          e.recentRearHits = 0;
-          e.tailHuntLostTime = 0;
-          e.yoYoClimbTimer = 0;
         }
         continue;
       }
@@ -3564,381 +3508,109 @@ export class CombatSystem {
       const distToPlayer = e.position.distanceTo(player.position);
       const distToCruiser = e.position.distanceTo(cruiser.position);
 
-      // Real-time 3/9 line & dogfight aspect geometry
-      const toEnemy = this.tmpToEnemy.subVectors(e.position, player.position);
-      if (distToPlayer > 0.001) {
-        toEnemy.divideScalar(distToPlayer);
-      } else {
-        toEnemy.copy(playerForward);
-      }
-      const toPlayer = this.tmpToPlayer.copy(toEnemy).negate();
-      const enemyForward = this.tmpEnemyForward.copy(e.velocity);
-      if (enemyForward.lengthSq() > 0.001) {
-        enemyForward.normalize();
-      } else {
-        this.getForwardVector(e.quaternion, enemyForward);
-      }
-
-      const playerAimAtEnemy = playerForward.dot(toEnemy);
-      const enemyBehindPlayer = playerAimAtEnemy < -0.22;
-      const enemyAimAtPlayer = enemyForward.dot(toPlayer);
-      const playerBehindEnemy = enemyAimAtPlayer < -0.22;
-
-      if (playerBehindEnemy && playerAimAtEnemy > 0.62 && distToPlayer < 360) {
-        e.underTailTime += dt;
-      } else {
-        e.underTailTime = Math.max(0, e.underTailTime - dt * 2.2);
-      }
-      if (e.recentRearHits > 0) {
-        e.recentRearHits = Math.max(0, e.recentRearHits - dt * 0.85);
-      }
-
+      // Evade when heavily painted or locked on
       const beingLocked =
         (player.lockTargetId === e.id && player.lockProgress > 0.72) ||
         e.paintCount >= 2;
-      const beingLockedFromRear =
-        playerBehindEnemy &&
-        ((player.lockTargetId === e.id && player.lockProgress > 0.65) ||
-          e.paintCount >= 2);
+      if (beingLocked && e.aiState !== 'evade' && e.stateTimer < 3.0) {
+        this.enterEvadeState(e, player.position);
+      }
+
+      e.stateTimer -= dt;
+      if (e.stateTimer <= 0) {
+        if (e.isAceDuel) {
+          // 100% Player-Focused Ace Duel AI: aggressive dogfight turns + occasional dramatic evasive breaks
+          if (e.aiState === 'evade') {
+            e.aiState = 'dogfight';
+            e.stateTimer = 6.0 + Math.random() * 3.2;
+          } else {
+            if (distToPlayer < 240 && Math.random() < 0.42) {
+              this.enterEvadeState(e, player.position);
+            } else {
+              e.aiState = 'dogfight';
+              e.stateTimer = 5.5 + Math.random() * 3.0;
+              e.orbitDir = -e.orbitDir;
+            }
+          }
+        } else if (e.aiState === 'evade') {
+          e.aiState = distToPlayer < 360 ? 'dogfight' : 'strafe_cruiser';
+          e.stateTimer = 5.5 + Math.random() * 4.0;
+        } else if (e.aiState === 'strafe_cruiser') {
+          e.aiState = distToPlayer < 310 ? 'dogfight' : 'strafe_cruiser';
+          e.stateTimer = 5.0 + Math.random() * 4.5;
+          e.orbitAngle += e.orbitDir * (1.1 + Math.random() * 1.0);
+        } else {
+          e.aiState = distToPlayer > 420 ? 'strafe_cruiser' : 'dogfight';
+          e.stateTimer = 6.0 + Math.random() * 4.5;
+        }
+      }
 
       // Readable AI pacing tuned for player's 56 cruise speed
       const desiredDir = this.tmpVecA;
       let targetSpeed = 50;
       let turnRate = 1.35;
 
-      if (e.isAceDuel) {
-        // ======================================================================
-        // PREDATOR ACE 5-MANEUVER ENERGY & SCISSORS DOGFIGHT AI
-        // ======================================================================
-        e.aceManeuverTimer -= dt;
-        if (e.yoYoClimbTimer > 0) {
-          e.yoYoClimbTimer = Math.max(0, e.yoYoClimbTimer - dt);
-        }
-
-        // 1. High-priority reactive transitions
-        if (
-          e.aceManeuver !== 'tail_hunt' &&
-          enemyBehindPlayer &&
-          distToPlayer < 380 &&
-          (e.aceManeuver !== 'yo_yo' || e.yoYoClimbTimer <= 0.35)
-        ) {
-          // Player overshot past our 3/9 line — snap immediately onto their 6!
-          this.enterAceManeuver(e, 'tail_hunt', playerForward, isPlanetary);
-        } else if (
-          e.aceManeuver !== 'break_turn' &&
-          e.aceManeuver !== 'scissors' &&
-          (e.underTailTime > 0.72 ||
-            beingLockedFromRear ||
-            (playerBehindEnemy && e.recentRearHits >= 2.2))
-        ) {
-          // Player is glued to our 6 or locking from behind — pull high-G corner-speed break!
-          this.enterAceManeuver(e, 'break_turn', playerForward, isPlanetary);
-        } else if (e.aceManeuver === 'joust') {
-          if (distToPlayer < 110) {
-            // Merge passed — snap directly into defensive break or high yo-yo instead of passive run-out
-            this.enterAceManeuver(
-              e,
-              Math.random() < 0.62 ? 'break_turn' : 'yo_yo',
-              playerForward,
-              isPlanetary,
-            );
-          } else if (e.aceManeuverTimer <= 0) {
-            this.enterAceManeuver(
-              e,
-              distToPlayer > 310 ? 'yo_yo' : 'break_turn',
-              playerForward,
-              isPlanetary,
-            );
-          }
-        } else if (e.aceManeuver === 'break_turn') {
-          if (e.aceManeuverTimer <= 0) {
-            if (playerBehindEnemy && distToPlayer < 360) {
-              // Player carved inside and stayed on our six — escalate to rolling scissors!
-              this.enterAceManeuver(e, 'scissors', playerForward, isPlanetary);
-            } else if (distToPlayer > 310 || Math.random() < 0.58) {
-              this.enterAceManeuver(e, 'yo_yo', playerForward, isPlanetary);
-            } else {
-              this.enterAceManeuver(e, 'joust', playerForward, isPlanetary);
-            }
-          }
-        } else if (e.aceManeuver === 'scissors') {
-          if (e.aceManeuverTimer <= 0) {
-            if (distToPlayer > 290 || playerBehindEnemy) {
-              this.enterAceManeuver(e, 'yo_yo', playerForward, isPlanetary);
-            } else {
-              this.enterAceManeuver(e, 'joust', playerForward, isPlanetary);
-            }
-          }
-        } else if (e.aceManeuver === 'tail_hunt') {
-          if (!enemyBehindPlayer) {
-            e.tailHuntLostTime += dt;
-          } else {
-            e.tailHuntLostTime = Math.max(0, e.tailHuntLostTime - dt * 1.5);
-          }
-          // Reward player ROLL / LOOP defensive maneuvers for shaking the predator
-          if (player.activeManeuver === 'loop' && distToPlayer < 240) {
-            e.tailHuntLostTime += dt * 1.45;
-          } else if (
-            player.activeManeuver === 'roll_left' ||
-            player.activeManeuver === 'roll_right'
-          ) {
-            e.tailHuntLostTime += dt * 0.75;
-          }
-
-          if (
-            e.tailHuntLostTime > 1.2 ||
-            distToPlayer > 420 ||
-            (e.aceManeuverTimer <= 0 && !enemyBehindPlayer)
-          ) {
-            this.enterAceManeuver(
-              e,
-              distToPlayer > 175 ? 'yo_yo' : 'break_turn',
-              playerForward,
-              isPlanetary,
-            );
-          }
-        } else if (e.aceManeuver === 'yo_yo') {
-          if (isPlanetary && e.position.y > 276 && e.yoYoClimbTimer > 0) {
-            e.yoYoClimbTimer = 0;
-          }
-          if (e.aceManeuverTimer <= 0) {
-            this.enterAceManeuver(
-              e,
-              enemyBehindPlayer && distToPlayer < 380 ? 'tail_hunt' : 'joust',
-              playerForward,
-              isPlanetary,
-            );
-          }
-        }
-
-        // Lateral axis perpendicular to player's heading
-        const aceSide = this.tmpAceSide.crossVectors(playerForward, this.worldUp);
-        if (aceSide.lengthSq() < 0.001) {
-          aceSide.set(1, 0, 0);
+      if (e.aiState === 'strafe_cruiser' && !e.isAceDuel) {
+        e.orbitAngle += e.orbitDir * dt * 0.27;
+        const swoopRadius = safeCruiserRadius + 62 + Math.sin(time * 0.45 + i * 2.1) * 52;
+        const targetY = isPlanetary
+          ? THREE.MathUtils.clamp(
+              cruiser.position.y + e.altitudeOffset + Math.sin(time * 0.7 + i) * 28,
+              64,
+              305,
+            )
+          : cruiser.position.y + e.altitudeOffset + Math.sin(time * 0.7 + i) * 30;
+        this.tmpVecB.set(
+          cruiser.position.x + Math.cos(e.orbitAngle) * swoopRadius,
+          targetY,
+          cruiser.position.z + Math.sin(e.orbitAngle) * swoopRadius,
+        );
+        desiredDir.subVectors(this.tmpVecB, e.position).normalize();
+        targetSpeed = 48 + Math.sin(time * 0.65 + i) * 5;
+        turnRate = 1.28;
+      } else if (e.aiState === 'dogfight') {
+        const breakDist = e.isAceDuel ? 88 : 82;
+        if (distToPlayer < breakDist) {
+          // Dramatic swooping break-off past the player
+          this.tmpVecB
+            .subVectors(e.position, player.position)
+            .normalize()
+            .addScaledVector(this.worldUp, (e.isAceDuel ? 0.42 : 0.3) * e.orbitDir);
+          desiredDir.copy(this.tmpVecB).normalize();
+          targetSpeed = e.isAceDuel ? 66 : 58;
+          turnRate = e.isAceDuel ? 1.95 : 1.65;
         } else {
-          aceSide.normalize();
-        }
-
-        // 2. Execute steering & energy profile for active Predator maneuver
-        if (e.aceManeuver === 'joust') {
-          e.aiState = 'dogfight';
-          this.tmpAceTarget
+          const flankRadius = e.isAceDuel ? 52 : 38;
+          const flankX = Math.cos(time * 0.85 + i * 2.3) * flankRadius * e.orbitDir;
+          const flankY = Math.sin(time * 0.95 + i * 1.7) * (e.isAceDuel ? 30 : 22);
+          this.tmpVecB
             .copy(player.position)
-            .addScaledVector(player.velocity, 0.45)
-            .addScaledVector(aceSide, 26 * e.orbitDir)
-            .addScaledVector(this.worldUp, (isPlanetary ? 10 : 14) * e.orbitDir);
+            .addScaledVector(player.velocity, e.isAceDuel ? 0.5 : 0.4);
+          this.tmpVecB.x += flankX;
+          this.tmpVecB.y += flankY;
           if (isPlanetary) {
-            this.tmpAceTarget.y = THREE.MathUtils.clamp(this.tmpAceTarget.y, 65, 310);
+            this.tmpVecB.y = THREE.MathUtils.clamp(this.tmpVecB.y, 58, 315);
           }
-          desiredDir.subVectors(this.tmpAceTarget, e.position).normalize();
-          targetSpeed = 64;
-          turnRate = 2.0;
-        } else if (e.aceManeuver === 'break_turn') {
-          e.aiState = 'evade';
-          // Sustain a continuous high-G carving arc so unbraked attackers overshoot cleanly
-          e.breakDir.applyAxisAngle(this.worldUp, e.orbitDir * dt * 1.15);
-          if (isPlanetary) {
-            if (e.position.y < 90 && e.breakDir.y < 0.18) {
-              e.breakDir.y = THREE.MathUtils.lerp(e.breakDir.y, 0.34, Math.min(1, dt * 3));
-            } else if (e.position.y > 270 && e.breakDir.y > -0.18) {
-              e.breakDir.y = THREE.MathUtils.lerp(e.breakDir.y, -0.34, Math.min(1, dt * 3));
-            }
-          }
-          e.breakDir.normalize();
-          desiredDir.copy(e.breakDir);
-          targetSpeed = 45 + Math.sin(time * 2.4 + i) * 3; // 42–48 corner speed!
-          turnRate = 2.65;
-        } else if (e.aceManeuver === 'scissors') {
-          e.aiState = 'evade';
-          e.scissorsPhase += dt * 2.6;
-          const latOsc = Math.sin(e.scissorsPhase) * 0.72 * e.orbitDir;
-          let vertOsc = Math.cos(e.scissorsPhase * 1.15) * 0.42;
-          if (isPlanetary) {
-            if (e.position.y < 92) vertOsc = Math.abs(vertOsc) + 0.16;
-            else if (e.position.y > 272) vertOsc = -Math.abs(vertOsc) - 0.16;
-          }
-          desiredDir
-            .copy(playerForward)
-            .multiplyScalar(0.55)
-            .addScaledVector(aceSide, latOsc)
-            .addScaledVector(this.worldUp, vertOsc)
-            .normalize();
-          targetSpeed = 53 + Math.cos(e.scissorsPhase * 2.0) * 11; // Modulates 42..64!
-          turnRate = 2.45;
-        } else if (e.aceManeuver === 'tail_hunt') {
-          e.aiState = 'dogfight';
-          const saddleDist = distToPlayer > 115 ? 95 : Math.max(42, distToPlayer * 0.52);
-          const weaveX = Math.sin(time * 2.1 + i * 1.7) * 12;
-          const weaveY = Math.cos(time * 1.6 + i * 1.1) * 8;
-          this.tmpAceTarget
-            .copy(player.position)
-            .addScaledVector(playerForward, -saddleDist)
-            .addScaledVector(aceSide, weaveX)
-            .addScaledVector(this.worldUp, weaveY);
-          if (isPlanetary) {
-            this.tmpAceTarget.y = THREE.MathUtils.clamp(this.tmpAceTarget.y, 65, 310);
-          }
-          desiredDir.subVectors(this.tmpAceTarget, e.position).normalize();
-          targetSpeed = THREE.MathUtils.clamp(
-            player.speed + (distToPlayer - 140) * 0.35,
-            42,
-            92,
-          );
-          turnRate = 2.55;
-        } else {
-          // 'yo_yo': High Yo-Yo vertical energy climb (1.6s) -> diving curve onto player's flank
-          e.aiState = 'dogfight';
-          if (e.yoYoClimbTimer > 0) {
-            this.tmpAceTarget
-              .set(toPlayer.x, 0, toPlayer.z)
-              .addScaledVector(aceSide, 0.34 * e.orbitDir);
-            if (this.tmpAceTarget.lengthSq() < 0.001) {
-              this.tmpAceTarget.copy(aceSide).multiplyScalar(e.orbitDir);
-            } else {
-              this.tmpAceTarget.normalize();
-            }
-            // Pitch up ~38° (within 32°–45° high yo-yo climb envelope)
-            desiredDir
-              .copy(this.tmpAceTarget)
-              .multiplyScalar(0.79)
-              .addScaledVector(this.worldUp, 0.61)
-              .normalize();
-            targetSpeed = 66;
-            turnRate = 2.05;
-          } else {
-            this.tmpAceTarget
-              .copy(player.position)
-              .addScaledVector(playerForward, -48)
-              .addScaledVector(aceSide, 42 * e.orbitDir);
-            if (isPlanetary) {
-              this.tmpAceTarget.y = THREE.MathUtils.clamp(this.tmpAceTarget.y, 65, 310);
-            }
-            desiredDir.subVectors(this.tmpAceTarget, e.position).normalize();
-            targetSpeed = 72;
-            turnRate = 2.15;
-          }
-        }
-      } else {
-        // ======================================================================
-        // NORMAL RAIDER AI (+ Defensive Break & Opportunistic Tail-Chase)
-        // ======================================================================
-        if (
-          ((beingLocked && e.stateTimer < 3.0) || e.underTailTime > 1.35) &&
-          e.aiState !== 'evade'
-        ) {
-          this.enterEvadeState(e, player.position);
-        }
-
-        e.stateTimer -= dt;
-        if (e.stateTimer <= 0) {
-          if (e.aiState === 'evade') {
-            e.aiState = distToPlayer < 360 ? 'dogfight' : 'strafe_cruiser';
-            e.stateTimer = 5.5 + Math.random() * 4.0;
-          } else if (e.aiState === 'strafe_cruiser') {
-            e.aiState = distToPlayer < 310 ? 'dogfight' : 'strafe_cruiser';
-            e.stateTimer = 5.0 + Math.random() * 4.5;
-            e.orbitAngle += e.orbitDir * (1.1 + Math.random() * 1.0);
-          } else {
-            e.aiState = distToPlayer > 420 ? 'strafe_cruiser' : 'dogfight';
-            e.stateTimer = 6.0 + Math.random() * 4.5;
-          }
-        }
-
-        if (e.aiState === 'strafe_cruiser') {
-          e.aceManeuver = 'joust';
-          e.orbitAngle += e.orbitDir * dt * 0.27;
-          const swoopRadius = safeCruiserRadius + 62 + Math.sin(time * 0.45 + i * 2.1) * 52;
-          const targetY = isPlanetary
-            ? THREE.MathUtils.clamp(
-                cruiser.position.y + e.altitudeOffset + Math.sin(time * 0.7 + i) * 28,
-                64,
-                305,
-              )
-            : cruiser.position.y + e.altitudeOffset + Math.sin(time * 0.7 + i) * 30;
-          this.tmpVecB.set(
-            cruiser.position.x + Math.cos(e.orbitAngle) * swoopRadius,
-            targetY,
-            cruiser.position.z + Math.sin(e.orbitAngle) * swoopRadius,
-          );
           desiredDir.subVectors(this.tmpVecB, e.position).normalize();
-          targetSpeed = 48 + Math.sin(time * 0.65 + i) * 5;
-          turnRate = 1.28;
-        } else if (e.aiState === 'dogfight') {
-          if (enemyBehindPlayer && distToPlayer < 320 && distToPlayer > 75) {
-            // Opportunistic raider tail-chase when player overshoots past them
-            e.aceManeuver = 'tail_hunt';
-            const raiderSide = this.tmpAceSide.crossVectors(playerForward, this.worldUp);
-            if (raiderSide.lengthSq() < 0.001) raiderSide.set(1, 0, 0);
-            else raiderSide.normalize();
-            const saddle = distToPlayer > 115 ? 88 : Math.max(48, distToPlayer * 0.55);
-            this.tmpVecB
-              .copy(player.position)
-              .addScaledVector(playerForward, -saddle)
-              .addScaledVector(raiderSide, Math.sin(time * 1.4 + i * 2.1) * 16)
-              .addScaledVector(this.worldUp, Math.cos(time * 1.2 + i) * 10);
-            if (isPlanetary) {
-              this.tmpVecB.y = THREE.MathUtils.clamp(this.tmpVecB.y, 58, 315);
-            }
-            desiredDir.subVectors(this.tmpVecB, e.position).normalize();
-            targetSpeed = THREE.MathUtils.clamp(
-              player.speed + (distToPlayer - 150) * 0.25,
-              42,
-              72,
-            );
-            turnRate = 1.85;
-          } else if (distToPlayer < 82) {
-            e.aceManeuver = 'joust';
-            // Dramatic swooping break-off past the player
-            this.tmpVecB
-              .subVectors(e.position, player.position)
-              .normalize()
-              .addScaledVector(this.worldUp, 0.3 * e.orbitDir);
-            desiredDir.copy(this.tmpVecB).normalize();
-            targetSpeed = 58;
-            turnRate = 1.65;
+          if (e.isAceDuel) {
+            targetSpeed = distToPlayer > 320 ? 72 : 58;
+            turnRate = 1.75;
           } else {
-            e.aceManeuver = 'joust';
-            const flankRadius = 38;
-            const flankX = Math.cos(time * 0.85 + i * 2.3) * flankRadius * e.orbitDir;
-            const flankY = Math.sin(time * 0.95 + i * 1.7) * 22;
-            this.tmpVecB
-              .copy(player.position)
-              .addScaledVector(player.velocity, 0.4);
-            this.tmpVecB.x += flankX;
-            this.tmpVecB.y += flankY;
-            if (isPlanetary) {
-              this.tmpVecB.y = THREE.MathUtils.clamp(this.tmpVecB.y, 58, 315);
-            }
-            desiredDir.subVectors(this.tmpVecB, e.position).normalize();
             targetSpeed = distToPlayer > 250 ? 58 : 50;
             turnRate = 1.5;
           }
-        } else {
-          e.aceManeuver = 'break_turn';
-          // Readable corkscrew evasive break
-          const cork = Math.sin(time * 4.2 + i * 1.9);
-          const corkY = Math.cos(time * 3.6 + i * 1.3);
-          desiredDir
-            .copy(e.evadeDir)
-            .addScaledVector(this.worldUp, corkY * 0.42);
-          desiredDir.x += cork * 0.38;
-          desiredDir.normalize();
-          targetSpeed = 72;
-          turnRate = 2.05;
         }
-      }
-
-      // Detect Bandit On Six (hostile actively hunting inside player's rear 6 o'clock cone)
-      const isHuntingPlayerSix =
-        enemyBehindPlayer &&
-        enemyAimAtPlayer > 0.48 &&
-        distToPlayer < 380 &&
-        e.aiState !== 'stunned';
-      if (
-        isHuntingPlayerSix &&
-        (e.isAceDuel || e.aceManeuver === 'tail_hunt' || (e.aiState === 'dogfight' && distToPlayer < 320))
-      ) {
-        anyBanditOnSix = true;
+      } else {
+        // Readable corkscrew evasive break
+        const cork = Math.sin(time * 4.2 + i * 1.9);
+        const corkY = Math.cos(time * 3.6 + i * 1.3);
+        desiredDir
+          .copy(e.evadeDir)
+          .addScaledVector(this.worldUp, corkY * 0.42);
+        desiredDir.x += cork * 0.38;
+        desiredDir.normalize();
+        targetSpeed = e.isAceDuel ? 76 : 72;
+        turnRate = e.isAceDuel ? 2.15 : 2.05;
       }
 
       // Smooth repulsion from Star Cruiser hull
@@ -4032,23 +3704,6 @@ export class CombatSystem {
       // Enemy Weapons Fire (readable laser bursts + telegraphed Crimson Plasma Torpedoes)
       this.updateEnemyFiring(dt, e, player, cruiser, mission, currentDir);
     }
-
-    // Ship Mind Bandit On Six warning state, haptic tick & Culture-Mind radio callout
-    player.banditOnSix = anyBanditOnSix;
-    if (anyBanditOnSix && !this.wasBanditOnSix) {
-      this.onHaptic?.('lockTick');
-      if (this.banditOnSixRadioCooldown <= 0 && mission.radioTimer <= 0.65) {
-        const line =
-          BANDIT_SIX_QUIPS[this.banditOnSixQuipIndex % BANDIT_SIX_QUIPS.length];
-        this.banditOnSixQuipIndex += 1;
-        this.setRadio(mission, SPEAKER_MIND, line, 4.2);
-        this.banditOnSixRadioCooldown = 11.0;
-      }
-    }
-    this.wasBanditOnSix = anyBanditOnSix;
-    if (this.banditOnSixRadioCooldown > 0) {
-      this.banditOnSixRadioCooldown = Math.max(0, this.banditOnSixRadioCooldown - dt);
-    }
   }
 
   private updateEnemyFiring(
@@ -4131,18 +3786,14 @@ export class CombatSystem {
 
     if (dist < maxRange && dist > 35) {
       const alignment = toTarget.dot(enemyForward) / dist;
-      const isTailHuntingAce = enemy.isAceDuel && enemy.aceManeuver === 'tail_hunt';
-      const minLaserAlign = isTailHuntingAce ? 0.76 : enemy.isAceDuel ? 0.8 : 0.85;
-      if (alignment > minLaserAlign) {
+      if (alignment > (enemy.isAceDuel ? 0.8 : 0.85)) {
         enemy.burstRemaining = aimAtPlayer ? 3 : 4;
         enemy.burstTimer = 0;
-        enemy.fireCooldown = isTailHuntingAce
-          ? 1.5 + Math.random() * 0.6
-          : enemy.isAceDuel
-            ? 2.0 + Math.random() * 1.1
-            : aimAtPlayer
-              ? 2.3 + Math.random() * 1.4
-              : 2.7 + Math.random() * 1.8;
+        enemy.fireCooldown = enemy.isAceDuel
+          ? 2.0 + Math.random() * 1.1
+          : aimAtPlayer
+            ? 2.3 + Math.random() * 1.4
+            : 2.7 + Math.random() * 1.8;
       }
     }
   }
@@ -5100,38 +4751,9 @@ export class CombatSystem {
       );
     }
 
-    // Provoke non-stunned Ace / raider to break hard or engage when hit by player
+    // Provoke non-stunned raider to turn & fight or juke when hit by player
     if (fromPlayer && enemy.alive && enemy.hp > 0 && enemy.stunnedTimer <= 0) {
-      const toPlayer = this.tmpToPlayer.subVectors(player.position, enemy.position);
-      if (toPlayer.lengthSq() > 0.001) {
-        toPlayer.normalize();
-      }
-      const enemyFwd = this.tmpEnemyForward.copy(enemy.velocity);
-      if (enemyFwd.lengthSq() > 0.001) {
-        enemyFwd.normalize();
-      } else {
-        this.getForwardVector(enemy.quaternion, enemyFwd);
-      }
-      const hitFromRear = enemyFwd.dot(toPlayer) < -0.15;
-      if (hitFromRear) {
-        enemy.recentRearHits += amount >= 25 ? 1.8 : 1.0;
-      }
-
-      if (enemy.isAceDuel) {
-        if (
-          enemy.aceManeuver !== 'break_turn' &&
-          enemy.aceManeuver !== 'scissors' &&
-          (enemy.recentRearHits >= 2.2 || (shieldJustBroke && hitFromRear))
-        ) {
-          const playerFwd = this.getForwardVector(player.quaternion, this.tmpPlayerForward);
-          this.enterAceManeuver(
-            enemy,
-            'break_turn',
-            playerFwd,
-            mission.arena === 'planetary',
-          );
-        }
-      } else if (enemy.shield <= 0 && enemy.aiState !== 'evade' && Math.random() < 0.3) {
+      if (enemy.shield <= 0 && enemy.aiState !== 'evade' && Math.random() < 0.3) {
         this.enterEvadeState(enemy, player.position);
       } else if (enemy.aiState === 'strafe_cruiser') {
         enemy.aiState = 'dogfight';
@@ -5514,60 +5136,6 @@ export class CombatSystem {
     }
   }
 
-  private enterAceManeuver(
-    enemy: EnemyEntity,
-    maneuver: AceManeuver,
-    playerForward: THREE.Vector3,
-    isPlanetary: boolean,
-  ): void {
-    enemy.aceManeuver = maneuver;
-    enemy.recentRearHits = 0;
-
-    if (maneuver === 'joust') {
-      enemy.aiState = 'dogfight';
-      enemy.aceManeuverTimer = 2.2 + Math.random() * 0.9;
-      enemy.orbitDir = Math.random() < 0.5 ? 1 : -1;
-    } else if (maneuver === 'break_turn') {
-      enemy.aiState = 'evade';
-      enemy.aceManeuverTimer = 2.0 + Math.random() * 0.8;
-      enemy.orbitDir = -enemy.orbitDir || 1;
-      const side = this.tmpAceSide.crossVectors(playerForward, this.worldUp);
-      if (side.lengthSq() < 0.001) {
-        side.set(1, 0, 0);
-      } else {
-        side.normalize();
-      }
-      let pitchBias = Math.random() < 0.5 ? 0.34 : -0.26;
-      if (isPlanetary) {
-        if (enemy.position.y < 115) pitchBias = 0.38;
-        else if (enemy.position.y > 255) pitchBias = -0.38;
-      }
-      // Razor-sharp perpendicular high-G break cutting across the player's flight path
-      enemy.breakDir
-        .copy(side)
-        .multiplyScalar(0.92 * enemy.orbitDir)
-        .addScaledVector(this.worldUp, pitchBias)
-        .addScaledVector(playerForward, -0.24)
-        .normalize();
-      enemy.evadeDir.copy(enemy.breakDir);
-    } else if (maneuver === 'scissors') {
-      enemy.aiState = 'evade';
-      enemy.aceManeuverTimer = 3.2 + Math.random() * 1.3;
-      enemy.scissorsPhase = 0;
-    } else if (maneuver === 'tail_hunt') {
-      enemy.aiState = 'dogfight';
-      enemy.aceManeuverTimer = 4.6 + Math.random() * 1.8;
-      enemy.tailHuntLostTime = 0;
-      enemy.fireCooldown = Math.min(enemy.fireCooldown, 0.85);
-    } else {
-      // 'yo_yo'
-      enemy.aiState = 'dogfight';
-      enemy.aceManeuverTimer = 3.4 + Math.random() * 0.9;
-      enemy.yoYoClimbTimer = 1.6;
-      enemy.orbitDir = -enemy.orbitDir || 1;
-    }
-  }
-
   private enterEvadeState(enemy: EnemyEntity, threatPos: THREE.Vector3): void {
     enemy.aiState = 'evade';
     enemy.stateTimer = 2.0 + Math.random() * 1.3;
@@ -5581,12 +5149,6 @@ export class CombatSystem {
       .addScaledVector(away, 0.45)
       .addScaledVector(this.worldUp, (Math.random() - 0.5) * 0.45)
       .normalize();
-    if (enemy.isAceDuel) {
-      enemy.aceManeuver = 'break_turn';
-      enemy.aceManeuverTimer = 2.0 + Math.random() * 0.8;
-      enemy.breakDir.copy(enemy.evadeDir);
-      enemy.recentRearHits = 0;
-    }
   }
 
   private triggerCallout(
