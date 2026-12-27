@@ -5,12 +5,13 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 
 import './style.css';
-import type { FlightTuning, GameMode, MissionState } from './types';
-import { createDefaultTuning } from './config/tuning';
+import type { ArenaBiome, FlightTuning, GameMode, MissionState } from './types';
+import { createDefaultTuning, DEFAULT_MECHANICS } from './config/tuning';
 import { createSpaceEnvMap } from './ships/textures';
 import { createValkyrie } from './ships/valkyrie';
 import { createStarCruiser } from './ships/cruiser';
 import { createOrbitalArena } from './world/orbitalArena';
+import { createPlanetaryArena } from './world/planetaryArena';
 import { createInitialPlayerState, FlightController } from './flight/flightController';
 import { StomachDropCameraRig } from './flight/cameraRig';
 import { InputManager } from './input/inputManager';
@@ -20,7 +21,10 @@ import { CombatSystem } from './combat/combatSystem';
 import { TacticalHUD } from './ui/hud';
 import { TuningLab } from './ui/tuningLab';
 
-const TUNING_STORAGE_KEY = 'wing_valkyrie_tuning_v1';
+const TUNING_STORAGE_KEY = 'wing_valkyrie_tuning_v2';
+
+const ORBITAL_CRUISER_POS = new THREE.Vector3(0, -35, -460);
+const PLANETARY_CRUISER_POS = new THREE.Vector3(0, 260, -520);
 
 function loadSavedTuning(): FlightTuning {
   const defaults = createDefaultTuning();
@@ -28,7 +32,14 @@ function loadSavedTuning(): FlightTuning {
     const raw = window.localStorage.getItem(TUNING_STORAGE_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<FlightTuning>;
-    return { ...defaults, ...parsed };
+    return {
+      ...defaults,
+      ...parsed,
+      mechanics: {
+        ...DEFAULT_MECHANICS,
+        ...(parsed.mechanics ?? {}),
+      },
+    };
   } catch {
     return defaults;
   }
@@ -42,11 +53,18 @@ function saveTuning(tuning: FlightTuning): void {
   }
 }
 
-function createInitialMissionState(cruiserPosition: THREE.Vector3): MissionState {
+function createInitialMissionState(
+  cruiserPosition: THREE.Vector3,
+  arena: ArenaBiome
+): MissionState {
   return {
     mode: 'mission1',
+    arena,
     phase: 'title',
-    missionTitle: 'MISSION 01 // ORBITAL INTERCEPT',
+    missionTitle:
+      arena === 'planetary'
+        ? 'MISSION 01 // AEGIS CANYON INTERCEPT'
+        : 'MISSION 01 // ORBITAL INTERCEPT',
     objectiveText: 'Defend GSV Reasonable Force from 3 incoming raiders',
     cruiserPosition: cruiserPosition.clone(),
     cruiserHull: 100,
@@ -58,7 +76,8 @@ function createInitialMissionState(cruiserPosition: THREE.Vector3): MissionState
     score: 0,
     kills: 0,
     radioSpeaker: 'ROU SUBTLETY OPTIONAL // MIND',
-    radioMessage: 'S-foils calibrated. Three hostiles harassing GSV Reasonable Force—shall we ruin their afternoon?',
+    radioMessage:
+      'S-foils calibrated. Three hostiles harassing GSV Reasonable Force—shall we ruin their afternoon?',
     radioTimer: 0,
     outOfBoundsWarning: false,
   };
@@ -83,7 +102,7 @@ function bootstrap(): void {
     stencil: false,
   });
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.14;
+  renderer.toneMappingExposure = 1.12;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.shadowMap.enabled = false;
 
@@ -106,7 +125,7 @@ function bootstrap(): void {
   const bloomPass = new UnrealBloomPass(
     new THREE.Vector2(window.innerWidth, window.innerHeight),
     0.34,
-    0.42,
+    0.40,
     0.92
   );
   const outputPass = new OutputPass();
@@ -114,8 +133,11 @@ function bootstrap(): void {
   composer.addPass(bloomPass);
   composer.addPass(outputPass);
 
-  // World, ships, and core systems
-  const arena = createOrbitalArena(scene);
+  // Dual Biome Worlds (Orbital Space + Low-Altitude Planetary Canyon Skim)
+  const orbitalArena = createOrbitalArena(scene);
+  const planetaryArena = createPlanetaryArena();
+  scene.add(planetaryArena.group);
+
   const valkyrie = createValkyrie(envMap);
   scene.add(valkyrie.group);
 
@@ -131,16 +153,41 @@ function bootstrap(): void {
   const inputManager = new InputManager();
 
   const player = createInitialPlayerState();
-  const mission = createInitialMissionState(cruiser.position);
+  const mission = createInitialMissionState(cruiser.position, tuning.arena);
 
   const combat = new CombatSystem(scene, envMap, vfx, audio, (shake) => {
     cameraRig.addShake(shake);
   });
 
-  // Apply initial Valkyrie transform
-  valkyrie.group.position.copy(player.position);
-  valkyrie.group.quaternion.copy(player.quaternion);
-  cameraRig.reset(player, tuning);
+  function applyArenaBiome(arena: ArenaBiome, resetFlight: boolean): void {
+    tuning = { ...tuning, arena };
+    mission.arena = arena;
+    mission.missionTitle =
+      arena === 'planetary'
+        ? 'MISSION 01 // AEGIS CANYON INTERCEPT'
+        : 'MISSION 01 // ORBITAL INTERCEPT';
+
+    const isPlanetary = arena === 'planetary';
+    orbitalArena.group.visible = !isPlanetary;
+    planetaryArena.group.visible = isPlanetary;
+    scene.background = new THREE.Color(isPlanetary ? 0x2c689c : 0x02040b);
+
+    const targetCruiserPos = isPlanetary ? PLANETARY_CRUISER_POS : ORBITAL_CRUISER_POS;
+    cruiser.position.copy(targetCruiserPos);
+    cruiser.group.position.copy(targetCruiserPos);
+    mission.cruiserPosition.copy(targetCruiserPos);
+
+    if (resetFlight) {
+      flightController.reset(player, arena);
+      valkyrie.group.position.copy(player.position);
+      valkyrie.group.quaternion.copy(player.quaternion);
+      cameraRig.reset(player, tuning);
+    }
+
+    hud.setSelectedArena(arena);
+    tuningLab.sync(tuning);
+    saveTuning(tuning);
+  }
 
   // Unlock audio on first interaction anywhere
   const unlockOnce = () => {
@@ -149,12 +196,10 @@ function bootstrap(): void {
   window.addEventListener('pointerdown', unlockOnce, { passive: true });
   window.addEventListener('keydown', unlockOnce, { passive: true });
 
-  const startSession = (mode: GameMode) => {
+  const startSession = (mode: GameMode, arena?: ArenaBiome) => {
     audio.unlock();
-    flightController.reset(player);
-    valkyrie.group.position.copy(player.position);
-    valkyrie.group.quaternion.copy(player.quaternion);
-    cameraRig.reset(player, tuning);
+    const targetArena = arena ?? tuning.arena;
+    applyArenaBiome(targetArena, true);
     combat.startMission(mode, mission, player);
     hud.showTitle(false);
     tuningLab.setOpen(false);
@@ -162,15 +207,15 @@ function bootstrap(): void {
   };
 
   const hud = new TacticalHUD(hudRoot, {
-    onStartMission: (mode) => startSession(mode),
-    onRestart: () => startSession(mission.mode),
+    onStartMission: (mode, arena) => startSession(mode, arena),
+    onRestart: () => startSession(mission.mode, tuning.arena),
     onNextWave: () => {
       audio.unlock();
       if (mission.phase === 'victory') {
         mission.phase = 'active';
         combat.spawnNextWave(mission);
       } else {
-        startSession(mission.mode);
+        startSession(mission.mode, tuning.arena);
       }
     },
     onToggleTuning: () => {
@@ -191,18 +236,33 @@ function bootstrap(): void {
 
   const tuningLab = new TuningLab(tuningRoot, tuning, {
     onChange: (nextTuning) => {
+      const arenaChanged = nextTuning.arena !== tuning.arena;
       tuning = nextTuning;
       audio.setEnabled(tuning.audioEnabled);
       hud.setAudioMuted(!tuning.audioEnabled);
       applyGraphicsQuality();
       saveTuning(tuning);
+      if (arenaChanged) {
+        if (mission.phase === 'active') {
+          startSession(mission.mode, tuning.arena);
+        } else {
+          applyArenaBiome(tuning.arena, true);
+        }
+      }
     },
     onSwitchMode: (mode) => {
-      startSession(mode);
+      startSession(mode, tuning.arena);
+    },
+    onSwitchArena: (arena) => {
+      if (mission.phase === 'active') {
+        startSession(mission.mode, arena);
+      } else {
+        applyArenaBiome(arena, true);
+      }
     },
     onRespawnWave: () => {
       if (mission.phase === 'title') {
-        startSession(mission.mode);
+        startSession(mission.mode, tuning.arena);
       } else {
         mission.phase = 'active';
         combat.spawnNextWave(mission);
@@ -213,6 +273,9 @@ function bootstrap(): void {
       inputManager.setTuningOpen(false);
     },
   });
+
+  // Apply initial biome, Valkyrie transform, and camera rig
+  applyArenaBiome(tuning.arena, true);
 
   function applyGraphicsQuality(): void {
     const nativeDpr = window.devicePixelRatio || 1;
@@ -255,87 +318,141 @@ function bootstrap(): void {
 
   const tempVel = new THREE.Vector3();
 
+  function updateActiveArena(
+    dt: number,
+    playerPos: THREE.Vector3,
+    playerVel: THREE.Vector3,
+    boostFactor: number,
+    time: number
+  ): void {
+    if (tuning.arena === 'planetary') {
+      planetaryArena.update(dt, playerPos, playerVel, boostFactor, time);
+    } else {
+      orbitalArena.update(dt, playerPos, playerVel, boostFactor, time);
+    }
+  }
+
   function frame(now: number): void {
     requestAnimationFrame(frame);
 
-    const dt = Math.min((now - lastTime) / 1000, 0.05);
+    const realDt = Math.min((now - lastTime) / 1000, 0.05);
     lastTime = now;
-    elapsed += dt;
+    elapsed += realDt;
 
     const input = inputManager.getInput();
 
     if (mission.phase === 'title') {
       // Hero showcase hover for the VX-9 Valkyrie
       player.throttle = 0.72;
-      player.speed = 62;
+      player.speed = tuning.cruiseSpeed;
       player.sFoilOpen = 1.0;
       player.bankAngle = Math.sin(elapsed * 0.65) * 0.14;
       player.gForce = 1.0;
+      player.altitude = Math.max(0, player.position.y);
 
       valkyrie.group.position.copy(player.position);
       valkyrie.group.position.y += Math.sin(elapsed * 1.3) * 0.45;
       valkyrie.group.quaternion.copy(player.quaternion);
       valkyrie.group.rotateZ(player.bankAngle);
-      valkyrie.update(dt, player, elapsed);
+      valkyrie.update(realDt, player, elapsed);
 
-      cruiser.update(dt, 1.0, elapsed);
+      cruiser.update(realDt, 1.0, elapsed);
       tempVel.set(0, 0, -player.speed);
-      arena.update(dt, player.position, tempVel, 0.15, elapsed);
-      cameraRig.update(dt, player, tuning, 'title', elapsed);
+      updateActiveArena(realDt, player.position, tempVel, 0.15, elapsed);
+      cameraRig.update(realDt, player, tuning, 'title', elapsed);
       audio.updateEngine(0, false, 1.0, false);
 
-      hud.update(player, mission, [], [], camera, null, input);
+      hud.update(player, mission, [], [], [], camera, null, input);
     } else if (mission.phase === 'active') {
-      mission.elapsedSeconds += dt;
-      if (mission.radioTimer > 0) {
-        mission.radioTimer = Math.max(0, mission.radioTimer - dt);
+      // Visceral micro-hitstop on Perfect Deflect
+      if (player.hitstopTimer > 0) {
+        player.hitstopTimer = Math.max(0, player.hitstopTimer - realDt);
+        cameraRig.update(realDt * 0.25, player, tuning, 'gameplay', elapsed);
+        const enemies = combat.getEnemySnapshots(player.position);
+        const pickups = combat.getPickupSnapshots();
+        const threats = combat.getIncomingThreats();
+        const leadWorld = combat.getAimLeadPoint(player.lockTargetId, player.position);
+        hud.update(player, mission, enemies, pickups, threats, camera, leadWorld, input);
+      } else {
+        const timeScale = player.gridTimeActive ? 0.34 : 1.0;
+        const worldDt = realDt * timeScale;
+
+        mission.elapsedSeconds += realDt;
+        if (mission.radioTimer > 0) {
+          mission.radioTimer = Math.max(0, mission.radioTimer - realDt);
+        }
+
+        const terrainPushout =
+          tuning.arena === 'planetary' ? planetaryArena.getCanyonPushout : undefined;
+
+        const flightResult = flightController.update(
+          worldDt,
+          realDt,
+          player,
+          input,
+          tuning,
+          cruiser.position,
+          terrainPushout
+        );
+        mission.outOfBoundsWarning = flightResult.outOfBounds;
+
+        if (flightResult.maneuverStarted === 'loop') {
+          audio.playManeuverWhoosh('loop');
+          cameraRig.addShake(0.35);
+        } else if (
+          flightResult.maneuverStarted === 'roll_left' ||
+          flightResult.maneuverStarted === 'roll_right'
+        ) {
+          audio.playManeuverWhoosh('roll');
+          cameraRig.addShake(0.18);
+        }
+        if (flightResult.driftStarted) {
+          audio.playDriftWhoosh();
+          cameraRig.addShake(0.16);
+        }
+
+        const isBoosting = input.boost && player.boostEnergy > 4;
+        if (isBoosting && !wasBoosting) {
+          cameraRig.addShake(0.24);
+        }
+        wasBoosting = isBoosting;
+
+        // Position & orient Valkyrie with smooth visual bank
+        valkyrie.group.position.copy(player.position);
+        valkyrie.group.quaternion.copy(player.quaternion);
+        valkyrie.group.rotateZ(player.bankAngle);
+        valkyrie.update(worldDt, player, elapsed);
+
+        // Update active arena, cruiser, combat, VFX, and camera
+        const boostFactor = THREE.MathUtils.clamp(
+          (player.speed - tuning.cruiseSpeed) / Math.max(1, tuning.boostSpeed - tuning.cruiseSpeed),
+          0,
+          1.2
+        );
+        updateActiveArena(worldDt, player.position, player.velocity, boostFactor, elapsed);
+        cruiser.update(worldDt, mission.cruiserHull / mission.cruiserMaxHull, elapsed);
+        combat.update(worldDt, realDt, elapsed, player, input, tuning, valkyrie, cruiser, mission);
+        vfx.update(worldDt);
+        cameraRig.update(realDt, player, tuning, 'gameplay', elapsed);
+
+        const speedRatio = THREE.MathUtils.clamp(
+          player.speed / Math.max(1, tuning.boostSpeed),
+          0,
+          1.2
+        );
+        audio.updateEngine(
+          player.gridTimeActive ? speedRatio * 0.55 : speedRatio,
+          isBoosting,
+          player.gForce,
+          true
+        );
+
+        const enemies = combat.getEnemySnapshots(player.position);
+        const pickups = combat.getPickupSnapshots();
+        const threats = combat.getIncomingThreats();
+        const leadWorld = combat.getAimLeadPoint(player.lockTargetId, player.position);
+        hud.update(player, mission, enemies, pickups, threats, camera, leadWorld, input);
       }
-
-      const flightResult = flightController.update(dt, player, input, tuning, cruiser.position);
-      mission.outOfBoundsWarning = flightResult.outOfBounds;
-
-      if (flightResult.maneuverStarted === 'loop') {
-        audio.playManeuverWhoosh('loop');
-        cameraRig.addShake(0.35);
-      } else if (
-        flightResult.maneuverStarted === 'roll_left' ||
-        flightResult.maneuverStarted === 'roll_right'
-      ) {
-        audio.playManeuverWhoosh('roll');
-        cameraRig.addShake(0.2);
-      }
-
-      const isBoosting = input.boost && player.boostEnergy > 4;
-      if (isBoosting && !wasBoosting) {
-        cameraRig.addShake(0.24);
-      }
-      wasBoosting = isBoosting;
-
-      // Position & orient Valkyrie with smooth visual bank
-      valkyrie.group.position.copy(player.position);
-      valkyrie.group.quaternion.copy(player.quaternion);
-      valkyrie.group.rotateZ(player.bankAngle);
-      valkyrie.update(dt, player, elapsed);
-
-      // Update world, cruiser, combat, VFX, and camera
-      const boostFactor = THREE.MathUtils.clamp(
-        (player.speed - tuning.cruiseSpeed) / Math.max(1, tuning.boostSpeed - tuning.cruiseSpeed),
-        0,
-        1.2
-      );
-      arena.update(dt, player.position, player.velocity, boostFactor, elapsed);
-      cruiser.update(dt, mission.cruiserHull / mission.cruiserMaxHull, elapsed);
-      combat.update(dt, elapsed, player, input, tuning, valkyrie, cruiser, mission);
-      vfx.update(dt);
-      cameraRig.update(dt, player, tuning, 'gameplay', elapsed);
-
-      const speedRatio = THREE.MathUtils.clamp(player.speed / Math.max(1, tuning.boostSpeed), 0, 1.2);
-      audio.updateEngine(speedRatio, isBoosting, player.gForce, true);
-
-      const enemies = combat.getEnemySnapshots(player.position);
-      const pickups = combat.getPickupSnapshots();
-      const leadWorld = combat.getAimLeadPoint(player.lockTargetId, player.position);
-      hud.update(player, mission, enemies, pickups, camera, leadWorld, input);
     } else {
       // Victory or Defeat cinematic glide
       player.throttle = 0.55;
@@ -343,17 +460,17 @@ function bootstrap(): void {
       valkyrie.group.position.copy(player.position);
       valkyrie.group.quaternion.copy(player.quaternion);
       valkyrie.group.rotateZ(player.bankAngle);
-      valkyrie.update(dt, player, elapsed);
+      valkyrie.update(realDt, player, elapsed);
 
-      cruiser.update(dt, Math.max(0.05, mission.cruiserHull / mission.cruiserMaxHull), elapsed);
-      vfx.update(dt);
-      arena.update(dt, player.position, player.velocity, 0.08, elapsed);
-      cameraRig.update(dt, player, tuning, 'title', elapsed);
+      cruiser.update(realDt, Math.max(0.05, mission.cruiserHull / mission.cruiserMaxHull), elapsed);
+      vfx.update(realDt);
+      updateActiveArena(realDt, player.position, player.velocity, 0.08, elapsed);
+      cameraRig.update(realDt, player, tuning, 'title', elapsed);
       audio.updateEngine(0.2, false, 1.0, false);
 
       const enemies = combat.getEnemySnapshots(player.position);
       const pickups = combat.getPickupSnapshots();
-      hud.update(player, mission, enemies, pickups, camera, null, input);
+      hud.update(player, mission, enemies, pickups, [], camera, null, input);
     }
 
     inputManager.consumeOneShots();

@@ -1,8 +1,9 @@
-import type { ControlInput, TouchControlElements, WeaponType } from '../types';
+import type { ControlInput, SpecialWeaponType, TouchControlElements } from '../types';
 
 const STICK_MAX_RADIUS = 52;
+const DOUBLE_TAP_GUARD_MS = 320;
 
-type HoldAction = 'firePrimary' | 'fireSecondary' | 'boost' | 'brake';
+type HoldAction = 'firePrimary' | 'holdMissile' | 'fireSpecial' | 'boost' | 'drift';
 
 interface ListenerCleanup {
   target: EventTarget;
@@ -15,9 +16,11 @@ export class InputManager {
   // Keyboard state
   private readonly keysDown = new Set<string>();
 
-  // Mouse fire state (desktop left-click on canvas)
+  // Mouse fire state (desktop left-click = primary, right-click = active special)
   private mouseFirePrimary = false;
-  private mouseFirePointerId: number | null = null;
+  private mouseFirePrimaryPointerId: number | null = null;
+  private mouseFireSpecial = false;
+  private mouseFireSpecialPointerId: number | null = null;
 
   // Floating touch thumbstick state
   private stickPointerId: number | null = null;
@@ -29,19 +32,27 @@ export class InputManager {
   // Multi-touch continuous hold buttons (tracked per pointerId)
   private readonly holdPointers: Record<HoldAction, Set<number>> = {
     firePrimary: new Set<number>(),
-    fireSecondary: new Set<number>(),
+    holdMissile: new Set<number>(),
+    fireSpecial: new Set<number>(),
     boost: new Set<number>(),
-    brake: new Set<number>(),
+    drift: new Set<number>(),
   };
   private readonly oneShotPointerSets: Set<number>[] = [];
 
-  // One-shot triggers (cleared via consumeOneShots)
+  // One-shot & edge triggers (cleared via consumeOneShots)
+  private pendingFirePrimaryJustPressed = false;
+  private pendingMissileJustReleased = false;
+  private pendingFireSpecial = false;
   private pendingLoop = false;
   private pendingRoll = false;
+  private pendingGridTime = false;
   private rollDir: -1 | 1 = 1;
   private lastAutoRollDir: -1 | 1 = -1;
-  private pendingCycleWeapon = false;
-  private pendingSelectWeapon: WeaponType | null = null;
+  private pendingCycleSpecial = false;
+  private pendingSelectSpecial: SpecialWeaponType | null = null;
+
+  // iOS Safari double-tap zoom guard timestamp
+  private lastTouchEndTime = 0;
 
   // UI & device state
   private tuningOpen = false;
@@ -64,27 +75,45 @@ export class InputManager {
     // Bind dynamic floating left thumbstick
     this.bindThumbstick(elements);
 
-    // Bind continuous hold buttons
-    this.bindHoldButton(elements.fireBtn, 'firePrimary');
-    this.bindHoldButton(elements.secondaryBtn, 'fireSecondary');
+    // Bind continuous hold buttons (with crisp edge triggers for Vent, Swarm release, and Special)
+    this.bindHoldButton(elements.fireBtn, 'firePrimary', {
+      onPress: () => {
+        this.pendingFirePrimaryJustPressed = true;
+      },
+    });
+    this.bindHoldButton(elements.missileBtn, 'holdMissile', {
+      onReleaseAll: () => {
+        if (!this.tuningOpen && !this.keysDown.has('KeyF')) {
+          this.pendingMissileJustReleased = true;
+        }
+      },
+    });
+    this.bindHoldButton(elements.specialBtn, 'fireSpecial', {
+      onPress: () => {
+        this.pendingFireSpecial = true;
+      },
+    });
     this.bindHoldButton(elements.boostBtn, 'boost');
-    this.bindHoldButton(elements.brakeBtn, 'brake');
+    this.bindHoldButton(elements.driftBtn, 'drift');
 
-    // Bind one-shot maneuver & weapon selector buttons
+    // Bind one-shot maneuver, Grid-Time & special selector buttons
     this.bindOneShotButton(elements.loopBtn, () => {
       this.pendingLoop = true;
     });
     this.bindOneShotButton(elements.rollBtn, () => {
       this.triggerRollWithDirection();
     });
-    this.bindOneShotButton(elements.weaponLaserBtn, () => {
-      this.pendingSelectWeapon = 'laser';
+    this.bindOneShotButton(elements.gridBtn, () => {
+      this.pendingGridTime = true;
     });
-    this.bindOneShotButton(elements.weaponMissileBtn, () => {
-      this.pendingSelectWeapon = 'missile';
+    this.bindOneShotButton(elements.specialLimpetBtn, () => {
+      this.pendingSelectSpecial = 'limpet';
     });
-    this.bindOneShotButton(elements.weaponBombBtn, () => {
-      this.pendingSelectWeapon = 'bomb';
+    this.bindOneShotButton(elements.specialEmpBtn, () => {
+      this.pendingSelectSpecial = 'emp';
+    });
+    this.bindOneShotButton(elements.specialBombBtn, () => {
+      this.pendingSelectSpecial = 'bomb';
     });
   }
 
@@ -94,14 +123,19 @@ export class InputManager {
         stickX: 0,
         stickY: 0,
         firePrimary: false,
-        fireSecondary: false,
+        firePrimaryJustPressed: false,
+        holdMissile: false,
+        missileJustReleased: false,
+        fireSpecial: false,
         boost: false,
         brake: false,
+        drift: false,
         triggerLoop: false,
         triggerRoll: false,
+        triggerGridTime: false,
         rollDir: this.rollDir,
-        cycleWeapon: false,
-        selectWeapon: null,
+        selectSpecial: null,
+        cycleSpecial: false,
       };
     }
 
@@ -132,33 +166,49 @@ export class InputManager {
     }
 
     const kbFirePrimary = this.keysDown.has('Space');
-    const kbFireSecondary = this.keysDown.has('KeyF') || this.keysDown.has('Enter');
+    const kbHoldMissile = this.keysDown.has('KeyF');
+    const kbFireSpecial = this.keysDown.has('KeyV');
     const kbBoost = this.keysDown.has('ShiftLeft') || this.keysDown.has('ShiftRight');
-    const kbBrake =
+    const kbDriftOrBrake =
       this.keysDown.has('KeyC') ||
       this.keysDown.has('ControlLeft') ||
-      this.keysDown.has('ControlRight');
+      this.keysDown.has('ControlRight') ||
+      this.keysDown.has('KeyX');
+    const touchDrift = this.holdPointers.drift.size > 0;
 
     return {
       stickX,
       stickY,
       firePrimary: kbFirePrimary || this.mouseFirePrimary || this.holdPointers.firePrimary.size > 0,
-      fireSecondary: kbFireSecondary || this.holdPointers.fireSecondary.size > 0,
+      firePrimaryJustPressed: this.pendingFirePrimaryJustPressed,
+      holdMissile: kbHoldMissile || this.holdPointers.holdMissile.size > 0,
+      missileJustReleased: this.pendingMissileJustReleased,
+      fireSpecial:
+        this.pendingFireSpecial ||
+        kbFireSpecial ||
+        this.mouseFireSpecial ||
+        this.holdPointers.fireSpecial.size > 0,
       boost: kbBoost || this.holdPointers.boost.size > 0,
-      brake: kbBrake || this.holdPointers.brake.size > 0,
+      brake: kbDriftOrBrake || touchDrift,
+      drift: kbDriftOrBrake || touchDrift,
       triggerLoop: this.pendingLoop,
       triggerRoll: this.pendingRoll,
+      triggerGridTime: this.pendingGridTime,
       rollDir: this.rollDir,
-      cycleWeapon: this.pendingCycleWeapon,
-      selectWeapon: this.pendingSelectWeapon,
+      selectSpecial: this.pendingSelectSpecial,
+      cycleSpecial: this.pendingCycleSpecial,
     };
   }
 
   public consumeOneShots(): void {
+    this.pendingFirePrimaryJustPressed = false;
+    this.pendingMissileJustReleased = false;
+    this.pendingFireSpecial = false;
     this.pendingLoop = false;
     this.pendingRoll = false;
-    this.pendingCycleWeapon = false;
-    this.pendingSelectWeapon = null;
+    this.pendingGridTime = false;
+    this.pendingCycleSpecial = false;
+    this.pendingSelectSpecial = null;
   }
 
   public setTuningOpen(open: boolean): void {
@@ -225,6 +275,31 @@ export class InputManager {
     this.oneShotPointerSets.length = 0;
   }
 
+  private isGameplayTouchElement(target: HTMLElement | null): boolean {
+    if (!target) return false;
+    if (target instanceof HTMLCanvasElement) return true;
+    if (this.touchElements) {
+      const el = this.touchElements;
+      if (
+        el.stickZone.contains(target) ||
+        el.fireBtn.contains(target) ||
+        el.missileBtn.contains(target) ||
+        el.specialBtn.contains(target) ||
+        el.boostBtn.contains(target) ||
+        el.driftBtn.contains(target) ||
+        el.loopBtn.contains(target) ||
+        el.rollBtn.contains(target) ||
+        el.gridBtn.contains(target) ||
+        el.specialLimpetBtn.contains(target) ||
+        el.specialEmpBtn.contains(target) ||
+        el.specialBombBtn.contains(target)
+      ) {
+        return true;
+      }
+    }
+    return Boolean(target.closest('.touch-controls, .touch-btn, .touch-stick-zone'));
+  }
+
   private bindGlobalListeners(): void {
     const onKeyDown = (event: Event): void => {
       const e = event as KeyboardEvent;
@@ -247,23 +322,32 @@ export class InputManager {
 
       if (!e.repeat) {
         switch (code) {
+          case 'Space':
+            this.pendingFirePrimaryJustPressed = true;
+            break;
+          case 'KeyV':
+            this.pendingFireSpecial = true;
+            break;
           case 'KeyQ':
             this.pendingLoop = true;
             break;
           case 'KeyE':
             this.triggerRollWithDirection();
             break;
+          case 'KeyG':
+            this.pendingGridTime = true;
+            break;
           case 'Digit1':
-            this.pendingSelectWeapon = 'laser';
+            this.pendingSelectSpecial = 'limpet';
             break;
           case 'Digit2':
-            this.pendingSelectWeapon = 'missile';
+            this.pendingSelectSpecial = 'emp';
             break;
           case 'Digit3':
-            this.pendingSelectWeapon = 'bomb';
+            this.pendingSelectSpecial = 'bomb';
             break;
           case 'Tab':
-            this.pendingCycleWeapon = true;
+            this.pendingCycleSpecial = true;
             break;
           default:
             break;
@@ -273,7 +357,15 @@ export class InputManager {
 
     const onKeyUp = (event: Event): void => {
       const e = event as KeyboardEvent;
-      this.keysDown.delete(e.code);
+      const wasDown = this.keysDown.delete(e.code);
+      if (
+        wasDown &&
+        e.code === 'KeyF' &&
+        !this.tuningOpen &&
+        this.holdPointers.holdMissile.size === 0
+      ) {
+        this.pendingMissileJustReleased = true;
+      }
     };
 
     const onPointerDown = (event: Event): void => {
@@ -282,17 +374,68 @@ export class InputManager {
         this.detectedTouch = true;
       }
       if (this.tuningOpen) return;
-      if (e.pointerType === 'mouse' && e.button === 0 && e.target instanceof HTMLCanvasElement) {
-        this.mouseFirePrimary = true;
-        this.mouseFirePointerId = e.pointerId;
+      if (e.pointerType === 'mouse' && e.target instanceof HTMLCanvasElement) {
+        if (e.button === 0) {
+          this.mouseFirePrimary = true;
+          this.mouseFirePrimaryPointerId = e.pointerId;
+          this.pendingFirePrimaryJustPressed = true;
+        } else if (e.button === 2) {
+          this.mouseFireSpecial = true;
+          this.mouseFireSpecialPointerId = e.pointerId;
+          this.pendingFireSpecial = true;
+        }
       }
     };
 
     const onPointerUp = (event: Event): void => {
       const e = event as PointerEvent;
-      if (this.mouseFirePointerId !== null && e.pointerId === this.mouseFirePointerId) {
+      if (
+        this.mouseFirePrimaryPointerId !== null &&
+        e.pointerId === this.mouseFirePrimaryPointerId
+      ) {
         this.mouseFirePrimary = false;
-        this.mouseFirePointerId = null;
+        this.mouseFirePrimaryPointerId = null;
+      }
+      if (
+        this.mouseFireSpecialPointerId !== null &&
+        e.pointerId === this.mouseFireSpecialPointerId
+      ) {
+        this.mouseFireSpecial = false;
+        this.mouseFireSpecialPointerId = null;
+      }
+    };
+
+    const onCanvasContextMenu = (event: Event): void => {
+      if (event.target instanceof HTMLCanvasElement) {
+        event.preventDefault();
+      }
+    };
+
+    // Bulletproof iOS Safari pinch-zoom & double-tap zoom prevention
+    const preventDefaultEvent = (event: Event): void => {
+      event.preventDefault();
+    };
+
+    const onAppTouchEndGuard = (event: Event): void => {
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (target && target.closest('.tuning-drawer, .hud-title-overlay, .hud-end-overlay')) {
+        return;
+      }
+
+      const now = performance.now();
+      const isRapidTap = now - this.lastTouchEndTime < DOUBLE_TAP_GUARD_MS;
+      this.lastTouchEndTime = now;
+
+      if (!isRapidTap) return;
+
+      const isTouchControl = this.isGameplayTouchElement(target);
+      const isNativeClickable =
+        target !== null &&
+        Boolean(target.closest('button, a, input, select, textarea, label')) &&
+        !isTouchControl;
+
+      if (isTouchControl || !isNativeClickable) {
+        event.preventDefault();
       }
     };
 
@@ -311,8 +454,18 @@ export class InputManager {
     this.addGlobalListener(window, 'pointerdown', onPointerDown);
     this.addGlobalListener(window, 'pointerup', onPointerUp);
     this.addGlobalListener(window, 'pointercancel', onPointerUp);
+    this.addGlobalListener(window, 'contextmenu', onCanvasContextMenu, { passive: false });
     this.addGlobalListener(window, 'blur', onBlur);
     this.addGlobalListener(document, 'visibilitychange', onVisibilityChange);
+
+    // iOS Safari gesture & dblclick zoom guards
+    this.addGlobalListener(document, 'gesturestart', preventDefaultEvent, { passive: false });
+    this.addGlobalListener(document, 'gesturechange', preventDefaultEvent, { passive: false });
+    this.addGlobalListener(document, 'gestureend', preventDefaultEvent, { passive: false });
+    this.addGlobalListener(document, 'dblclick', preventDefaultEvent, { passive: false });
+
+    const appRoot = document.getElementById('app') ?? document;
+    this.addGlobalListener(appRoot, 'touchend', onAppTouchEndGuard, { passive: false });
   }
 
   private bindThumbstick(elements: TouchControlElements): void {
@@ -414,7 +567,11 @@ export class InputManager {
     this.addTouchListener(stickZone, 'contextmenu', suppressDefault, { passive: false });
   }
 
-  private bindHoldButton(element: HTMLElement, action: HoldAction): void {
+  private bindHoldButton(
+    element: HTMLElement,
+    action: HoldAction,
+    callbacks?: { onPress?: () => void; onReleaseAll?: () => void },
+  ): void {
     const pointerSet = this.holdPointers[action];
 
     const onDown = (event: Event): void => {
@@ -426,6 +583,7 @@ export class InputManager {
       e.stopPropagation();
       pointerSet.add(e.pointerId);
       element.classList.add('active');
+      callbacks?.onPress?.();
 
       try {
         element.setPointerCapture(e.pointerId);
@@ -439,6 +597,7 @@ export class InputManager {
       if (!pointerSet.delete(e.pointerId)) return;
       if (pointerSet.size === 0) {
         element.classList.remove('active');
+        callbacks?.onReleaseAll?.();
       }
     };
 
@@ -536,21 +695,25 @@ export class InputManager {
       el.stickNub.style.translate = '0px 0px';
 
       el.fireBtn.classList.remove('active');
-      el.secondaryBtn.classList.remove('active');
+      el.missileBtn.classList.remove('active');
+      el.specialBtn.classList.remove('active');
       el.boostBtn.classList.remove('active');
-      el.brakeBtn.classList.remove('active');
+      el.driftBtn.classList.remove('active');
       el.loopBtn.classList.remove('active');
       el.rollBtn.classList.remove('active');
-      el.weaponLaserBtn.classList.remove('active');
-      el.weaponMissileBtn.classList.remove('active');
-      el.weaponBombBtn.classList.remove('active');
+      el.gridBtn.classList.remove('active');
+      el.specialLimpetBtn.classList.remove('active');
+      el.specialEmpBtn.classList.remove('active');
+      el.specialBombBtn.classList.remove('active');
     }
   }
 
   private clearAllActiveInputs(): void {
     this.keysDown.clear();
     this.mouseFirePrimary = false;
-    this.mouseFirePointerId = null;
+    this.mouseFirePrimaryPointerId = null;
+    this.mouseFireSpecial = false;
+    this.mouseFireSpecialPointerId = null;
     this.consumeOneShots();
     this.resetTouchState();
   }

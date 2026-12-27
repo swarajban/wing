@@ -1,14 +1,17 @@
 import { applyPreset } from '../config/tuning';
 import type {
+  ArenaBiome,
   FlightPresetId,
   FlightTuning,
   GameMode,
   GraphicsQuality,
+  MechanicsToggles,
 } from '../types';
 
 export interface TuningLabCallbacks {
   onChange: (tuning: FlightTuning) => void;
   onSwitchMode: (mode: GameMode) => void;
+  onSwitchArena: (arena: ArenaBiome) => void;
   onRespawnWave: () => void;
   onClose: () => void;
 }
@@ -26,6 +29,8 @@ type NumericTuningKey =
   | 'fovPunch'
   | 'aimAssistDeg';
 
+type MechanicKey = keyof MechanicsToggles;
+
 interface SliderDef {
   key: NumericTuningKey;
   label: string;
@@ -40,6 +45,19 @@ interface SliderControl {
   input: HTMLInputElement;
   valueEl: HTMLElement;
 }
+
+const ARENAS: ReadonlyArray<{ id: ArenaBiome; label: string; sub: string }> = [
+  { id: 'orbital', label: 'Orbital Space', sub: 'Zero-G Intercept' },
+  { id: 'planetary', label: 'Planetary Canyon', sub: 'Ocean & Gravity' },
+];
+
+const MECHANIC_DEFS: ReadonlyArray<{ key: MechanicKey; label: string; hint: string }> = [
+  { key: 'activeVent', label: 'Active Thermal Vent', hint: 'Gears reload' },
+  { key: 'swarmPaint', label: 'Swarm Paint Missiles', hint: 'Hold-to-lock' },
+  { key: 'perfectDeflect', label: 'Perfect-Deflect Roll', hint: 'Reflect + shield' },
+  { key: 'gridTime', label: 'Mind Grid-Time', hint: 'Slow-mo overclock' },
+  { key: 'driftFlip', label: 'Kinetic Drift-Flip', hint: '180° power-slide' },
+];
 
 const PRESETS: ReadonlyArray<{ id: FlightPresetId; label: string }> = [
   { id: 'starfox', label: 'Star Fox' },
@@ -61,16 +79,16 @@ const SLIDER_GROUPS: ReadonlyArray<{ title: string; sliders: ReadonlyArray<Slide
       {
         key: 'pitchSensitivity',
         label: 'Pitch Sensitivity',
-        min: 1.2,
-        max: 3.2,
+        min: 1.0,
+        max: 3.0,
         step: 0.05,
         format: (v) => `${v.toFixed(2)} r/s`,
       },
       {
         key: 'yawSensitivity',
         label: 'Yaw Sensitivity',
-        min: 1.0,
-        max: 2.8,
+        min: 0.9,
+        max: 2.6,
         step: 0.05,
         format: (v) => `${v.toFixed(2)} r/s`,
       },
@@ -98,16 +116,16 @@ const SLIDER_GROUPS: ReadonlyArray<{ title: string; sliders: ReadonlyArray<Slide
       {
         key: 'cruiseSpeed',
         label: 'Cruise Speed',
-        min: 55,
-        max: 120,
+        min: 38,
+        max: 105,
         step: 1,
         format: (v) => `${Math.round(v)} m/s`,
       },
       {
         key: 'boostSpeed',
         label: 'Boost Speed',
-        min: 115,
-        max: 220,
+        min: 95,
+        max: 200,
         step: 1,
         format: (v) => `${Math.round(v)} m/s`,
       },
@@ -152,13 +170,20 @@ const SLIDER_GROUPS: ReadonlyArray<{ title: string; sliders: ReadonlyArray<Slide
         key: 'aimAssistDeg',
         label: 'Aim Assist Cone',
         min: 0,
-        max: 12,
+        max: 14,
         step: 0.5,
         format: (v) => `${v.toFixed(1)}°`,
       },
     ],
   },
 ];
+
+function cloneTuning(tuning: FlightTuning): FlightTuning {
+  return {
+    ...tuning,
+    mechanics: { ...tuning.mechanics },
+  };
+}
 
 export class TuningLab {
   private readonly root: HTMLElement;
@@ -168,6 +193,8 @@ export class TuningLab {
   private activeMode: GameMode = 'mission1';
 
   private readonly drawerEl: HTMLElement;
+  private readonly arenaButtons: Map<ArenaBiome, HTMLButtonElement> = new Map();
+  private readonly mechanicInputs: Map<MechanicKey, HTMLInputElement> = new Map();
   private readonly presetButtons: Map<FlightPresetId, HTMLButtonElement> = new Map();
   private readonly modeButtons: Map<GameMode, HTMLButtonElement> = new Map();
   private readonly qualityButtons: Map<GraphicsQuality, HTMLButtonElement> = new Map();
@@ -177,7 +204,7 @@ export class TuningLab {
 
   constructor(root: HTMLElement, initial: FlightTuning, callbacks: TuningLabCallbacks) {
     this.root = root;
-    this.tuning = { ...initial };
+    this.tuning = cloneTuning(initial);
     this.callbacks = callbacks;
 
     this.root.innerHTML = this.buildMarkup();
@@ -199,13 +226,38 @@ export class TuningLab {
       this.callbacks.onClose();
     });
 
+    // Arena biome toggle
+    for (let i = 0; i < ARENAS.length; i++) {
+      const a = ARENAS[i];
+      const btn = this.q<HTMLButtonElement>(`[data-lab-arena="${a.id}"]`);
+      this.arenaButtons.set(a.id, btn);
+      btn.addEventListener('click', () => {
+        if (this.tuning.arena === a.id) return;
+        this.tuning.arena = a.id;
+        this.renderArenaState();
+        this.emitChange();
+        this.callbacks.onSwitchArena(a.id);
+      });
+    }
+
+    // Combat Mechanics Lab toggles
+    for (let i = 0; i < MECHANIC_DEFS.length; i++) {
+      const def = MECHANIC_DEFS[i];
+      const input = this.q<HTMLInputElement>(`[data-mechanic="${def.key}"]`);
+      this.mechanicInputs.set(def.key, input);
+      input.addEventListener('change', () => {
+        this.tuning.mechanics[def.key] = input.checked;
+        this.emitChange();
+      });
+    }
+
     // Preset pills
     for (let i = 0; i < PRESETS.length; i++) {
       const p = PRESETS[i];
       const btn = this.q<HTMLButtonElement>(`[data-preset="${p.id}"]`);
       this.presetButtons.set(p.id, btn);
       btn.addEventListener('click', () => {
-        this.tuning = applyPreset(this.tuning, p.id);
+        this.tuning = cloneTuning(applyPreset(this.tuning, p.id));
         this.renderState();
         this.emitChange();
       });
@@ -291,7 +343,7 @@ export class TuningLab {
   }
 
   public sync(tuning: FlightTuning): void {
-    this.tuning = { ...tuning };
+    this.tuning = cloneTuning(tuning);
     this.renderState();
   }
 
@@ -304,10 +356,16 @@ export class TuningLab {
   }
 
   private emitChange(): void {
-    this.callbacks.onChange({ ...this.tuning });
+    this.callbacks.onChange(cloneTuning(this.tuning));
   }
 
   private renderState(): void {
+    this.renderArenaState();
+
+    this.mechanicInputs.forEach((input, key) => {
+      input.checked = this.tuning.mechanics[key];
+    });
+
     this.presetButtons.forEach((btn, id) => {
       btn.classList.toggle('is-active', this.tuning.preset === id);
     });
@@ -323,6 +381,14 @@ export class TuningLab {
     this.invertYInput.checked = this.tuning.invertY;
     this.sFoilInput.checked = this.tuning.sFoilAutoOpen;
     this.renderQualityState();
+  }
+
+  private renderArenaState(): void {
+    this.arenaButtons.forEach((btn, arena) => {
+      const active = this.tuning.arena === arena;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
   }
 
   private renderModeState(): void {
@@ -346,6 +412,30 @@ export class TuningLab {
   }
 
   private buildMarkup(): string {
+    const arenasHtml = ARENAS.map(
+      (a) => `
+        <button type="button" class="lab-arena-btn" data-lab-arena="${a.id}" aria-pressed="false">
+          <span class="lab-arena-title">${a.label}</span>
+          <span class="lab-arena-sub">${a.sub}</span>
+        </button>
+      `,
+    ).join('');
+
+    const mechanicsHtml = MECHANIC_DEFS.map(
+      (m) => `
+        <label class="lab-toggle-row lab-mechanic-row">
+          <span class="lab-toggle-text">
+            <span class="lab-toggle-label">${m.label}</span>
+            <span class="lab-toggle-hint">${m.hint}</span>
+          </span>
+          <span class="lab-switch">
+            <input type="checkbox" data-mechanic="${m.key}" />
+            <span class="lab-switch-track"></span>
+          </span>
+        </label>
+      `,
+    ).join('');
+
     const presetsHtml = PRESETS.map(
       (p) => `<button type="button" class="lab-pill" data-preset="${p.id}">${p.label}</button>`,
     ).join('');
@@ -400,6 +490,20 @@ export class TuningLab {
         </header>
 
         <div class="lab-scroll-body">
+          <section class="lab-section">
+            <div class="lab-section-title">ARENA BIOME</div>
+            <div class="lab-pill-grid lab-pill-grid-2">
+              ${arenasHtml}
+            </div>
+          </section>
+
+          <section class="lab-section">
+            <div class="lab-section-title">COMBAT MECHANICS LAB</div>
+            <div class="lab-toggles lab-mechanics-list">
+              ${mechanicsHtml}
+            </div>
+          </section>
+
           <section class="lab-section">
             <div class="lab-section-title">FLIGHT PRESETS</div>
             <div class="lab-pill-grid lab-pill-grid-4">

@@ -1,19 +1,29 @@
 import * as THREE from 'three';
 
 export type FlightPresetId = 'starfox' | 'rogue' | 'ace' | 'heavy';
-export type WeaponType = 'laser' | 'missile' | 'bomb';
+export type SpecialWeaponType = 'limpet' | 'emp' | 'bomb';
+export type ArenaBiome = 'orbital' | 'planetary';
 export type GameMode = 'mission1' | 'sandbox';
 export type MissionPhase = 'title' | 'active' | 'victory' | 'defeat';
 export type ManeuverType = 'none' | 'loop' | 'roll_left' | 'roll_right';
 export type GraphicsQuality = 'high' | 'ultra' | 'performance';
 
+export interface MechanicsToggles {
+  activeVent: boolean;
+  swarmPaint: boolean;
+  perfectDeflect: boolean;
+  gridTime: boolean;
+  driftFlip: boolean;
+}
+
 export interface FlightTuning {
   preset: FlightPresetId;
-  pitchSensitivity: number;   // rad/s at full stick (1.2 - 3.2)
-  yawSensitivity: number;     // rad/s at full stick (1.0 - 2.8)
-  cruiseSpeed: number;        // units/s (55 - 120)
-  boostSpeed: number;         // units/s (115 - 220)
-  brakeSpeed: number;         // units/s (22 - 55)
+  arena: ArenaBiome;
+  pitchSensitivity: number;   // rad/s at full stick (1.0 - 3.0)
+  yawSensitivity: number;     // rad/s at full stick (0.9 - 2.6)
+  cruiseSpeed: number;        // units/s (38 - 105)
+  boostSpeed: number;         // units/s (95 - 200)
+  brakeSpeed: number;         // units/s (16 - 45)
   bankStrength: number;       // roll angle induced by turning (0.4 - 1.5)
   autoLevelStrength: number;  // horizon leveling strength when neutral (0 - 3.0)
   cameraDistance: number;     // chase distance behind ship (11 - 24)
@@ -21,60 +31,114 @@ export interface FlightTuning {
   cameraLag: number;          // spring softness / G-force lag (0.2 - 1.0)
   fovBase: number;            // base camera FOV (55 - 75)
   fovPunch: number;           // extra FOV during boost/loops (8 - 32)
-  aimAssistDeg: number;       // magnetic laser assist cone in degrees (0 - 12)
+  aimAssistDeg: number;       // magnetic laser assist cone in degrees (0 - 14)
   invertY: boolean;
   sFoilAutoOpen: boolean;
   graphicsQuality: GraphicsQuality;
   audioEnabled: boolean;
+  mechanics: MechanicsToggles;
 }
 
 export interface ControlInput {
   stickX: number;        // -1 (left) to +1 (right)
-  stickY: number;        // -1 (down/pitch up) to +1 (up/pitch down)
+  stickY: number;        // +1 (UP) to -1 (DOWN)
   firePrimary: boolean;
-  fireSecondary: boolean;
+  firePrimaryJustPressed: boolean;
+  holdMissile: boolean;
+  missileJustReleased: boolean;
+  fireSpecial: boolean;
   boost: boolean;
   brake: boolean;
+  drift: boolean;
   triggerLoop: boolean;
   triggerRoll: boolean;
+  triggerGridTime: boolean;
   rollDir: -1 | 1;
-  cycleWeapon: boolean;
-  selectWeapon: WeaponType | null;
+  selectSpecial: SpecialWeaponType | null;
+  cycleSpecial: boolean;
+}
+
+export interface IncomingThreat {
+  id: string;
+  position: THREE.Vector3;
+  kind: 'bolt' | 'torpedo';
+  timeToImpact: number;  // seconds
+  deflectable: boolean;
 }
 
 export interface PlayerState {
   position: THREE.Vector3;
   quaternion: THREE.Quaternion;
   velocity: THREE.Vector3;
-  angularVelocity: THREE.Vector3; // local x=pitch, y=yaw, z=roll
+  angularVelocity: THREE.Vector3;
   speed: number;
   throttle: number;          // 0..1..1.5 (boost)
   boostEnergy: number;       // 0..100
   shield: number;            // 0..100
   maxShield: number;
-  shieldRegenDelay: number;  // seconds until regen begins
+  shieldRegenDelay: number;
   shieldRecharging: boolean;
   hull: number;              // 0..100
   maxHull: number;
-  activeWeapon: WeaponType;
+
+  // Always-available FPS Arsenal
   missileAmmo: number;
   maxMissileAmmo: number;
+  activeSpecial: SpecialWeaponType;
+  limpetAmmo: number;
+  maxLimpetAmmo: number;
+  empCooldown: number;       // seconds remaining (0 = ready)
+  empMaxCooldown: number;
   bombAmmo: number;
   maxBombAmmo: number;
+
+  // Active Thermal Vent (Gears-style Active Reload)
   laserHeat: number;         // 0..1
   laserOverheated: boolean;
-  lockTargetId: string | null;
-  lockProgress: number;      // 0..1 (1 = locked)
+  ventZoneMin: number;       // e.g. 0.64
+  ventZoneMax: number;       // e.g. 0.84
+  ventWindowActive: boolean; // true when player can tap to active-vent
+  overchargeTimer: number;   // >0 = overcharged shield-shredding plasma
+  ventFeedback: 'none' | 'perfect' | 'jam';
+  ventFeedbackTimer: number;
+
+  // Hold-to-Paint Multi-Lock Swarm Missiles
+  isPaintingMissiles: boolean;
+  paintedTargetIds: string[];  // up to 6 entries (can stack on same enemy!)
+  maxPaintLocks: number;
+  lockTargetId: string | null; // primary closest-to-center target
+  lockProgress: number;        // 0..1
+
+  // Ship Mind "Grid-Time" Overclock
+  mindSync: number;          // 0..100
+  gridTimeActive: boolean;
+  gridTimeRemaining: number; // seconds
+
+  // Maneuvers & Kinetic Drift-Flip
   activeManeuver: ManeuverType;
   maneuverProgress: number;  // 0..1
-  gForce: number;            // ~1.0 normal, up to 8.0 in loops
+  drifting: boolean;
+  driftEnergy: number;       // 0..1 visual intensity
+  gForce: number;            // ~1.0 normal, up to 7.5 in loops
   sFoilOpen: number;         // 0 (closed/boost) .. 1 (combat X-stance)
   bankAngle: number;         // visual bank angle in radians
-  damageFlash: number;       // 0..1 screen flash
-  shieldFlash: number;       // 0..1 shield hit flash
-  repairFlash: number;       // 0..1 green repair pickup flash
-  hitConfirmTimer: number;   // 0..1 reticle hit marker
-  killConfirmTimer: number;  // 0..1 reticle kill flash
+
+  // Planetary altitude telemetry
+  altitude: number;
+  lowAltitudeWarning: boolean;
+
+  // Combat & Defensive feedback
+  damageFlash: number;
+  shieldFlash: number;
+  repairFlash: number;
+  perfectDeflectTimer: number;
+  hitstopTimer: number;
+  hitConfirmTimer: number;
+  killConfirmTimer: number;
+  threatIncoming: boolean;   // true when deflectable threat is in window
+  calloutText: string;
+  calloutColor: 'cyan' | 'amber' | 'emerald' | 'crimson';
+  calloutTimer: number;
 }
 
 export interface EnemySnapshot {
@@ -87,7 +151,10 @@ export interface EnemySnapshot {
   shield: number;
   maxShield: number;
   alive: boolean;
-  aiState: 'strafe_cruiser' | 'dogfight' | 'evade';
+  stunnedTimer: number;
+  limpetAttached: boolean;
+  paintCount: number;
+  aiState: 'strafe_cruiser' | 'dogfight' | 'evade' | 'stunned';
   distanceToPlayer: number;
 }
 
@@ -99,6 +166,7 @@ export interface PickupSnapshot {
 
 export interface MissionState {
   mode: GameMode;
+  arena: ArenaBiome;
   phase: MissionPhase;
   missionTitle: string;
   objectiveText: string;
@@ -122,13 +190,14 @@ export interface TouchControlElements {
   stickBase: HTMLElement;
   stickNub: HTMLElement;
   fireBtn: HTMLElement;
-  secondaryBtn: HTMLElement;
+  missileBtn: HTMLElement;
+  specialBtn: HTMLElement;
   boostBtn: HTMLElement;
-  brakeBtn: HTMLElement;
+  driftBtn: HTMLElement;
   loopBtn: HTMLElement;
   rollBtn: HTMLElement;
-  weaponLaserBtn: HTMLElement;
-  weaponMissileBtn: HTMLElement;
-  weaponBombBtn: HTMLElement;
+  gridBtn: HTMLElement;
+  specialLimpetBtn: HTMLElement;
+  specialEmpBtn: HTMLElement;
+  specialBombBtn: HTMLElement;
 }
-
