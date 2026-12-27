@@ -44,6 +44,8 @@ interface MissileRibbon {
   positions: Float32Array;
   uvs: Float32Array;
   points: THREE.Vector3[];
+  activeCount: number;
+  inUse: boolean;
   sampleTimer: number;
   fading: boolean;
   fadeAge: number;
@@ -241,6 +243,8 @@ const MISSILE_SPEED = 295;
 const LIMPET_SPEED = 260;
 const BOMB_SPEED = 175;
 const RIBBON_SEGMENTS = 32;
+const MISSILE_RIBBON_POOL_SIZE = 10;
+const ION_SPARK_POOL_SIZE = 48;
 
 const SPECIAL_ORDER: SpecialWeaponType[] = ['limpet', 'emp', 'bomb'];
 
@@ -471,8 +475,9 @@ interface LightRodMaterialConfig {
 function createPlasmaBoltMaterial(
   timeUniform: { value: number },
   config: LightRodMaterialConfig,
+  cacheKey = 'wing_laser_rod_player',
 ): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
+  const mat = new THREE.ShaderMaterial({
     uniforms: {
       uTime: timeUniform,
       uTipColor: { value: config.tipColor.clone() },
@@ -623,6 +628,8 @@ function createPlasmaBoltMaterial(
     depthWrite: false,
     side: THREE.FrontSide,
   });
+  mat.customProgramCacheKey = () => cacheKey;
+  return mat;
 }
 
 function createTipGlareMaterial(
@@ -633,7 +640,7 @@ function createTipGlareMaterial(
   streakAspect: number,
   streakHex: number = flareHex,
 ): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
+  const mat = new THREE.ShaderMaterial({
     uniforms: {
       uTime: timeUniform,
       uCoreColor: { value: new THREE.Color(coreHex) },
@@ -687,6 +694,8 @@ function createTipGlareMaterial(
     depthWrite: false,
     side: THREE.DoubleSide,
   });
+  mat.customProgramCacheKey = () => 'wing_tip_glare';
+  return mat;
 }
 
 interface MachPlumeVariantConfig {
@@ -743,7 +752,7 @@ function createMachPlumeMaterial(
         Math.max(1.65, 2.22 - shift * 0.36),
       );
 
-  return new THREE.ShaderMaterial({
+  const mat = new THREE.ShaderMaterial({
     uniforms: {
       uTime: timeUniform,
       uOuterFlame: { value: outerFlame },
@@ -840,6 +849,8 @@ function createMachPlumeMaterial(
     depthWrite: false,
     side: THREE.FrontSide,
   });
+  mat.customProgramCacheKey = () => 'wing_mach_plume';
+  return mat;
 }
 
 function createMissileRibbonMaterial(
@@ -847,7 +858,7 @@ function createMissileRibbonMaterial(
   seed: number,
   crimsonExhaust = false,
 ): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
+  const mat = new THREE.ShaderMaterial({
     uniforms: {
       uTime: timeUniform,
       uOpacity: { value: 0.96 },
@@ -973,6 +984,8 @@ function createMissileRibbonMaterial(
     depthWrite: false,
     side: THREE.DoubleSide,
   });
+  mat.customProgramCacheKey = () => 'wing_missile_ribbon';
+  return mat;
 }
 
 function createPlasmaOrbMaterial(
@@ -984,7 +997,7 @@ function createPlasmaOrbMaterial(
   pulseSpeed: number,
   swirlSpeed: number,
 ): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
+  const mat = new THREE.ShaderMaterial({
     uniforms: {
       uTime: timeUniform,
       uColorA: { value: new THREE.Color(colorAHex) },
@@ -1046,6 +1059,8 @@ function createPlasmaOrbMaterial(
     depthWrite: true,
     side: THREE.FrontSide,
   });
+  mat.customProgramCacheKey = () => 'wing_plasma_orb';
+  return mat;
 }
 
 function createEnergyRingMaterial(
@@ -1056,7 +1071,7 @@ function createEnergyRingMaterial(
   arcCount: number,
   spinSpeed: number,
 ): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
+  const mat = new THREE.ShaderMaterial({
     uniforms: {
       uTime: timeUniform,
       uColorA: { value: new THREE.Color(colorAHex) },
@@ -1099,10 +1114,12 @@ function createEnergyRingMaterial(
     depthWrite: false,
     side: THREE.DoubleSide,
   });
+  mat.customProgramCacheKey = () => 'wing_energy_ring';
+  return mat;
 }
 
 function createEmeraldCrystalMaterial(timeUniform: { value: number }): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
+  const mat = new THREE.ShaderMaterial({
     uniforms: {
       uTime: timeUniform,
     },
@@ -1153,6 +1170,8 @@ function createEmeraldCrystalMaterial(timeUniform: { value: number }): THREE.Sha
     depthWrite: true,
     side: THREE.FrontSide,
   });
+  mat.customProgramCacheKey = () => 'wing_emerald_crystal';
+  return mat;
 }
 
 function createSoftAuraMaterial(
@@ -1160,7 +1179,7 @@ function createSoftAuraMaterial(
   colorHex: number,
   intensity: number,
 ): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
+  const mat = new THREE.ShaderMaterial({
     uniforms: {
       uTime: timeUniform,
       uColor: { value: new THREE.Color(colorHex) },
@@ -1198,6 +1217,8 @@ function createSoftAuraMaterial(
     depthWrite: false,
     side: THREE.FrontSide,
   });
+  mat.customProgramCacheKey = () => 'wing_soft_aura';
+  return mat;
 }
 
 export class CombatSystem {
@@ -1211,6 +1232,7 @@ export class CombatSystem {
   private readonly combatRoot = new THREE.Group();
   private readonly enemies: EnemyEntity[] = [];
   private readonly projectiles: Projectile[] = [];
+  private readonly missileRibbonPool: MissileRibbon[] = [];
   private readonly lingeringRibbons: MissileRibbon[] = [];
   private readonly pickups: PickupEntity[] = [];
   private readonly pendingMissileQueue: PendingSalvoMissile[] = [];
@@ -1292,9 +1314,6 @@ export class CombatSystem {
   private readonly enemyMissileNozzleThroatMat: THREE.MeshStandardMaterial;
   private readonly enemyMissilePlumeMats: THREE.ShaderMaterial[];
   private readonly enemyMissileStarFlareMat: THREE.ShaderMaterial;
-
-  // Pooled real-time fiery-orange PointLights tracking the 2 closest airborne missiles
-  private readonly missileLights: THREE.PointLight[] = [];
 
   // 1-draw-call zero-allocation InstancedMesh pool for trailing laser plasma ionization sparks
   private readonly ionSparkGeo = new THREE.BoxGeometry(0.14, 1.0, 0.14);
@@ -1420,7 +1439,7 @@ export class CombatSystem {
     this.onCameraShake = onCameraShake;
     this.onHaptic = onHaptic;
 
-    // 1. Pre-Compiled Living Blue<->Indigo<->Neon-Purple HDR Light-Rod Variant Pools (zero runtime compile stutter!)
+    // 1. Pre-Compiled Living Blue<->Indigo<->Neon-Purple HDR Light-Rod Variant Pools (shared program cache keys!)
     const playerBoltSpecs: Array<{
       seed: number;
       hueShift: number;
@@ -1434,47 +1453,25 @@ export class CombatSystem {
     }> = [
       {
         seed: 7.4,
-        hueShift: -0.9,
+        hueShift: -0.82,
         waveSpeed: 33.5,
         helixPitch: 15.2,
-        pulseStrength: 0.92,
-        arcIntensity: 0.95,
+        pulseStrength: 0.94,
+        arcIntensity: 1.0,
         tip: [0.26, 1.58, 3.55],
         mid: [0.22, 0.72, 3.3],
         tail: [1.35, 0.28, 3.15],
       },
       {
-        seed: 23.8,
-        hueShift: -0.45,
-        waveSpeed: 37.0,
-        helixPitch: 18.0,
-        pulseStrength: 1.04,
-        arcIntensity: 1.15,
-        tip: [0.32, 1.38, 3.45],
-        mid: [0.28, 0.54, 3.25],
-        tail: [1.82, 0.24, 3.2],
-      },
-      {
         seed: 41.2,
         hueShift: 0.0,
-        waveSpeed: 40.5,
-        helixPitch: 20.6,
-        pulseStrength: 1.12,
-        arcIntensity: 1.28,
+        waveSpeed: 39.5,
+        helixPitch: 19.6,
+        pulseStrength: 1.1,
+        arcIntensity: 1.24,
         tip: [0.38, 1.28, 3.45],
         mid: [0.42, 0.48, 3.3],
         tail: [2.05, 0.22, 3.25],
-      },
-      {
-        seed: 59.6,
-        hueShift: 0.42,
-        waveSpeed: 35.2,
-        helixPitch: 16.8,
-        pulseStrength: 0.98,
-        arcIntensity: 1.1,
-        tip: [0.46, 1.18, 3.5],
-        mid: [0.62, 0.40, 3.35],
-        tail: [2.25, 0.22, 3.2],
       },
       {
         seed: 76.1,
@@ -1487,32 +1484,25 @@ export class CombatSystem {
         mid: [0.85, 0.34, 3.4],
         tail: [2.45, 0.24, 3.25],
       },
-      {
-        seed: 93.5,
-        hueShift: -0.22,
-        waveSpeed: 31.8,
-        helixPitch: 14.4,
-        pulseStrength: 0.9,
-        arcIntensity: 1.05,
-        tip: [0.30, 1.46, 3.5],
-        mid: [0.32, 0.62, 3.28],
-        tail: [1.65, 0.26, 3.18],
-      },
     ];
     this.playerLaserBoltMats = playerBoltSpecs.map((spec) =>
-      createPlasmaBoltMaterial(this.sharedTimeUniform, {
-        tipColor: new THREE.Vector3(...spec.tip),
-        midColor: new THREE.Vector3(...spec.mid),
-        tailColor: new THREE.Vector3(...spec.tail),
-        coreColor: new THREE.Vector3(2.85, 3.12, 3.85),
-        auraIntensity: 1.06,
-        waveSpeed: spec.waveSpeed,
-        pulseStrength: spec.pulseStrength,
-        seed: spec.seed,
-        hueShift: spec.hueShift,
-        helixPitch: spec.helixPitch,
-        arcIntensity: spec.arcIntensity,
-      }),
+      createPlasmaBoltMaterial(
+        this.sharedTimeUniform,
+        {
+          tipColor: new THREE.Vector3(...spec.tip),
+          midColor: new THREE.Vector3(...spec.mid),
+          tailColor: new THREE.Vector3(...spec.tail),
+          coreColor: new THREE.Vector3(2.85, 3.12, 3.85),
+          auraIntensity: 1.06,
+          waveSpeed: spec.waveSpeed,
+          pulseStrength: spec.pulseStrength,
+          seed: spec.seed,
+          hueShift: spec.hueShift,
+          helixPitch: spec.helixPitch,
+          arcIntensity: spec.arcIntensity,
+        },
+        'wing_laser_rod_player',
+      ),
     );
     this.playerLaserGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
@@ -1530,24 +1520,27 @@ export class CombatSystem {
       helixPitch: number;
       arcIntensity: number;
     }> = [
-      { seed: 13.7, hueShift: -0.75, waveSpeed: 45.0, helixPitch: 17.5, arcIntensity: 1.3 },
-      { seed: 48.3, hueShift: 0.08, waveSpeed: 50.5, helixPitch: 21.2, arcIntensity: 1.45 },
-      { seed: 82.9, hueShift: 0.82, waveSpeed: 54.0, helixPitch: 24.0, arcIntensity: 1.55 },
+      { seed: 13.7, hueShift: -0.72, waveSpeed: 45.5, helixPitch: 17.8, arcIntensity: 1.32 },
+      { seed: 82.9, hueShift: 0.78, waveSpeed: 53.5, helixPitch: 23.6, arcIntensity: 1.52 },
     ];
     this.overchargeBoltMats = overchargeBoltSpecs.map((spec) =>
-      createPlasmaBoltMaterial(this.sharedTimeUniform, {
-        tipColor: new THREE.Vector3(0.85, 2.35, 4.1),
-        midColor: new THREE.Vector3(0.38, 0.88, 3.9),
-        tailColor: new THREE.Vector3(2.85, 0.28, 3.65),
-        coreColor: new THREE.Vector3(3.6, 3.9, 4.5),
-        auraIntensity: 1.22,
-        waveSpeed: spec.waveSpeed,
-        pulseStrength: 1.3,
-        seed: spec.seed,
-        hueShift: spec.hueShift,
-        helixPitch: spec.helixPitch,
-        arcIntensity: spec.arcIntensity,
-      }),
+      createPlasmaBoltMaterial(
+        this.sharedTimeUniform,
+        {
+          tipColor: new THREE.Vector3(0.85, 2.35, 4.1),
+          midColor: new THREE.Vector3(0.38, 0.88, 3.9),
+          tailColor: new THREE.Vector3(2.85, 0.28, 3.65),
+          coreColor: new THREE.Vector3(3.6, 3.9, 4.5),
+          auraIntensity: 1.22,
+          waveSpeed: spec.waveSpeed,
+          pulseStrength: 1.3,
+          seed: spec.seed,
+          hueShift: spec.hueShift,
+          helixPitch: spec.helixPitch,
+          arcIntensity: spec.arcIntensity,
+        },
+        'wing_laser_rod_special',
+      ),
     );
     this.overchargeGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
@@ -1565,25 +1558,27 @@ export class CombatSystem {
       helixPitch: number;
       arcIntensity: number;
     }> = [
-      { seed: 11.2, hueShift: -0.85, waveSpeed: 27.5, helixPitch: 15.5, arcIntensity: 0.92 },
-      { seed: 36.8, hueShift: -0.22, waveSpeed: 31.0, helixPitch: 18.4, arcIntensity: 1.08 },
-      { seed: 64.5, hueShift: 0.35, waveSpeed: 34.5, helixPitch: 21.0, arcIntensity: 1.18 },
-      { seed: 89.1, hueShift: 0.88, waveSpeed: 29.0, helixPitch: 16.8, arcIntensity: 1.02 },
+      { seed: 11.2, hueShift: -0.75, waveSpeed: 28.0, helixPitch: 15.8, arcIntensity: 0.96 },
+      { seed: 64.5, hueShift: 0.72, waveSpeed: 34.0, helixPitch: 20.8, arcIntensity: 1.16 },
     ];
     this.enemyLaserBoltMats = enemyBoltSpecs.map((spec) =>
-      createPlasmaBoltMaterial(this.sharedTimeUniform, {
-        tipColor: new THREE.Vector3(3.6, 1.55, 0.42),
-        midColor: new THREE.Vector3(3.35, 0.24, 0.38),
-        tailColor: new THREE.Vector3(2.45, 0.14, 0.82),
-        coreColor: new THREE.Vector3(3.8, 2.75, 2.35),
-        auraIntensity: 1.05,
-        waveSpeed: spec.waveSpeed,
-        pulseStrength: 0.92,
-        seed: spec.seed,
-        hueShift: spec.hueShift,
-        helixPitch: spec.helixPitch,
-        arcIntensity: spec.arcIntensity,
-      }),
+      createPlasmaBoltMaterial(
+        this.sharedTimeUniform,
+        {
+          tipColor: new THREE.Vector3(3.6, 1.55, 0.42),
+          midColor: new THREE.Vector3(3.35, 0.24, 0.38),
+          tailColor: new THREE.Vector3(2.45, 0.14, 0.82),
+          coreColor: new THREE.Vector3(3.8, 2.75, 2.35),
+          auraIntensity: 1.05,
+          waveSpeed: spec.waveSpeed,
+          pulseStrength: 0.92,
+          seed: spec.seed,
+          hueShift: spec.hueShift,
+          helixPitch: spec.helixPitch,
+          arcIntensity: spec.arcIntensity,
+        },
+        'wing_laser_rod_enemy',
+      ),
     );
     this.enemyLaserGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
@@ -1601,23 +1596,26 @@ export class CombatSystem {
       helixPitch: number;
     }> = [
       { seed: 19.4, hueShift: -0.65, waveSpeed: 49.0, helixPitch: 18.8 },
-      { seed: 53.7, hueShift: 0.1, waveSpeed: 53.5, helixPitch: 22.0 },
-      { seed: 87.2, hueShift: 0.72, waveSpeed: 57.0, helixPitch: 24.5 },
+      { seed: 87.2, hueShift: 0.72, waveSpeed: 56.5, helixPitch: 24.2 },
     ];
     this.counterBoltMats = counterBoltSpecs.map((spec) =>
-      createPlasmaBoltMaterial(this.sharedTimeUniform, {
-        tipColor: new THREE.Vector3(0.95, 2.45, 4.2),
-        midColor: new THREE.Vector3(0.42, 0.95, 4.0),
-        tailColor: new THREE.Vector3(2.55, 0.36, 3.85),
-        coreColor: new THREE.Vector3(3.8, 4.0, 4.6),
-        auraIntensity: 1.25,
-        waveSpeed: spec.waveSpeed,
-        pulseStrength: 1.35,
-        seed: spec.seed,
-        hueShift: spec.hueShift,
-        helixPitch: spec.helixPitch,
-        arcIntensity: 1.5,
-      }),
+      createPlasmaBoltMaterial(
+        this.sharedTimeUniform,
+        {
+          tipColor: new THREE.Vector3(0.95, 2.45, 4.2),
+          midColor: new THREE.Vector3(0.42, 0.95, 4.0),
+          tailColor: new THREE.Vector3(2.55, 0.36, 3.85),
+          coreColor: new THREE.Vector3(3.8, 4.0, 4.6),
+          auraIntensity: 1.25,
+          waveSpeed: spec.waveSpeed,
+          pulseStrength: 1.35,
+          seed: spec.seed,
+          hueShift: spec.hueShift,
+          helixPitch: spec.helixPitch,
+          arcIntensity: 1.5,
+        },
+        'wing_laser_rod_special',
+      ),
     );
     this.counterGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
@@ -1634,24 +1632,27 @@ export class CombatSystem {
       waveSpeed: number;
       helixPitch: number;
     }> = [
-      { seed: 15.1, hueShift: -0.6, waveSpeed: 24.0, helixPitch: 15.0 },
-      { seed: 47.6, hueShift: 0.05, waveSpeed: 27.5, helixPitch: 18.2 },
-      { seed: 79.3, hueShift: 0.65, waveSpeed: 30.5, helixPitch: 20.8 },
+      { seed: 15.1, hueShift: -0.6, waveSpeed: 24.5, helixPitch: 15.4 },
+      { seed: 79.3, hueShift: 0.65, waveSpeed: 30.5, helixPitch: 20.6 },
     ];
     this.flakBoltMats = flakBoltSpecs.map((spec) =>
-      createPlasmaBoltMaterial(this.sharedTimeUniform, {
-        tipColor: new THREE.Vector3(1.15, 3.35, 2.55),
-        midColor: new THREE.Vector3(0.24, 2.75, 1.65),
-        tailColor: new THREE.Vector3(0.12, 1.85, 1.55),
-        coreColor: new THREE.Vector3(2.8, 3.6, 3.25),
-        auraIntensity: 1.0,
-        waveSpeed: spec.waveSpeed,
-        pulseStrength: 0.82,
-        seed: spec.seed,
-        hueShift: spec.hueShift,
-        helixPitch: spec.helixPitch,
-        arcIntensity: 0.95,
-      }),
+      createPlasmaBoltMaterial(
+        this.sharedTimeUniform,
+        {
+          tipColor: new THREE.Vector3(1.15, 3.35, 2.55),
+          midColor: new THREE.Vector3(0.24, 2.75, 1.65),
+          tailColor: new THREE.Vector3(0.12, 1.85, 1.55),
+          coreColor: new THREE.Vector3(2.8, 3.6, 3.25),
+          auraIntensity: 1.0,
+          waveSpeed: spec.waveSpeed,
+          pulseStrength: 0.82,
+          seed: spec.seed,
+          hueShift: spec.hueShift,
+          helixPitch: spec.helixPitch,
+          arcIntensity: 0.95,
+        },
+        'wing_laser_rod_special',
+      ),
     );
     this.flakGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
@@ -1662,7 +1663,7 @@ export class CombatSystem {
       0x1ae8c4,
     );
 
-    // 2. Sculpted PBR Weathered Metallic Ordnance & 4-Variant Pre-Compiled HDR Mach Plume Pools
+    // 2. Sculpted PBR Weathered Metallic Ordnance & 2-Variant Pre-Compiled HDR Mach Plume Pools
     const titaniumTex = createWeatheredTitaniumTexture();
     this.missileBodyMat = new THREE.MeshStandardMaterial({
       color: 0xe6edf5,
@@ -1709,10 +1710,8 @@ export class CombatSystem {
     });
 
     const plumeVariants: MachPlumeVariantConfig[] = [
-      { seed: 6.3, diamondFreq: 21.5, diamondSpeed: 7.4, tintShift: -0.75, turbulence: 0.24 },
-      { seed: 31.9, diamondFreq: 26.0, diamondSpeed: 9.2, tintShift: -0.15, turbulence: 0.28 },
-      { seed: 58.4, diamondFreq: 30.5, diamondSpeed: 10.8, tintShift: 0.4, turbulence: 0.32 },
-      { seed: 84.7, diamondFreq: 24.0, diamondSpeed: 8.1, tintShift: 0.85, turbulence: 0.26 },
+      { seed: 6.3, diamondFreq: 22.0, diamondSpeed: 7.6, tintShift: -0.65, turbulence: 0.25 },
+      { seed: 58.4, diamondFreq: 29.5, diamondSpeed: 10.4, tintShift: 0.6, turbulence: 0.31 },
     ];
     this.missilePlumeMats = plumeVariants.map((variant) =>
       createMachPlumeMaterial(this.sharedTimeUniform, false, variant),
@@ -1756,10 +1755,8 @@ export class CombatSystem {
       roughness: 0.22,
     });
     const enemyPlumeVariants: MachPlumeVariantConfig[] = [
-      { seed: 12.8, diamondFreq: 22.5, diamondSpeed: 8.8, tintShift: -0.65, turbulence: 0.28 },
-      { seed: 39.2, diamondFreq: 27.5, diamondSpeed: 10.6, tintShift: -0.05, turbulence: 0.32 },
-      { seed: 67.5, diamondFreq: 32.0, diamondSpeed: 12.2, tintShift: 0.55, turbulence: 0.36 },
-      { seed: 91.4, diamondFreq: 25.0, diamondSpeed: 9.5, tintShift: 0.9, turbulence: 0.3 },
+      { seed: 12.8, diamondFreq: 23.0, diamondSpeed: 9.0, tintShift: -0.55, turbulence: 0.29 },
+      { seed: 67.5, diamondFreq: 31.0, diamondSpeed: 11.8, tintShift: 0.65, turbulence: 0.35 },
     ];
     this.enemyMissilePlumeMats = enemyPlumeVariants.map((variant) =>
       createMachPlumeMaterial(this.sharedTimeUniform, true, variant),
@@ -1847,16 +1844,13 @@ export class CombatSystem {
       1.85,
     );
 
-    // 4. Pooled real-time fiery-orange PointLights for closest airborne missiles (lights up ships & wings!)
-    for (let i = 0; i < 2; i++) {
-      const light = new THREE.PointLight(0xff7b24, 0, 58, 2);
-      light.position.set(0, -9999, 0);
-      this.combatRoot.add(light);
-      this.missileLights.push(light);
+    // 4. Pre-allocate fixed pool of 10 reusable missile contrail ribbons (ZERO runtime BufferGeometry/ShaderMaterial allocations!)
+    for (let i = 0; i < MISSILE_RIBBON_POOL_SIZE; i++) {
+      this.missileRibbonPool.push(this.allocatePooledRibbon());
     }
 
-    // 5. 1-draw-call pooled trailing plasma ionization spark slivers for laser rods
-    const sparkPoolSize = 64;
+    // 5. 1-draw-call pooled trailing plasma ionization spark slivers for laser rods (capped to 48 slots)
+    const sparkPoolSize = ION_SPARK_POOL_SIZE;
     this.ionSparkMesh = new THREE.InstancedMesh(
       this.ionSparkGeo,
       this.ionSparkMat,
@@ -2166,7 +2160,6 @@ export class CombatSystem {
       player.incomingMissileDist = -1;
       player.incomingMissileEvadeNow = false;
       this.updateProjectiles(step, realStep, player, tuning, cruiser, mission, false, terrainPushout);
-      this.updateMissileLights(time, player.position);
       this.updateIonSparks(realStep);
       this.updatePickups(step, time, player, mission, false);
       return;
@@ -2205,8 +2198,7 @@ export class CombatSystem {
     // Move projectiles, resolve Perfect Deflects, hunter missiles & terrain collisions
     this.updateProjectiles(step, realStep, player, tuning, cruiser, mission, true, terrainPushout);
 
-    // Real-time fiery-orange PointLight tracking for the 2 closest airborne missiles & trailing laser sparks
-    this.updateMissileLights(time, player.position);
+    // Update trailing laser plasma ionization sparks
     this.updateIonSparks(realStep);
 
     // Compute live telegraphed incoming threat arcs & RWR missile warnings for HUD/Audio
@@ -2303,7 +2295,7 @@ export class CombatSystem {
 
     for (const proj of this.projectiles) {
       if (proj.ribbon) {
-        this.disposeRibbon(proj.ribbon);
+        this.releaseMissileRibbon(proj.ribbon);
         proj.ribbon = undefined;
       }
       this.combatRoot.remove(proj.mesh);
@@ -2311,19 +2303,18 @@ export class CombatSystem {
     this.projectiles.length = 0;
 
     for (const ribbon of this.lingeringRibbons) {
-      this.disposeRibbon(ribbon);
+      this.releaseMissileRibbon(ribbon);
     }
     this.lingeringRibbons.length = 0;
+
+    for (let i = 0; i < this.missileRibbonPool.length; i++) {
+      this.releaseMissileRibbon(this.missileRibbonPool[i]);
+    }
 
     for (const pickup of this.pickups) {
       this.combatRoot.remove(pickup.mesh);
     }
     this.pickups.length = 0;
-
-    for (let i = 0; i < this.missileLights.length; i++) {
-      this.missileLights[i].intensity = 0;
-      this.missileLights[i].position.set(0, -9999, 0);
-    }
 
     this.tmpMat4.makeScale(0, 0, 0);
     for (let i = 0; i < this.ionSparks.length; i++) {
@@ -3601,7 +3592,7 @@ export class CombatSystem {
     this.combatRoot.add(group);
 
     // Thick curling sunlit white Behind Enemy Lines smoke contrail ribbon (lingers 2.6s!)
-    const ribbon = this.createMissileRibbon(
+    const ribbon = this.acquireMissileRibbon(
       origin,
       1.42 * (0.94 + Math.random() * 0.14),
       2.6,
@@ -3791,7 +3782,7 @@ export class CombatSystem {
     this.combatRoot.add(group);
 
     // Persistent 3D crossed-ribbon turbulent smoke & molten exhaust contrail!
-    const ribbon = this.createMissileRibbon(origin, 0.92 + Math.random() * 0.18);
+    const ribbon = this.acquireMissileRibbon(origin, 0.92 + Math.random() * 0.18);
 
     this.entityCounter += 1;
     this.projectiles.push({
@@ -3820,12 +3811,7 @@ export class CombatSystem {
     });
   }
 
-  private createMissileRibbon(
-    origin: THREE.Vector3,
-    widthScale = 1.0,
-    fadeDuration = 1.45,
-    crimsonExhaust = false,
-  ): MissileRibbon {
+  private allocatePooledRibbon(): MissileRibbon {
     const vertCount = RIBBON_SEGMENTS * 4;
     const positions = new Float32Array(vertCount * 3);
     const uvs = new Float32Array(vertCount * 2);
@@ -3843,34 +3829,106 @@ export class CombatSystem {
     }
 
     const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    const posAttr = new THREE.BufferAttribute(positions, 3);
+    posAttr.setUsage(THREE.DynamicDrawUsage);
+    const uvAttr = new THREE.BufferAttribute(uvs, 2);
+    uvAttr.setUsage(THREE.DynamicDrawUsage);
+    geometry.setAttribute('position', posAttr);
+    geometry.setAttribute('uv', uvAttr);
     geometry.setIndex(indices);
 
-    const material = createMissileRibbonMaterial(
-      this.sharedTimeUniform,
-      Math.random() * 100.0,
-      crimsonExhaust,
-    );
+    const material = createMissileRibbonMaterial(this.sharedTimeUniform, 0, false);
 
     const mesh = new THREE.Mesh(geometry, material);
     mesh.frustumCulled = false;
+    mesh.visible = false;
     this.combatRoot.add(mesh);
 
-    const ribbon: MissileRibbon = {
+    const points: THREE.Vector3[] = [];
+    for (let i = 0; i < RIBBON_SEGMENTS; i++) {
+      points.push(new THREE.Vector3());
+    }
+
+    return {
       mesh,
       geometry,
       material,
       positions,
       uvs,
-      points: [origin.clone(), origin.clone()],
+      points,
+      activeCount: 0,
+      inUse: false,
       sampleTimer: 0,
       fading: false,
       fadeAge: 0,
-      fadeDuration,
+      fadeDuration: 1.45,
       baseOpacity: 0.96,
-      widthScale,
+      widthScale: 1.0,
     };
+  }
+
+  private acquireMissileRibbon(
+    origin: THREE.Vector3,
+    widthScale = 1.0,
+    fadeDuration = 1.45,
+    crimsonExhaust = false,
+  ): MissileRibbon | undefined {
+    let ribbon: MissileRibbon | undefined;
+    for (let i = 0; i < this.missileRibbonPool.length; i++) {
+      if (!this.missileRibbonPool[i].inUse) {
+        ribbon = this.missileRibbonPool[i];
+        break;
+      }
+    }
+
+    // If pool is saturated, reclaim the oldest fading lingering ribbon (zero runtime allocations!)
+    if (!ribbon && this.lingeringRibbons.length > 0) {
+      let oldestIdx = 0;
+      let highestProgress = -1;
+      for (let i = 0; i < this.lingeringRibbons.length; i++) {
+        const candidate = this.lingeringRibbons[i];
+        const progress = candidate.fadeAge / Math.max(0.01, candidate.fadeDuration);
+        if (progress > highestProgress) {
+          highestProgress = progress;
+          oldestIdx = i;
+        }
+      }
+      ribbon = this.lingeringRibbons[oldestIdx];
+      this.lingeringRibbons.splice(oldestIdx, 1);
+    }
+
+    if (!ribbon) {
+      return undefined;
+    }
+
+    const u = ribbon.material.uniforms;
+    u.uOpacity.value = 0.96;
+    u.uFadeProgress.value = 0.0;
+    u.uSeed.value = Math.random() * 100.0;
+    if (crimsonExhaust) {
+      (u.uExhaustOuter.value as THREE.Vector3).set(2.85, 0.32, 0.16);
+      (u.uExhaustInner.value as THREE.Vector3).set(3.65, 1.55, 0.55);
+      (u.uSmokeShadow.value as THREE.Vector3).set(0.62, 0.65, 0.72);
+      (u.uSmokeSunlit.value as THREE.Vector3).set(1.04, 1.02, 1.0);
+    } else {
+      (u.uExhaustOuter.value as THREE.Vector3).set(2.35, 0.92, 0.18);
+      (u.uExhaustInner.value as THREE.Vector3).set(3.35, 2.45, 1.15);
+      (u.uSmokeShadow.value as THREE.Vector3).set(0.4, 0.43, 0.5);
+      (u.uSmokeSunlit.value as THREE.Vector3).set(0.97, 0.94, 0.89);
+    }
+
+    ribbon.inUse = true;
+    ribbon.fading = false;
+    ribbon.fadeAge = 0;
+    ribbon.fadeDuration = fadeDuration;
+    ribbon.baseOpacity = 0.96;
+    ribbon.widthScale = widthScale;
+    ribbon.sampleTimer = 0;
+    ribbon.activeCount = 2;
+    ribbon.points[0].copy(origin);
+    ribbon.points[1].copy(origin);
+    ribbon.mesh.visible = true;
+
     this.rebuildRibbonGeometry(ribbon, 1.0);
     return ribbon;
   }
@@ -3885,20 +3943,19 @@ export class CombatSystem {
     const distMovedSq = ribbon.points[0].distanceToSquared(ribbon.points[1]);
     if (ribbon.sampleTimer >= 0.018 || distMovedSq >= 6.25) {
       ribbon.sampleTimer = 0;
-      if (ribbon.points.length < RIBBON_SEGMENTS) {
-        ribbon.points.splice(1, 0, headPos.clone());
-      } else {
-        const recycled = ribbon.points.pop()!;
-        recycled.copy(headPos);
-        ribbon.points.splice(1, 0, recycled);
+      const nextCount = Math.min(ribbon.activeCount + 1, RIBBON_SEGMENTS);
+      for (let k = nextCount - 1; k > 1; k--) {
+        ribbon.points[k].copy(ribbon.points[k - 1]);
       }
+      ribbon.points[1].copy(headPos);
+      ribbon.activeCount = nextCount;
     }
     this.rebuildRibbonGeometry(ribbon, 1.0);
   }
 
   private rebuildRibbonGeometry(ribbon: MissileRibbon, widthMult: number): void {
     const pts = ribbon.points;
-    const activeCount = pts.length;
+    const activeCount = ribbon.activeCount;
     if (activeCount < 2) return;
 
     const pos = ribbon.positions;
@@ -4002,7 +4059,7 @@ export class CombatSystem {
       r.fadeAge += dt;
       const t = r.fadeAge / r.fadeDuration;
       if (t >= 1) {
-        this.disposeRibbon(r);
+        this.releaseMissileRibbon(r);
         this.lingeringRibbons.splice(i, 1);
         continue;
       }
@@ -4013,10 +4070,13 @@ export class CombatSystem {
     }
   }
 
-  private disposeRibbon(ribbon: MissileRibbon): void {
-    this.combatRoot.remove(ribbon.mesh);
-    ribbon.geometry.dispose();
-    ribbon.material.dispose();
+  private releaseMissileRibbon(ribbon: MissileRibbon): void {
+    ribbon.inUse = false;
+    ribbon.fading = false;
+    ribbon.fadeAge = 0;
+    ribbon.activeCount = 0;
+    ribbon.mesh.visible = false;
+    ribbon.material.uniforms.uOpacity.value = 0;
   }
 
   private spawnBomb(
@@ -5667,80 +5727,6 @@ export class CombatSystem {
       .normalize();
 
     p.velocity.copy(dir).multiplyScalar(speed);
-  }
-
-  private updateMissileLights(time: number, playerPos: THREE.Vector3): void {
-    let bestEnemy1: Projectile | null = null;
-    let bestEnemy1DistSq = Infinity;
-    let bestEnemy2: Projectile | null = null;
-    let bestEnemy2DistSq = Infinity;
-
-    let bestPlayer1: Projectile | null = null;
-    let bestPlayer1DistSq = Infinity;
-    let bestPlayer2: Projectile | null = null;
-    let bestPlayer2DistSq = Infinity;
-
-    for (let i = 0; i < this.projectiles.length; i++) {
-      const p = this.projectiles[i];
-      if (p.kind === 'enemy_missile') {
-        const dSq = p.position.distanceToSquared(playerPos);
-        if (dSq < bestEnemy1DistSq) {
-          bestEnemy2 = bestEnemy1;
-          bestEnemy2DistSq = bestEnemy1DistSq;
-          bestEnemy1 = p;
-          bestEnemy1DistSq = dSq;
-        } else if (dSq < bestEnemy2DistSq) {
-          bestEnemy2 = p;
-          bestEnemy2DistSq = dSq;
-        }
-      } else if (p.kind === 'missile') {
-        const dSq = p.position.distanceToSquared(playerPos);
-        if (dSq < bestPlayer1DistSq) {
-          bestPlayer2 = bestPlayer1;
-          bestPlayer2DistSq = bestPlayer1DistSq;
-          bestPlayer1 = p;
-          bestPlayer1DistSq = dSq;
-        } else if (dSq < bestPlayer2DistSq) {
-          bestPlayer2 = p;
-          bestPlayer2DistSq = dSq;
-        }
-      }
-    }
-
-    // Prioritize enemy hunter missiles closest to player, then fill with closest player missiles
-    const slot0 = bestEnemy1 ?? bestPlayer1;
-    const slot1 = bestEnemy2 ?? (bestEnemy1 ? bestPlayer1 : bestPlayer2);
-
-    for (let i = 0; i < this.missileLights.length; i++) {
-      const light = this.missileLights[i];
-      const missile = i === 0 ? slot0 : slot1;
-      if (!missile) {
-        light.intensity = 0;
-        continue;
-      }
-
-      // Sit right at the roaring rocket exhaust nozzle so nearby wings & fuselages catch warm rocket light
-      const velLenSq = missile.velocity.lengthSq();
-      if (velLenSq > 1e-3) {
-        this.tmpVecA
-          .copy(missile.velocity)
-          .multiplyScalar(-2.1 / Math.sqrt(velLenSq))
-          .add(missile.position);
-        light.position.copy(this.tmpVecA);
-      } else {
-        light.position.copy(missile.position);
-      }
-
-      const phase = (missile.pulsePhase ?? 0) + time * 33.0 + i * 2.3;
-      const jitter = (missile.nozzleJitterPhase ?? 0) + time * 61.0;
-      const combFlicker = THREE.MathUtils.clamp(
-        0.5 + 0.3 * Math.sin(phase) + 0.2 * Math.sin(jitter * 1.41),
-        0,
-        1,
-      );
-      light.intensity = 10.0 + combFlicker * 8.0;
-      light.color.setHex(missile.kind === 'enemy_missile' ? 0xff6a20 : 0xff7b24);
-    }
   }
 
   private spawnLaserIonSparks(

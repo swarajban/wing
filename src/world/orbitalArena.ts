@@ -17,7 +17,7 @@ const PLANET_RADIUS = 4200;
 const PLANET_CENTER = new THREE.Vector3(180, -4450, -950);
 const CRUISER_CENTER = new THREE.Vector3(0, -35, -460);
 
-const STAR_COUNT = 8600;
+const STAR_COUNT = 5400;
 const DUST_COUNT = 320;
 const DUST_BOX_SIZE = 220;
 const DUST_HALF_BOX = DUST_BOX_SIZE * 0.5;
@@ -310,13 +310,11 @@ function createSpaceSkyDome(sunDirection: THREE.Vector3): THREE.Mesh {
       }
 
       float fbm(vec3 p) {
-        float v = 0.0;
-        float a = 0.5;
-        for (int i = 0; i < 4; i++) {
-          v += a * noise3(p);
-          p = p * 2.07 + vec3(17.1, 31.7, 11.3);
-          a *= 0.5;
-        }
+        float v = 0.54 * noise3(p);
+        p = p * 2.07 + vec3(17.1, 31.7, 11.3);
+        v += 0.28 * noise3(p);
+        p = p * 2.07 + vec3(17.1, 31.7, 11.3);
+        v += 0.14 * noise3(p);
         return v;
       }
 
@@ -328,47 +326,50 @@ function createSpaceSkyDome(sunDirection: THREE.Vector3): THREE.Mesh {
 
         // Photorealistic ultra-subtle Milky Way aligned identically with the clustered starfield plane
         float galLat = dot(dir, uGalacticNormal);
-        float galCoreAlign = clamp(dot(dir, uGalacticCore), -1.0, 1.0);
-        float coreBulge = pow(0.5 + 0.5 * galCoreAlign, 3.0);
-
-        // Thick outer unresolved star halo + tighter inner galactic disk slightly swollen near core
-        float bandTightness = mix(34.0, 18.0, coreBulge * 0.65);
-        float innerBand = exp(-galLat * galLat * bandTightness);
         float outerHalo = exp(-galLat * galLat * 7.2);
 
-        // Galactic-frame coordinates elongate spiral star-clouds & dark rifts naturally along the plane
-        vec3 galCoord = vec3(
-          dot(dir, uGalacticCore),
-          galLat * 2.35,
-          dot(dir, uGalacticV)
-        );
-        vec3 mwWarp = vec3(
-          fbm(galCoord * 3.2 + vec3(1.7, -2.1, 0.9)),
-          fbm(galCoord * 3.2 + vec3(-3.2, 1.4, 2.6)),
-          fbm(galCoord * 3.2 + vec3(2.3, 3.1, -1.8))
-        ) - 0.5;
+        if (outerHalo > 0.005) {
+          float galCoreAlign = clamp(dot(dir, uGalacticCore), -1.0, 1.0);
+          float coreBulge = pow(0.5 + 0.5 * galCoreAlign, 3.0);
 
-        float starCloudsMacro = fbm(galCoord * 4.4 + mwWarp * 1.15);
-        float starCloudsFine = fbm(galCoord * 12.0 + mwWarp * 1.55);
-        float cloudDensity = smoothstep(0.28, 0.80, starCloudsMacro * 0.62 + starCloudsFine * 0.38);
+          // Thick outer unresolved star halo + tighter inner galactic disk slightly swollen near core
+          float bandTightness = mix(34.0, 18.0, coreBulge * 0.65);
+          float innerBand = exp(-galLat * galLat * bandTightness);
 
-        // Delicate dark molecular dust-lane rifts (Great Rift style) carving sinuous absorption lanes
-        float riftMacro = fbm(galCoord * 6.5 + mwWarp * 1.35 + vec3(5.2, -1.7, 3.4));
-        float riftFilaments = fbm(galCoord * 16.5 - mwWarp * 1.20 + vec3(-2.8, 4.1, -6.3));
-        float midplaneMask = exp(-galLat * galLat * 145.0);
-        float darkRift = smoothstep(0.41, 0.72, riftMacro * 0.64 + riftFilaments * 0.36);
-        float dustCarve = 1.0 - darkRift * (0.48 * innerBand + 0.44 * midplaneMask);
+          // Galactic-frame coordinates elongate spiral star-clouds & dark rifts naturally along the plane
+          vec3 galCoord = vec3(
+            dot(dir, uGalacticCore),
+            galLat * 2.35,
+            dot(dir, uGalacticV)
+          );
+          vec3 mwWarp = vec3(
+            noise3(galCoord * 3.2 + vec3(1.7, -2.1, 0.9)),
+            noise3(galCoord * 3.2 + vec3(-3.2, 1.4, 2.6)),
+            noise3(galCoord * 3.2 + vec3(2.3, 3.1, -1.8))
+          ) - 0.5;
 
-        // Faint silver-indigo outer spiral arms warming subtly toward the dusty galactic core
-        vec3 silverIndigo = vec3(0.022, 0.031, 0.052);
-        vec3 warmCoreDust = vec3(0.058, 0.047, 0.034);
-        vec3 mwTint = mix(silverIndigo, warmCoreDust, coreBulge * 0.72);
+          float starCloudsMacro = fbm(galCoord * 4.4 + mwWarp * 1.15);
+          float starCloudsFine = noise3(galCoord * 12.0 + mwWarp * 1.55);
+          float cloudDensity = smoothstep(0.28, 0.80, starCloudsMacro * 0.66 + starCloudsFine * 0.34);
 
-        vec3 mwGlow = mwTint * (outerHalo * 0.24 + innerBand * (0.34 + 0.94 * cloudDensity)) * (0.62 + 0.64 * coreBulge);
-        mwGlow *= clamp(dustCarve, 0.14, 1.0);
+          // Delicate dark molecular dust-lane rifts (Great Rift style) carving sinuous absorption lanes
+          float riftMacro = fbm(galCoord * 6.5 + mwWarp * 1.35 + vec3(5.2, -1.7, 3.4));
+          float riftFilaments = noise3(galCoord * 16.5 - mwWarp * 1.20 + vec3(-2.8, 4.1, -6.3));
+          float midplaneMask = exp(-galLat * galLat * 145.0);
+          float darkRift = smoothstep(0.41, 0.72, riftMacro * 0.66 + riftFilaments * 0.34);
+          float dustCarve = 1.0 - darkRift * (0.48 * innerBand + 0.44 * midplaneMask);
 
-        // Strictly cap Milky Way glow <= 0.065 so deep space stays photorealistic obsidian
-        col += min(mwGlow, vec3(0.065));
+          // Faint silver-indigo outer spiral arms warming subtly toward the dusty galactic core
+          vec3 silverIndigo = vec3(0.022, 0.031, 0.052);
+          vec3 warmCoreDust = vec3(0.058, 0.047, 0.034);
+          vec3 mwTint = mix(silverIndigo, warmCoreDust, coreBulge * 0.72);
+
+          vec3 mwGlow = mwTint * (outerHalo * 0.24 + innerBand * (0.34 + 0.94 * cloudDensity)) * (0.62 + 0.64 * coreBulge);
+          mwGlow *= clamp(dustCarve, 0.14, 1.0);
+
+          // Strictly cap Milky Way glow <= 0.065 so deep space stays photorealistic obsidian
+          col += min(mwGlow, vec3(0.065));
+        }
 
         // Tight warm golden-amber solar corona scattering closely hugging the sun disc
         float sunDot = clamp(dot(dir, uSunDir), 0.0, 1.0);
@@ -790,12 +791,6 @@ const PLANET_NOISE_GLSL = /* glsl */ `
     return fract((p.x + p.y) * p.z);
   }
 
-  vec3 pHash33(vec3 p) {
-    p = fract(p * vec3(0.1031, 0.1030, 0.0973));
-    p += dot(p, p.yxz + 33.33);
-    return fract((p.xxy + p.yxx) * p.zyx);
-  }
-
   float pNoise3(vec3 p) {
     vec3 i = floor(p);
     vec3 f = fract(p);
@@ -817,25 +812,6 @@ const PLANET_NOISE_GLSL = /* glsl */ `
     return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
   }
 
-  // Fast 8-tap mathematically seam-free 3D cellular Voronoi distance for ISS marine stratocumulus cells
-  float pCellDist3(vec3 p) {
-    vec3 base = floor(p - 0.5);
-    vec3 f = p - base;
-    float minD2 = 4.0;
-    for (int z = 0; z < 2; z++) {
-      for (int y = 0; y < 2; y++) {
-        for (int x = 0; x < 2; x++) {
-          vec3 off = vec3(float(x), float(y), float(z));
-          vec3 rnd = pHash33(base + off);
-          vec3 pt = off + 0.5 + (rnd - 0.5) * 0.56;
-          vec3 diff = pt - f;
-          minD2 = min(minD2, dot(diff, diff));
-        }
-      }
-    }
-    return sqrt(minD2);
-  }
-
   float pFbm2(vec3 p) {
     float v = 0.65 * pNoise3(p);
     p = p * 2.09 + vec3(13.1, -8.3, 6.7);
@@ -844,13 +820,11 @@ const PLANET_NOISE_GLSL = /* glsl */ `
   }
 
   float pFbm3(vec3 p) {
-    float v = 0.0;
-    float a = 0.52;
-    for (int i = 0; i < 4; i++) {
-      v += a * pNoise3(p);
-      p = p * 2.07 + vec3(11.3, -7.1, 5.7);
-      a *= 0.49;
-    }
+    float v = 0.54 * pNoise3(p);
+    p = p * 2.07 + vec3(11.3, -7.1, 5.7);
+    v += 0.28 * pNoise3(p);
+    p = p * 2.07 + vec3(11.3, -7.1, 5.7);
+    v += 0.14 * pNoise3(p);
     return v;
   }
 
@@ -906,7 +880,7 @@ const PLANET_NOISE_GLSL = /* glsl */ `
 
     vec3 sp = center * dotC + uAxis * rx + vAxis * ry;
     float turbMacro = pFbm3(sp * 38.0 + vec3(2.4, -1.7, 3.1));
-    float turbFine = pFbm3(sp * 102.0 + vec3(-4.1, 3.2, -1.8));
+    float turbFine = pFbm2(sp * 102.0 + vec3(-4.1, 3.2, -1.8));
     // High-frequency convective eyewall striations & overshooting turrets (150 + 340 Hz, AA-gated)
     float stria150 = pxScale > 0.01 ? pNoise3(sp * 150.0 + vec3(1.8, -3.4, 2.2)) : 0.5;
     float stria340 = pxFine > 0.01 ? pNoise3(sp * 340.0 + vec3(-5.2, 2.7, -4.1)) : 0.5;
@@ -944,11 +918,11 @@ const PLANET_NOISE_GLSL = /* glsl */ `
     return vec2(clamp(density, 0.0, 1.0), eyeMask);
   }
 
-  // 3-Layer ISS orbital cloud morphology:
+  // 3-Layer ISS orbital cloud morphology (Voronoi-free for fast mobile Retina performance):
   //   x = total cloud density
-  //   y = towering cumulonimbus / hurricane eyewall altitude factor (for deep multi-step self-shadowing)
+  //   y = towering cumulonimbus / hurricane eyewall altitude factor (for 3D self-shadowing)
   //   z = high-altitude jet-stream cirrus fraction
-  //   w = open/closed marine stratocumulus cellular fraction
+  //   w = marine stratocumulus popcorn breakup fraction
   vec4 evalOrbitalCloudLayers(vec3 p, float time, float pxScale, float pxFine) {
     // Gentle atmospheric super-rotation drift along orbital wind vector
     float drift = time * 0.00055;
@@ -973,7 +947,7 @@ const PLANET_NOISE_GLSL = /* glsl */ `
 
     // LAYER 2: Towering Billowing Cumulonimbus & Synoptic Frontal Cloud Decks
     float macroBanks = pFbm3(q * 17.5 + warp * 1.18);
-    float cumulusTurrets = pFbm5(q * 46.0 + warp * 1.65);
+    float cumulusTurrets = pFbm3(q * 46.0 + warp * 1.65);
 
     float cell95 = pxScale > 0.01 ? pNoise3(q * 96.0 + warp * 2.05) : 0.5;
     float cell220 = pxFine > 0.01 ? pNoise3(q * 225.0 + warp * 2.55) : 0.5;
@@ -986,18 +960,15 @@ const PLANET_NOISE_GLSL = /* glsl */ `
     float cumulusMask = smoothstep(0.495, 0.680, rawCumulus) * eyeCarve;
     float anvilTower = smoothstep(0.555, 0.785, rawCumulus) * eyeCarve;
 
-    // LAYER 1: Organic Marine Stratocumulus Popcorn Clouds (natural broken ocean cumulus patches — zero circular rings!)
-    float stratZone = smoothstep(0.40, 0.72, pFbm2(q * 11.2 + vec3(-3.8, 2.1, 4.9)));
+    // LAYER 1: Organic Marine Stratocumulus Popcorn Clouds (1 single fast pNoise3 tap — zero Voronoi loops!)
+    float stratZone = smoothstep(0.40, 0.72, pNoise3(q * 11.2 + vec3(-3.8, 2.1, 4.9)));
     float marineStrat = 0.0;
     if (stratZone > 0.02 && pxScale > 0.04) {
       vec3 stratWarp = warp * 1.85 + vec3(cell95 - 0.5, cell220 - 0.5, cell95 - 0.5) * 0.45;
-      float cellA = pCellDist3(q * 74.0 + stratWarp);
-      float cellB = pxFine > 0.05 ? pCellDist3(q * 156.0 + stratWarp * 1.45) : 0.42;
-
-      // Natural patchy marine popcorn cumulus domes with organic tattered edges
-      float closedCells = smoothstep(0.48, 0.14, cellA) * (0.62 + 0.38 * smoothstep(0.54, 0.16, cellB) * pxFine);
-      float puffBreakup = smoothstep(0.34, 0.76, cell95 * 0.58 + cell220 * 0.42);
-      marineStrat = closedCells * (0.42 + 0.68 * puffBreakup) * 0.72 * stratZone * (0.30 + 0.70 * pxScale) * eyeCarve;
+      float stratPop = pNoise3(q * 76.0 + stratWarp);
+      float closedCells = smoothstep(0.36, 0.78, stratPop);
+      float puffBreakup = smoothstep(0.32, 0.76, cell95 * 0.58 + cell220 * 0.42);
+      marineStrat = closedCells * (0.45 + 0.65 * puffBreakup) * 0.72 * stratZone * (0.30 + 0.70 * pxScale) * eyeCarve;
     }
 
     // LAYER 3: Stretched High-Altitude Jet-Stream Cirrus Wisps flowing along curved Rossby streamlines
@@ -1007,11 +978,10 @@ const PLANET_NOISE_GLSL = /* glsl */ `
       (q.y + jetWave) * 76.0 + warp.y * 1.7,
       q.z * 18.0 - warp.x * 2.0
     );
-    float jetCorridor = smoothstep(0.40, 0.74, pFbm2(vec3(q.x * 6.8, (q.y + jetWave) * 15.0, q.z * 6.8) + vec3(2.4, -3.1, 1.5)));
-    float cirrusSheet = pFbm3(jetP);
+    float jetCorridor = smoothstep(0.40, 0.74, pNoise3(vec3(q.x * 6.8, (q.y + jetWave) * 15.0, q.z * 6.8) + vec3(2.4, -3.1, 1.5)));
+    float cirrusSheet = pFbm2(jetP);
     float cirrusFibers = pxScale > 0.01 ? (1.0 - abs(pNoise3(jetP * vec3(2.4, 3.6, 2.2) + vec3(4.1, -2.7, 3.3)) * 2.0 - 1.0)) : 0.5;
-    float cirrusFine = pxFine > 0.01 ? (1.0 - abs(pNoise3(jetP * vec3(4.6, 7.0, 4.2) - vec3(1.9, 5.2, -3.8)) * 2.0 - 1.0)) : 0.5;
-    float cirrusRaw = cirrusSheet * 0.64 + (cirrusFibers - 0.5) * 0.34 * pxScale + (cirrusFine - 0.5) * 0.18 * pxFine;
+    float cirrusRaw = cirrusSheet * 0.66 + (cirrusFibers - 0.5) * 0.36 * pxScale;
     float cirrusMask = smoothstep(0.545, 0.795, cirrusRaw) * (0.28 + 0.72 * jetCorridor) * 0.44 * eyeCarve;
 
     float lowerDeck = max(max(cumulusMask, marineStrat * 0.84), vortex * 0.98);
@@ -1022,9 +992,52 @@ const PLANET_NOISE_GLSL = /* glsl */ `
     return vec4(totalDensity, towerHeight, cirrusOnly, marineStrat);
   }
 
-  // Scalar orbital cloud density wrapper shared by surface projected drop-shadows
-  float evalOrbitalCloud(vec3 p, float time, float pxScale, float pxFine) {
-    return evalOrbitalCloudLayers(p, time, pxScale, pxFine).x;
+  // Super-lean cloud density shadow evaluator: ONLY 1 cyclone warp + 1 pFbm2 (~5-6 noise taps total!)
+  float evalCloudShadowFast(vec3 p, float time) {
+    float drift = time * 0.00055;
+    float cd = cos(drift);
+    float sd = sin(drift);
+    vec3 q = vec3(p.x * cd - p.z * sd, p.y, p.x * sd + p.z * cd);
+
+    // 1 fast cyclone warp aligned with the hero hurricane beneath the right wing
+    float vortex = 0.0;
+    float eyeCarve = 1.0;
+    vec3 cCenter = normalize(vec3(0.072, 0.992, 0.098));
+    float dotC = dot(q, cCenter);
+    if (dotC > 0.99696) {
+      vec3 uAxis = normalize(cross(vec3(1.0, 0.0, 0.0), cCenter));
+      vec3 vAxis = cross(cCenter, uAxis);
+      float px = dot(q, uAxis);
+      float py = dot(q, vAxis);
+      float rn = length(vec2(px, py)) / 0.07792;
+      if (rn < 1.0) {
+        float invR = 1.0 - rn;
+        float swirl = invR * invR * 8.8;
+        float cs = cos(swirl);
+        float sn = sin(swirl);
+        float rx = px * cs - py * sn;
+        float ry = px * sn + py * cs;
+        vec3 sp = cCenter * dotC + uAxis * rx + vAxis * ry;
+        float turb = pNoise3(sp * 38.0 + vec3(2.4, -1.7, 3.1));
+        float theta = atan(ry, rx) + (turb - 0.5) * 1.45;
+        float logR = log(rn + 0.032);
+        float arms = pow(clamp(0.5 + 0.5 * sin(theta * 2.0 - logR * 5.0), 0.0, 1.0), 1.35);
+        eyeCarve = smoothstep(0.059, 0.109, rn + (turb - 0.5) * 0.018);
+        float eyeDist = (rn - 0.114) / 0.063;
+        float eyewall = exp(-(eyeDist * eyeDist)) * (0.88 + 0.25 * turb);
+        vortex = clamp((eyewall + pow(invR, 0.68) * (0.18 + 0.82 * arms) * (0.35 + 0.75 * turb)) * eyeCarve, 0.0, 1.0);
+      }
+    }
+
+    // 1 fast macro warp (3 single pNoise3 taps) + 1 pFbm2 (2 taps) aligned with synoptic cloud banks
+    vec3 fastWarp = vec3(
+      pNoise3(q * 14.0 + vec3(4.1, -2.3, 1.7)),
+      pNoise3(q * 14.0 + vec3(-3.2, 5.4, -2.8)),
+      pNoise3(q * 14.0 + vec3(1.9, -4.1, 6.2))
+    ) - 0.5;
+    float deck = pFbm2(q * 17.5 + fastWarp * 1.18);
+    float cumulus = smoothstep(0.505, 0.70, deck) * eyeCarve;
+    return max(cumulus, vortex * 0.96);
   }
 `;
 
@@ -1045,7 +1058,7 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
   planetGroup.position.copy(PLANET_CENTER);
 
   // 1. Infinite-resolution 8K GPU procedural planetary surface (water wind-slicks, sediment plumes, rivers, alpine ranges, cloud shadows)
-  const surfaceGeo = new THREE.SphereGeometry(PLANET_RADIUS, 128, 84);
+  const surfaceGeo = new THREE.SphereGeometry(PLANET_RADIUS, 80, 52);
   const surfaceMat = new THREE.ShaderMaterial({
     uniforms: {
       uSunDir: { value: sunDirection.clone() },
@@ -1242,13 +1255,10 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
         float sunDiff = smoothstep(-0.14, 0.82, ndotl) * topoShade;
         float daySide = smoothstep(-0.18, 0.35, ndotl);
 
-        // Geometrically projected 2-tap 3D cloud drop-shadows cast directly onto water & land below!
+        // Geometrically projected 1-tap fast 3D cloud drop-shadow cast directly onto water & land below
         float shadowDist = 0.0062 / max(ndotl, 0.34);
-        vec3 shadP1 = normalize(P + tL * shadowDist);
-        vec3 shadP2 = normalize(P + tL * (shadowDist * 1.24));
-        float cShadCore = evalOrbitalCloud(shadP1, uTime, pxScale180 * 0.85, pxScale380 * 0.45);
-        float cShadPenumbra = evalOrbitalCloud(shadP2, uTime, pxScale180 * 0.55, 0.0);
-        float cloudOcc = max(cShadCore, cShadPenumbra * 0.65);
+        vec3 shadP = normalize(P + tL * shadowDist);
+        float cloudOcc = evalCloudShadowFast(shadP, uTime);
         float shadowFactor = 1.0 - smoothstep(0.05, 0.80, cloudOcc) * 0.66;
 
         vec3 sunColor = vec3(1.0, 0.92, 0.78);
@@ -1310,7 +1320,7 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
   planetGroup.add(surfaceMesh);
 
   // 2. Volumetric 3-layer ISS orbital cloud deck + swirling hero hurricane eye (radius 4226)
-  const cloudGeo = new THREE.SphereGeometry(PLANET_RADIUS + 26, 112, 72);
+  const cloudGeo = new THREE.SphereGeometry(PLANET_RADIUS + 26, 80, 52);
   const cloudMat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
@@ -1357,19 +1367,16 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
         float cirrusOnly = c0.z;
         float marineCell = c0.w;
 
-        // Multi-step volumetric light-march along tangent sun vector tL for authentic Beer-Lambert self-shadowing
+        // Single fast light-sample along tangent sun vector tL for 3D self-shadowing & sunlit rims
         vec3 tL = normalize(L - N * dot(L, N) + vec3(1e-5));
-        float stepBase = mix(0.0011, 0.0024, 1.0 - pxScale180);
-        vec4 s1 = evalOrbitalCloudLayers(normalize(P + tL * stepBase), uTime, pxScale180 * 0.85, pxScale380 * 0.50);
-        vec4 s2 = evalOrbitalCloudLayers(normalize(P + tL * (stepBase * 2.55)), uTime, pxScale180 * 0.60, 0.0);
-        vec4 s3 = evalOrbitalCloudLayers(normalize(P + tL * (stepBase * 5.20)), uTime, pxScale180 * 0.35, 0.0);
+        float stepDist = mix(0.0022, 0.0044, 1.0 - pxScale180);
+        float sunOcc = evalCloudShadowFast(normalize(P + tL * stepDist), uTime);
 
-        float opticalOcc = s1.x * 0.48 + s2.x * 0.34 + s3.x * 0.18;
-        float heightDelta = (towerH - s1.y) * 1.48 + (density - s1.x) * 1.12;
-        float beerTrans = exp(-opticalOcc * (1.55 + 0.65 * towerH));
-        float sunLit = clamp(beerTrans * 0.72 + 0.34 + heightDelta * 0.62, 0.08, 1.24);
+        float heightDelta = (towerH - sunOcc * 0.88) * 1.35 + (density - sunOcc) * 1.05;
+        float beerTrans = exp(-sunOcc * (1.55 + 0.65 * towerH));
+        float sunLit = clamp(beerTrans * 0.72 + 0.34 + heightDelta * 0.58, 0.08, 1.24);
         // High-altitude thin jet-stream cirrus stays brighter & more translucent than dense lower turrets
-        sunLit = mix(sunLit, clamp(0.84 + (density - s1.x) * 0.45, 0.55, 1.08), cirrusOnly * 0.78);
+        sunLit = mix(sunLit, clamp(0.84 + (density - sunOcc) * 0.45, 0.55, 1.08), cirrusOnly * 0.78);
 
         float ndotl = dot(N, L);
         float daySide = smoothstep(-0.18, 0.42, ndotl);
@@ -1416,7 +1423,7 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
   planetGroup.add(cloudMesh);
 
   // 4. Inner FrontSide razor-thin atmospheric limb glaze (strictly capped below bloom threshold <= 0.65)
-  const innerAtmoGeo = new THREE.SphereGeometry(PLANET_RADIUS + 34, 96, 64);
+  const innerAtmoGeo = new THREE.SphereGeometry(PLANET_RADIUS + 34, 48, 32);
   const innerAtmoMat = new THREE.ShaderMaterial({
     side: THREE.FrontSide,
     transparent: true,
@@ -1470,7 +1477,7 @@ function createPlanetSystem(sunDirection: THREE.Vector3): {
   planetGroup.add(innerAtmoMesh);
 
   // 5. Outer BackSide razor-thin atmospheric horizon curve transitioning crisply into pitch-black space
-  const outerAtmoGeo = new THREE.SphereGeometry(PLANET_RADIUS + 82, 96, 64);
+  const outerAtmoGeo = new THREE.SphereGeometry(PLANET_RADIUS + 82, 48, 32);
   const outerAtmoMat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     transparent: true,

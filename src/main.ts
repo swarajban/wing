@@ -105,12 +105,22 @@ function createInitialMissionState(
   };
 }
 
+interface WingPerfTelemetry {
+  fps: number;
+  emaFrameMs: number;
+  drawCalls: number;
+  triangles: number;
+  programs: number;
+  dpr: number;
+  adaptiveStage: 0 | 1 | 2;
+}
+
 const FilmicLensShader = {
   name: 'FilmicLensShader',
   uniforms: {
     tDiffuse: { value: null as THREE.Texture | null },
     uTime: { value: 0 },
-    uAberration: { value: 0.00055 },
+    uAberration: { value: 0.0 },
     uGrain: { value: 0.014 },
     uVignette: { value: 0.16 },
   },
@@ -142,25 +152,28 @@ const FilmicLensShader = {
       vec2 offset = vUv - 0.5;
       float r2 = dot(offset, offset);
 
-      // Radial 3-channel optical chromatic aberration (zero center blur, subtle cinema edge dispersion)
-      vec2 chromaShift = offset * (r2 * uAberration * 2.0);
       vec4 centerSample = texture2D(tDiffuse, vUv);
-      float r = texture2D(tDiffuse, clamp(vUv + chromaShift, 0.0, 1.0)).r;
-      float g = centerSample.g;
-      float b = texture2D(tDiffuse, clamp(vUv - chromaShift, 0.0, 1.0)).b;
-      vec3 col = clamp(vec3(r, g, b), 0.0, 1.0);
+      vec3 col = centerSample.rgb;
+
+      // 3-tap radial chromatic aberration only on desktop Ultra (uAberration > 0);
+      // 1-tap fast path on mobile and High quality eliminates 2 full-screen texture fetches per pixel.
+      if (uAberration > 0.00001) {
+        vec2 chromaShift = offset * (r2 * uAberration * 2.0);
+        float r = texture2D(tDiffuse, clamp(vUv + chromaShift, 0.0, 1.0)).r;
+        float b = texture2D(tDiffuse, clamp(vUv - chromaShift, 0.0, 1.0)).b;
+        col = vec3(r, col.g, b);
+      }
+      col = clamp(col, 0.0, 1.0);
 
       // Subtle IMAX 70mm filmic S-curve micro-contrast (obsidian blacks, rich midtones, silky highlights)
       vec3 sCurve = col * col * (3.0 - 2.0 * col);
       col = mix(col, sCurve, 0.12);
 
-      // Ultra-fine animated silver-halide luminance film grain weighted toward shadows and midtones
+      // Lightweight animated silver-halide luminance film grain weighted toward shadows and midtones
       vec3 grainSeed = fract(uTime * vec3(0.7548776, 0.5698403, 0.4301597));
-      float n1 = filmHash(gl_FragCoord.xy, grainSeed);
-      float n2 = filmHash(gl_FragCoord.xy + vec2(37.0, 17.0), grainSeed.yzx);
-      float grain = (n1 + n2 - 1.0);
+      float grain = filmHash(gl_FragCoord.xy, grainSeed) * 2.0 - 1.0;
       float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-      float grainWeight = mix(1.0, 0.35, smoothstep(0.35, 0.95, luma));
+      float grainWeight = mix(0.85, 0.30, smoothstep(0.35, 0.95, luma));
       col += grain * uGrain * grainWeight;
 
       // Delicate optical lens corner falloff
@@ -180,12 +193,24 @@ function bootstrap(): void {
     throw new Error('Missing required DOM containers for WING.');
   }
 
+  const isMobileDevice =
+    window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0;
+
   let tuning = loadSavedTuning();
+  let adaptiveStage: 0 | 1 | 2 = 0;
+  let lagAccumSec = 0;
+  let emaFrameMs = 16.67;
+  let currentDpr = 1;
+  let enableChromaticAberration = false;
+  let contextLost = false;
+  let initialPrewarmDone = false;
+  const prewarmedArenas = new Set<ArenaBiome>();
 
   // Renderer setup optimized for crisp mobile WebGL2 performance
+  // EffectComposer renders to offscreen FBOs, so antialias: false avoids wasted mobile MSAA bandwidth.
   const renderer = new THREE.WebGLRenderer({
     canvas,
-    antialias: true,
+    antialias: false,
     powerPreference: 'high-performance',
     stencil: false,
   });
@@ -194,6 +219,7 @@ function bootstrap(): void {
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.info.autoReset = false;
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x02040a);
@@ -205,14 +231,17 @@ function bootstrap(): void {
     22000
   );
 
-  // Environment map & post-processing bloom
+  // Environment map & post-processing pipeline (half-res Bloom cuts GPU fill-rate by 4x)
   const envMap = createSpaceEnvMap(renderer);
   scene.environment = envMap;
 
   const composer = new EffectComposer(renderer);
   const renderPass = new RenderPass(scene, camera);
   const bloomPass = new UnrealBloomPass(
-    new THREE.Vector2(window.innerWidth, window.innerHeight),
+    new THREE.Vector2(
+      Math.max(1, Math.floor(window.innerWidth * 0.5)),
+      Math.max(1, Math.floor(window.innerHeight * 0.5))
+    ),
     0.28,
     0.36,
     1.18
@@ -263,6 +292,38 @@ function bootstrap(): void {
     }
   );
 
+  /**
+   * Pre-compiles every shader in the active arena + ships + combat + VFX pools up front
+   * so mid-combat lasers, missiles, explosions, and shields never trigger WebGL stall frames.
+   */
+  function prewarmSceneShaders(): void {
+    const hiddenObjects: THREE.Object3D[] = [];
+    const inactiveArenaGroup =
+      tuning.arena === 'planetary' ? orbitalArena.group : planetaryArena.group;
+    try {
+      const revealSubtree = (obj: THREE.Object3D): void => {
+        if (obj === inactiveArenaGroup) return;
+        if (!(obj instanceof THREE.Light) && !obj.visible) {
+          hiddenObjects.push(obj);
+          obj.visible = true;
+        }
+        const children = obj.children;
+        for (let i = 0; i < children.length; i++) {
+          revealSubtree(children[i]);
+        }
+      };
+      revealSubtree(scene);
+      renderer.compile(scene, camera);
+      prewarmedArenas.add(tuning.arena);
+    } catch (err) {
+      console.warn('[WING] Shader prewarm skipped:', err);
+    } finally {
+      for (let i = 0; i < hiddenObjects.length; i++) {
+        hiddenObjects[i].visible = false;
+      }
+    }
+  }
+
   function applyArenaBiome(arena: ArenaBiome, resetFlight: boolean): void {
     tuning = { ...tuning, arena };
     mission.arena = arena;
@@ -274,7 +335,7 @@ function bootstrap(): void {
     const isPlanetary = arena === 'planetary';
     orbitalArena.group.visible = !isPlanetary;
     planetaryArena.group.visible = isPlanetary;
-    const shadowsAllowed = tuning.graphicsQuality !== 'performance';
+    const shadowsAllowed = tuning.graphicsQuality !== 'performance' && adaptiveStage < 2;
     orbitalArena.sunLight.castShadow = !isPlanetary && shadowsAllowed;
     planetaryArena.sunLight.castShadow = isPlanetary && shadowsAllowed;
     scene.background = new THREE.Color(isPlanetary ? 0x2c689c : 0x02040b);
@@ -289,6 +350,10 @@ function bootstrap(): void {
       valkyrie.group.position.copy(player.position);
       valkyrie.group.quaternion.copy(player.quaternion);
       cameraRig.reset(player, tuning);
+    }
+
+    if (initialPrewarmDone && !prewarmedArenas.has(arena) && !contextLost) {
+      prewarmSceneShaders();
     }
 
     hud.setSelectedArena(arena);
@@ -378,11 +443,19 @@ function bootstrap(): void {
   const tuningLab = new TuningLab(tuningRoot, tuning, {
     onChange: (nextTuning) => {
       const arenaChanged = nextTuning.arena !== tuning.arena;
+      const qualityChanged = nextTuning.graphicsQuality !== tuning.graphicsQuality;
+      const qualityPresetReselected =
+        !qualityChanged && JSON.stringify(nextTuning) === JSON.stringify(tuning);
       tuning = nextTuning;
       audio.setEnabled(tuning.audioEnabled);
       haptics.setEnabled(tuning.hapticsEnabled);
       hud.setAudioMuted(!tuning.audioEnabled);
       hud.setMechanics(tuning.mechanics);
+      if (qualityChanged || qualityPresetReselected) {
+        adaptiveStage = 0;
+        lagAccumSec = 0;
+        emaFrameMs = 16.67;
+      }
       applyGraphicsQuality();
       saveTuning(tuning);
       if (arenaChanged) {
@@ -418,55 +491,141 @@ function bootstrap(): void {
     },
   });
 
+  // Read-only debug telemetry for automated performance verification
+  const perfTelemetry: WingPerfTelemetry = {
+    fps: 60,
+    emaFrameMs: 16.67,
+    drawCalls: 0,
+    triangles: 0,
+    programs: 0,
+    dpr: 1,
+    adaptiveStage: 0,
+  };
+  (window as unknown as { __WING_PERF?: WingPerfTelemetry }).__WING_PERF = perfTelemetry;
+
   // Apply initial biome, Valkyrie transform, and camera rig
   applyArenaBiome(tuning.arena, true);
 
+  function setSunShadowMapSize(light: THREE.DirectionalLight, size: number): void {
+    if (light.shadow.mapSize.x === size && light.shadow.mapSize.y === size) return;
+    light.shadow.mapSize.set(size, size);
+    if (light.shadow.map) {
+      light.shadow.map.dispose();
+      light.shadow.map = null;
+    }
+    light.shadow.needsUpdate = true;
+  }
+
   function applyGraphicsQuality(): void {
     const nativeDpr = window.devicePixelRatio || 1;
-    let maxDpr = 1.65;
-    const shadowsEnabled = tuning.graphicsQuality !== 'performance';
-    renderer.shadowMap.enabled = shadowsEnabled;
+    const prevShadowsEnabled = renderer.shadowMap.enabled;
     const isPlanetary = tuning.arena === 'planetary';
-    orbitalArena.sunLight.castShadow = !isPlanetary && shadowsEnabled;
-    planetaryArena.sunLight.castShadow = isPlanetary && shadowsEnabled;
+    let targetDpr = 1.0;
+    let shadowsEnabled = false;
+    let shadowSize = 1024;
 
     if (tuning.graphicsQuality === 'performance') {
-      maxDpr = 1.15;
+      targetDpr = 1.0;
+      shadowsEnabled = false;
       bloomPass.enabled = false;
       filmicPass.enabled = false;
+      enableChromaticAberration = false;
     } else if (tuning.graphicsQuality === 'ultra') {
-      maxDpr = 2.0;
-      bloomPass.enabled = true;
+      targetDpr = Math.min(nativeDpr, isMobileDevice ? 1.35 : 1.85);
+      shadowsEnabled = adaptiveStage < 2;
+      shadowSize = 1024;
+      bloomPass.enabled = adaptiveStage < 2;
       bloomPass.strength = 0.32;
       bloomPass.radius = 0.40;
       bloomPass.threshold = 1.14;
-      filmicPass.enabled = true;
+      filmicPass.enabled = adaptiveStage === 0;
       filmicPass.uniforms.uGrain.value = 0.017;
+      enableChromaticAberration = !isMobileDevice && adaptiveStage === 0;
     } else {
-      maxDpr = 1.65;
-      bloomPass.enabled = true;
+      targetDpr = Math.min(nativeDpr, isMobileDevice ? 1.15 : 1.5);
+      shadowsEnabled = adaptiveStage < 2;
+      shadowSize = isMobileDevice ? 512 : 1024;
+      bloomPass.enabled = adaptiveStage < 2;
       bloomPass.strength = 0.28;
       bloomPass.radius = 0.36;
       bloomPass.threshold = 1.18;
-      filmicPass.enabled = true;
+      filmicPass.enabled = adaptiveStage === 0;
       filmicPass.uniforms.uGrain.value = 0.014;
+      enableChromaticAberration = false;
+    }
+
+    if (adaptiveStage >= 1) {
+      targetDpr = 1.0;
+    }
+
+    renderer.shadowMap.enabled = shadowsEnabled;
+    orbitalArena.sunLight.castShadow = !isPlanetary && shadowsEnabled;
+    planetaryArena.sunLight.castShadow = isPlanetary && shadowsEnabled;
+    if (shadowsEnabled) {
+      setSunShadowMapSize(orbitalArena.sunLight, shadowSize);
+      setSunShadowMapSize(planetaryArena.sunLight, shadowSize);
+    }
+
+    if (!enableChromaticAberration) {
+      filmicPass.uniforms.uAberration.value = 0;
     }
 
     const w = window.innerWidth;
     const h = Math.max(1, window.innerHeight);
-    const dpr = Math.min(nativeDpr, maxDpr);
-    renderer.setPixelRatio(dpr);
+    currentDpr = targetDpr;
+    renderer.setPixelRatio(currentDpr);
     renderer.setSize(w, h, false);
-    composer.setPixelRatio(dpr);
+    composer.setPixelRatio(currentDpr);
     composer.setSize(w, h);
-    bloomPass.resolution.set(w, h);
+    // Half-resolution Bloom looks identical (Gaussian blur) and cuts Bloom GPU fill-rate by 4x
+    const bloomW = Math.max(1, Math.floor(w * 0.5));
+    const bloomH = Math.max(1, Math.floor(h * 0.5));
+    bloomPass.resolution.set(bloomW, bloomH);
+    bloomPass.setSize(bloomW, bloomH);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
+
+    perfTelemetry.dpr = currentDpr;
+    perfTelemetry.adaptiveStage = adaptiveStage;
+
+    if (initialPrewarmDone && !prevShadowsEnabled && shadowsEnabled && !contextLost) {
+      prewarmSceneShaders();
+    }
   }
 
   applyGraphicsQuality();
+  prewarmSceneShaders();
+  initialPrewarmDone = true;
+  perfTelemetry.programs = renderer.info.programs?.length ?? 0;
+
   window.addEventListener('resize', applyGraphicsQuality);
   window.visualViewport?.addEventListener('resize', applyGraphicsQuality);
+
+  // WebGL context-loss safety so OS GPU reclamation never leaves the game permanently frozen
+  canvas.addEventListener(
+    'webglcontextlost',
+    (e) => {
+      e.preventDefault();
+      contextLost = true;
+      lagAccumSec = 0;
+      console.warn('[WING] WebGL context lost — pausing render until GPU context restores');
+    },
+    false
+  );
+  canvas.addEventListener(
+    'webglcontextrestored',
+    () => {
+      contextLost = false;
+      lagAccumSec = 0;
+      prewarmedArenas.clear();
+      console.warn('[WING] WebGL context restored — rebuilding render targets and shaders');
+      applyGraphicsQuality();
+      prewarmSceneShaders();
+      perfTelemetry.programs = renderer.info.programs?.length ?? 0;
+      lastTime = performance.now();
+    },
+    false
+  );
 
   // Main animation loop
   let lastTime = performance.now();
@@ -474,6 +633,8 @@ function bootstrap(): void {
   let wasBoosting = false;
   let smoothAberration = 0.00055;
   let smoothVignette = 0.16;
+  let lastPerfPublishMs = lastTime;
+  let perfFrameCount = 0;
 
   const tempVel = new THREE.Vector3();
 
@@ -503,9 +664,21 @@ function bootstrap(): void {
   function frame(now: number): void {
     requestAnimationFrame(frame);
 
-    const realDt = Math.min((now - lastTime) / 1000, 0.05);
+    const rawDeltaMs = Math.max(0, now - lastTime);
     lastTime = now;
+
+    if (contextLost) {
+      return;
+    }
+
+    const realDt = Math.min(rawDeltaMs / 1000, 0.05);
     elapsed += realDt;
+
+    // Smooth rolling frame time from real performance.now() delta (ignoring background tab pauses)
+    if (rawDeltaMs > 0 && rawDeltaMs < 500) {
+      const clampedFrameMs = Math.min(rawDeltaMs, 250);
+      emaFrameMs = emaFrameMs * 0.9 + clampedFrameMs * 0.1;
+    }
 
     const input = inputManager.getInput();
 
@@ -660,26 +833,69 @@ function bootstrap(): void {
 
     inputManager.consumeOneShots();
 
+    // Automatic frame-time thermal/lag safeguard (live unpaused gameplay only)
+    const isLiveGameplay =
+      mission.phase === 'active' &&
+      !tuningLab.isOpen() &&
+      player.hitstopTimer <= 0 &&
+      !document.hidden;
+
+    if (isLiveGameplay && tuning.graphicsQuality !== 'performance') {
+      const frameStepSec = Math.min(rawDeltaMs / 1000, 0.25);
+      if (adaptiveStage === 0) {
+        if (emaFrameMs > 42) {
+          lagAccumSec += frameStepSec;
+          if (lagAccumSec >= 2.5) {
+            adaptiveStage = 1;
+            lagAccumSec = 0;
+            applyGraphicsQuality();
+            console.warn('[WING] Auto-perf Stage 1: lowered pixel ratio');
+          }
+        } else {
+          lagAccumSec = 0;
+        }
+      } else if (adaptiveStage === 1) {
+        if (emaFrameMs > 45) {
+          lagAccumSec += frameStepSec;
+          if (lagAccumSec >= 2.5) {
+            adaptiveStage = 2;
+            lagAccumSec = 0;
+            applyGraphicsQuality();
+            console.warn('[WING] Auto-perf Stage 2: performance render mode');
+          }
+        } else {
+          lagAccumSec = 0;
+        }
+      }
+    } else {
+      lagAccumSec = 0;
+    }
+
     if (filmicPass.enabled) {
-      const impactKick = Math.min(
-        1,
-        Math.max(
-          player.damageFlash * 0.9,
-          player.shieldFlash * 0.65,
-          player.killConfirmTimer * 0.75,
-          player.hitstopTimer > 0 ? 1.0 : 0,
-          player.incomingMissileEvadeNow ? 0.65 : 0
-        )
-      );
-      const gKick = THREE.MathUtils.clamp((player.gForce - 4.5) / 4.5, 0, 1) * 0.55;
-      const targetAberration = 0.00055 + Math.max(impactKick, gKick) * 0.0042;
-      const aberrationLambda = targetAberration > smoothAberration ? 18 : 7.5;
-      smoothAberration = THREE.MathUtils.damp(
-        smoothAberration,
-        targetAberration,
-        aberrationLambda,
-        realDt
-      );
+      if (enableChromaticAberration) {
+        const impactKick = Math.min(
+          1,
+          Math.max(
+            player.damageFlash * 0.9,
+            player.shieldFlash * 0.65,
+            player.killConfirmTimer * 0.75,
+            player.hitstopTimer > 0 ? 1.0 : 0,
+            player.incomingMissileEvadeNow ? 0.65 : 0
+          )
+        );
+        const gKick = THREE.MathUtils.clamp((player.gForce - 4.5) / 4.5, 0, 1) * 0.55;
+        const targetAberration = 0.00055 + Math.max(impactKick, gKick) * 0.0042;
+        const aberrationLambda = targetAberration > smoothAberration ? 18 : 7.5;
+        smoothAberration = THREE.MathUtils.damp(
+          smoothAberration,
+          targetAberration,
+          aberrationLambda,
+          realDt
+        );
+        filmicPass.uniforms.uAberration.value = smoothAberration;
+      } else {
+        filmicPass.uniforms.uAberration.value = 0;
+      }
 
       const boostNorm =
         mission.phase === 'active'
@@ -695,14 +911,28 @@ function bootstrap(): void {
       smoothVignette = THREE.MathUtils.damp(smoothVignette, targetVignette, 5.5, realDt);
 
       filmicPass.uniforms.uTime.value = elapsed % 1000;
-      filmicPass.uniforms.uAberration.value = smoothAberration;
       filmicPass.uniforms.uVignette.value = smoothVignette;
     }
 
+    renderer.info.reset();
     if (bloomPass.enabled || filmicPass.enabled) {
       composer.render();
     } else {
       renderer.render(scene, camera);
+    }
+
+    perfFrameCount++;
+    const perfWindowMs = now - lastPerfPublishMs;
+    if (perfWindowMs >= 500) {
+      perfTelemetry.fps = Math.round(((perfFrameCount * 1000) / perfWindowMs) * 10) / 10;
+      perfTelemetry.emaFrameMs = Math.round(emaFrameMs * 100) / 100;
+      perfTelemetry.drawCalls = renderer.info.render.calls;
+      perfTelemetry.triangles = renderer.info.render.triangles;
+      perfTelemetry.programs = renderer.info.programs?.length ?? 0;
+      perfTelemetry.dpr = currentDpr;
+      perfTelemetry.adaptiveStage = adaptiveStage;
+      perfFrameCount = 0;
+      lastPerfPublishMs = now;
     }
   }
 

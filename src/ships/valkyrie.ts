@@ -418,10 +418,11 @@ interface BattleDamageUniforms {
 }
 
 /**
- * Injects real-time procedural 3D object-space battle damage into a MeshStandardMaterial:
- * - uDamage > 0.22: charred carbon blast-scorch patches (#141214, higher roughness, lower metalness)
- * - uDamage > 0.45: glowing cherry-orange -> molten-amber laser-burn gashes & cracked hot armor seams
- * - uDamage > 0.70: erratic electric micro-spark flickers along damaged panel seams
+ * Injects ultra-lean real-time procedural 3D object-space battle damage into a MeshStandardMaterial:
+ * - Early-outs on `uDamage > 0.01` so pristine hulls pay near-zero fragment cost
+ * - 1-octave trig/hash 3D scorch & streak function (~4-6 ALU ops, instant iOS Metal compile)
+ * - Visible charred carbon blast-scorch patches, glowing cherry-orange -> molten-amber streaks,
+ *   and critical electric micro-spark flickers as hull damage climbs
  */
 function applyHullBattleDamageShader(
   mat: THREE.MeshStandardMaterial,
@@ -460,40 +461,14 @@ function applyHullBattleDamageShader(
         uniform float uDamageSeed;
         uniform float uTime;
 
-        float bd_hash31(vec3 p) {
-          p = fract(p * 0.1031);
-          p += dot(p, p.yzx + 33.33);
-          return fract((p.x + p.y) * p.z);
+        // Ultra-fast 1-octave trig 3D scorch field (~4 ALU ops, zero loops)
+        float bd_scorch3(vec3 p) {
+          vec3 s = sin(p + cos(p.yzx * 1.43 + p.zxy * 0.71));
+          return dot(s, vec3(0.18, 0.16, 0.16)) + 0.5;
         }
 
-        float bd_noise3(vec3 p) {
-          vec3 i = floor(p);
-          vec3 f = fract(p);
-          f = f * f * (3.0 - 2.0 * f);
-          float n000 = bd_hash31(i + vec3(0.0, 0.0, 0.0));
-          float n100 = bd_hash31(i + vec3(1.0, 0.0, 0.0));
-          float n010 = bd_hash31(i + vec3(0.0, 1.0, 0.0));
-          float n110 = bd_hash31(i + vec3(1.0, 1.0, 0.0));
-          float n001 = bd_hash31(i + vec3(0.0, 0.0, 1.0));
-          float n101 = bd_hash31(i + vec3(1.0, 0.0, 1.0));
-          float n011 = bd_hash31(i + vec3(0.0, 1.0, 1.0));
-          float n111 = bd_hash31(i + vec3(1.0, 1.0, 1.0));
-          float nx00 = mix(n000, n100, f.x);
-          float nx10 = mix(n010, n110, f.x);
-          float nx01 = mix(n001, n101, f.x);
-          float nx11 = mix(n011, n111, f.x);
-          return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
-        }
-
-        float bd_fbm3(vec3 p) {
-          float v = 0.0;
-          float a = 0.52;
-          for (int i = 0; i < 3; i++) {
-            v += a * bd_noise3(p);
-            p = p * 2.07 + vec3(11.7, 5.3, 17.1);
-            a *= 0.48;
-          }
-          return v;
+        float bd_hash1(vec3 p) {
+          return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
         }
         `,
       )
@@ -503,19 +478,18 @@ function applyHullBattleDamageShader(
         #include <color_fragment>
         float bdCharMask = 0.0;
         vec3 bdDamageEmissive = vec3(0.0);
-        if (uDamage > 0.22) {
+        if (uDamage > 0.01) {
           vec3 seedOff = vec3(uDamageSeed * 1.37, uDamageSeed * 2.91, uDamageSeed * 0.73);
-          vec3 scorchP = vObjPos * vec3(0.72, 0.85, 0.52) + seedOff;
-          float baseField = bd_fbm3(scorchP);
-          vec3 gashP = vObjPos * vec3(1.48, 1.65, 0.68) + seedOff * 1.7 + vec3(baseField * 1.25);
-          float gashField = 1.0 - abs(bd_noise3(gashP) * 2.0 - 1.0);
-          float gashRidge = pow(clamp(gashField, 0.0, 1.0), 4.2);
+          vec3 scorchP = vObjPos * vec3(0.95, 1.12, 0.68) + seedOff;
+          float baseField = bd_scorch3(scorchP);
+          float streakWave = sin(dot(scorchP, vec3(1.85, 2.15, 0.78)) + baseField * 4.4);
+          float streakRidge = pow(clamp(1.0 - abs(streakWave), 0.0, 1.0), 4.5);
 
-          float dmgChar = smoothstep(0.22, 0.95, uDamage);
-          float threshold = mix(0.74, 0.34, dmgChar);
-          float patchMask = smoothstep(threshold, threshold + 0.16, baseField + gashRidge * 0.18);
-          float sootHalo = smoothstep(threshold - 0.14, threshold + 0.06, baseField) * 0.55;
-          float charGain = smoothstep(0.22, 0.38, uDamage);
+          float dmgChar = smoothstep(0.04, 0.94, uDamage);
+          float threshold = mix(0.78, 0.34, dmgChar);
+          float patchMask = smoothstep(threshold, threshold + 0.15, baseField + streakRidge * 0.22);
+          float sootHalo = smoothstep(threshold - 0.14, threshold + 0.05, baseField) * 0.55;
+          float charGain = smoothstep(0.02, 0.30, uDamage);
           bdCharMask = clamp(max(patchMask, sootHalo) * charGain, 0.0, 1.0);
 
           // Charred carbon blast-scorch (#141214 in linear space) + feathered outer soot rim
@@ -524,41 +498,32 @@ function applyHullBattleDamageShader(
           diffuseColor.rgb = mix(diffuseColor.rgb, sootTint, sootHalo * charGain * 0.72);
           diffuseColor.rgb = mix(diffuseColor.rgb, charCarbon, patchMask * charGain * 0.92);
 
-          // Below 55% hull (uDamage > 0.45): cherry-orange -> molten-amber laser-burn gashes & hot cracked seams
-          if (uDamage > 0.45) {
-            float moltenLvl = smoothstep(0.45, 0.95, uDamage);
+          // Glowing cherry-orange -> molten-amber plasma burns & molten hull streaks
+          if (uDamage > 0.35) {
+            float moltenLvl = smoothstep(0.35, 0.95, uDamage);
             float rimBand = smoothstep(threshold - 0.03, threshold + 0.045, baseField)
-                          * (1.0 - smoothstep(threshold + 0.045, threshold + 0.135, baseField));
-            float crackNoise = 1.0 - abs(bd_noise3(vObjPos * 3.1 + seedOff * 2.3 + vec3(baseField * 1.6)) * 2.0 - 1.0);
-            float hotCrack = pow(clamp(crackNoise, 0.0, 1.0), 6.0) * (0.35 + 0.65 * patchMask);
-            float burnGash = (rimBand * 0.95 + hotCrack * 1.45 + gashRidge * patchMask * 0.85) * moltenLvl;
+                          * (1.0 - smoothstep(threshold + 0.045, threshold + 0.14, baseField));
+            float hotStreak = streakRidge * (0.45 + 0.55 * patchMask);
+            float burnGash = (rimBand * 0.95 + hotStreak * 1.45) * moltenLvl;
 
             float heatPulse = 0.78 + 0.22 * sin(uTime * 3.8 + baseField * 11.0 + uDamageSeed);
-            float hotCore = clamp(hotCrack * 1.35 + gashRidge * 0.75 * moltenLvl, 0.0, 1.0);
-            vec3 cherryOrange = vec3(0.96, 0.14, 0.02);
-            vec3 moltenAmber = vec3(1.0, 0.56, 0.08);
-            vec3 whiteHotEdge = vec3(1.0, 0.92, 0.58);
-            vec3 emberCol = mix(cherryOrange, moltenAmber, clamp(burnGash * 1.15, 0.0, 1.0));
-            emberCol = mix(emberCol, whiteHotEdge, pow(hotCore, 2.2) * 0.75);
-
+            vec3 emberCol = mix(vec3(0.96, 0.14, 0.02), vec3(1.0, 0.56, 0.08), clamp(burnGash * 1.15, 0.0, 1.0));
+            emberCol = mix(emberCol, vec3(1.0, 0.92, 0.58), clamp(hotStreak * moltenLvl * 0.85, 0.0, 1.0));
             bdDamageEmissive += emberCol * burnGash * heatPulse * (1.45 + moltenLvl * 1.40);
           }
 
-          // Below 30% hull (uDamage > 0.70): occasional erratic electric micro-spark flickers along damaged panel seams
-          if (uDamage > 0.70) {
-            float critLvl = smoothstep(0.70, 0.98, uDamage);
-            vec3 sparkCell = floor(vObjPos * 2.6 + seedOff * 0.5);
-            float cellId = bd_hash31(sparkCell);
-            float rate = 9.0 + cellId * 11.0;
-            float phase = uTime * rate + cellId * 37.0;
-            float timeBucket = floor(phase);
+          // Critical damage (<32% hull): erratic electric micro-spark flickers along damaged streaks
+          if (uDamage > 0.68) {
+            float critLvl = smoothstep(0.68, 0.98, uDamage);
+            vec3 sparkCell = floor(vObjPos * 2.5 + seedOff * 0.5);
+            float cellId = bd_hash1(sparkCell);
+            float phase = uTime * (9.0 + cellId * 11.0) + cellId * 37.0;
+            float strobe = step(0.86 - critLvl * 0.11, bd_hash1(sparkCell + floor(phase) * 0.19));
             float fracPhase = fract(phase);
-            float strobe = step(0.86 - critLvl * 0.11, bd_hash31(sparkCell + vec3(timeBucket * 0.13, timeBucket * 0.29, uDamageSeed * 0.1)));
-            float seamLine = pow(clamp(1.0 - abs(bd_noise3(vObjPos * 5.8 + seedOff * 3.1 + vec3(0.0, uTime * 0.35, 0.0)) * 2.0 - 1.0), 0.0, 1.0), 8.5);
-            float localPulse = smoothstep(0.0, 0.14, fracPhase) * (1.0 - smoothstep(0.18, 0.58, fracPhase));
-            float sparkMask = seamLine * strobe * localPulse * (0.35 + 0.65 * bdCharMask) * critLvl;
-            vec3 sparkCol = mix(vec3(0.32, 0.84, 1.0), vec3(0.96, 0.98, 1.0), clamp(seamLine * 1.4, 0.0, 1.0));
-            bdDamageEmissive += sparkCol * sparkMask * 4.5;
+            float localPulse = smoothstep(0.0, 0.14, fracPhase) * (1.0 - smoothstep(0.18, 0.56, fracPhase));
+            float sparkMask = streakRidge * strobe * localPulse * (0.35 + 0.65 * bdCharMask) * critLvl;
+            vec3 sparkCol = mix(vec3(0.32, 0.84, 1.0), vec3(0.96, 0.98, 1.0), streakRidge);
+            bdDamageEmissive += sparkCol * sparkMask * 4.2;
           }
         }
         `,
@@ -828,7 +793,7 @@ function createValkyrieMuzzleTextures(): THREE.CanvasTexture[] {
  * with controlled HDR output so the dark metallic nozzle lips stay razor-sharp under bloom.
  */
 function createPlumeShaderMaterial(seed: number): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
+  const mat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
@@ -924,6 +889,8 @@ function createPlumeShaderMaterial(seed: number): THREE.ShaderMaterial {
       }
     `,
   });
+  mat.customProgramCacheKey = () => 'wing_valkyrie_plume';
+  return mat;
 }
 
 /**
@@ -933,7 +900,7 @@ function createPlumeShaderMaterial(seed: number): THREE.ShaderMaterial {
  * and supersonic helical vapor shimmer.
  */
 function createWingtipVaporMaterial(seed: number): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
+  const mat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
@@ -1007,6 +974,8 @@ function createWingtipVaporMaterial(seed: number): THREE.ShaderMaterial {
       }
     `,
   });
+  mat.customProgramCacheKey = () => 'wing_valkyrie_vapor';
+  return mat;
 }
 
 /**
@@ -1020,7 +989,7 @@ function createWingtipVaporMaterial(seed: number): THREE.ShaderMaterial {
  *   torpedo crimson-magenta chromatic splash) + low-shield (<45%) amber-white strain crackle under fire
  */
 function createHexShieldMaterial(): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
+  const mat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
@@ -1408,6 +1377,8 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
       }
     `,
   });
+  mat.customProgramCacheKey = () => 'wing_valkyrie_shield';
+  return mat;
 }
 
 /**
@@ -2559,11 +2530,6 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   engineLight.position.set(0, 0, 6.4);
   group.add(engineLight);
 
-  // Pooled shared electric blue-violet muzzle flash PointLight casting plasma glint onto firing wingtips
-  const muzzleLight = new THREE.PointLight(0x5a78ff, 0, 11, 2);
-  muzzleLight.position.set(0, 0, -1.0);
-  group.add(muzzleLight);
-
   // =========================================================================
   // 9. SHIP-SHAPED CONFORMAL HEXAGONAL ENERGY SHIELD SHELL (FUSELAGE + 4 WINGS)
   // =========================================================================
@@ -2591,8 +2557,6 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   let smoothBoost = 0.0;
   let smoothVapor = 0.0;
   let rechargeAlpha = 0.0;
-  let muzzleLightTimer = 0.0;
-  let muzzleLightPeak = 5.8;
   let wasDamaged = false;
 
   // 4-slot simultaneous localized weapon-typed impact ring buffer
@@ -2749,11 +2713,6 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
       }
     }
 
-    if (muzzleLightTimer > 0) {
-      muzzleLightTimer = Math.max(0, muzzleLightTimer - safeDt * 11.5);
-      muzzleLight.intensity = muzzleLightTimer * muzzleLightTimer * muzzleLightPeak;
-    }
-
     // 2. Translucent Mach shock-diamond plumes & controlled jewel-like cyan turbine cores
     const targetThrottle = THREE.MathUtils.clamp(state.throttle, 0.08, 1.65);
     const boostFromThrottle = THREE.MathUtils.clamp((state.throttle - 0.95) / 0.55, 0, 1.1);
@@ -2906,23 +2865,6 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
       THREE.MathUtils.lerp(2.85, 3.15, tempT),
     );
     w.barrelGlowMat.opacity = 0.85;
-
-    // Position pooled blue-violet PointLight beside the firing muzzle with matching intensity & color jitter
-    const rotZ = w.pivot.rotation.z;
-    const mx = w.muzzleMarker.position.x;
-    muzzleLight.position.set(
-      w.pivot.position.x + mx * Math.cos(rotZ),
-      w.pivot.position.y + mx * Math.sin(rotZ),
-      w.pivot.position.z + w.muzzleMarker.position.z + 0.75,
-    );
-    muzzleLight.color.setRGB(
-      THREE.MathUtils.lerp(0.28, 0.56, tempT),
-      THREE.MathUtils.lerp(0.84, 0.42, tempT),
-      1.0,
-    );
-    muzzleLightPeak = 4.9 + Math.random() * 2.5;
-    muzzleLightTimer = 1.0;
-    muzzleLight.intensity = muzzleLightPeak;
   }
 
   // Initialize wing stance cleanly at combat X-stance on creation

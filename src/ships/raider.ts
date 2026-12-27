@@ -738,11 +738,12 @@ interface RaiderBattleDamageUniforms {
 }
 
 /**
- * Injects real-time procedural 3D object-space battle damage into the VEX Raider's armorMat:
- * - Each spawned Raider uses its own unique random uDamageSeed so every enemy scorches uniquely
- * - uDamage > 0.22: charred carbon blast-scorch patches (#141214, higher roughness, low metalness)
- * - uDamage > 0.45: glowing cherry-orange -> molten-amber laser-burn gashes & hot cracked armor seams
- * - uDamage > 0.70: occasional erratic electric micro-spark flickers along damaged panel seams
+ * Injects ultra-lean real-time procedural 3D object-space battle damage into the VEX Raider's armorMat:
+ * - Each spawned Raider uses its own unique random uDamageSeed while sharing one compiled WebGLProgram
+ * - Early-outs on `uDamage > 0.01` so pristine hulls pay near-zero fragment cost
+ * - 1-octave trig/hash 3D scorch & streak function (~4-6 ALU ops, instant iOS Metal compile)
+ * - Visible charred carbon blast-scorch patches, glowing cherry-orange -> molten-amber plasma streaks,
+ *   and erratic micro-spark flickers along damaged armor as hull drops
  */
 function applyRaiderBattleDamageShader(
   mat: THREE.MeshStandardMaterial,
@@ -781,40 +782,14 @@ function applyRaiderBattleDamageShader(
         uniform float uDamageSeed;
         uniform float uTime;
 
-        float rbd_hash31(vec3 p) {
-          p = fract(p * 0.1031);
-          p += dot(p, p.yzx + 33.33);
-          return fract((p.x + p.y) * p.z);
+        // Ultra-fast 1-octave trig 3D scorch field (~4 ALU ops, zero loops)
+        float rbd_scorch3(vec3 p) {
+          vec3 s = sin(p + cos(p.yzx * 1.47 + p.zxy * 0.73));
+          return dot(s, vec3(0.18, 0.16, 0.16)) + 0.5;
         }
 
-        float rbd_noise3(vec3 p) {
-          vec3 i = floor(p);
-          vec3 f = fract(p);
-          f = f * f * (3.0 - 2.0 * f);
-          float n000 = rbd_hash31(i + vec3(0.0, 0.0, 0.0));
-          float n100 = rbd_hash31(i + vec3(1.0, 0.0, 0.0));
-          float n010 = rbd_hash31(i + vec3(0.0, 1.0, 0.0));
-          float n110 = rbd_hash31(i + vec3(1.0, 1.0, 0.0));
-          float n001 = rbd_hash31(i + vec3(0.0, 0.0, 1.0));
-          float n101 = rbd_hash31(i + vec3(1.0, 0.0, 1.0));
-          float n011 = rbd_hash31(i + vec3(0.0, 1.0, 1.0));
-          float n111 = rbd_hash31(i + vec3(1.0, 1.0, 1.0));
-          float nx00 = mix(n000, n100, f.x);
-          float nx10 = mix(n010, n110, f.x);
-          float nx01 = mix(n001, n101, f.x);
-          float nx11 = mix(n011, n111, f.x);
-          return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
-        }
-
-        float rbd_fbm3(vec3 p) {
-          float v = 0.0;
-          float a = 0.52;
-          for (int i = 0; i < 3; i++) {
-            v += a * rbd_noise3(p);
-            p = p * 2.09 + vec3(13.1, 7.7, 19.3);
-            a *= 0.48;
-          }
-          return v;
+        float rbd_hash1(vec3 p) {
+          return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
         }
         `,
       )
@@ -824,19 +799,18 @@ function applyRaiderBattleDamageShader(
         #include <color_fragment>
         float rbdCharMask = 0.0;
         vec3 rbdDamageEmissive = vec3(0.0);
-        if (uDamage > 0.22) {
+        if (uDamage > 0.01) {
           vec3 seedOff = vec3(uDamageSeed * 1.43, uDamageSeed * 2.71, uDamageSeed * 0.89);
-          vec3 scorchP = vObjPos * vec3(0.68, 0.82, 0.54) + seedOff;
-          float baseField = rbd_fbm3(scorchP);
-          vec3 gashP = vObjPos * vec3(1.42, 1.55, 0.72) + seedOff * 1.65 + vec3(baseField * 1.25);
-          float gashField = 1.0 - abs(rbd_noise3(gashP) * 2.0 - 1.0);
-          float gashRidge = pow(clamp(gashField, 0.0, 1.0), 4.0);
+          vec3 scorchP = vObjPos * vec3(0.92, 1.08, 0.70) + seedOff;
+          float baseField = rbd_scorch3(scorchP);
+          float streakWave = sin(dot(scorchP, vec3(1.82, 2.08, 0.84)) + baseField * 4.3);
+          float streakRidge = pow(clamp(1.0 - abs(streakWave), 0.0, 1.0), 4.4);
 
-          float dmgChar = smoothstep(0.22, 0.95, uDamage);
-          float threshold = mix(0.73, 0.33, dmgChar);
-          float patchMask = smoothstep(threshold, threshold + 0.16, baseField + gashRidge * 0.18);
-          float sootHalo = smoothstep(threshold - 0.14, threshold + 0.06, baseField) * 0.55;
-          float charGain = smoothstep(0.22, 0.38, uDamage);
+          float dmgChar = smoothstep(0.04, 0.94, uDamage);
+          float threshold = mix(0.77, 0.33, dmgChar);
+          float patchMask = smoothstep(threshold, threshold + 0.15, baseField + streakRidge * 0.22);
+          float sootHalo = smoothstep(threshold - 0.14, threshold + 0.05, baseField) * 0.55;
+          float charGain = smoothstep(0.02, 0.30, uDamage);
           rbdCharMask = clamp(max(patchMask, sootHalo) * charGain, 0.0, 1.0);
 
           // Charred carbon blast-scorch (#141214 in linear space)
@@ -845,41 +819,32 @@ function applyRaiderBattleDamageShader(
           diffuseColor.rgb = mix(diffuseColor.rgb, ashRim, sootHalo * charGain * 0.65);
           diffuseColor.rgb = mix(diffuseColor.rgb, charCarbon, patchMask * charGain * 0.92);
 
-          // Below 55% hull (uDamage > 0.45): glowing cherry-orange -> molten-amber laser-burn gashes & hot cracked seams
-          if (uDamage > 0.45) {
-            float moltenLvl = smoothstep(0.45, 0.95, uDamage);
+          // Glowing cherry-orange -> molten-amber plasma burns & hot cracked streaks
+          if (uDamage > 0.35) {
+            float moltenLvl = smoothstep(0.35, 0.95, uDamage);
             float rimBand = smoothstep(threshold - 0.035, threshold + 0.045, baseField)
                           * (1.0 - smoothstep(threshold + 0.045, threshold + 0.14, baseField));
-            float crackNoise = 1.0 - abs(rbd_noise3(vObjPos * 3.0 + seedOff * 2.1 + vec3(baseField * 1.55)) * 2.0 - 1.0);
-            float hotCrack = pow(clamp(crackNoise, 0.0, 1.0), 5.8) * (0.38 + 0.62 * patchMask);
-            float burnGash = (rimBand * 1.05 + hotCrack * 1.50 + gashRidge * patchMask * 0.90) * moltenLvl;
+            float hotStreak = streakRidge * (0.45 + 0.55 * patchMask);
+            float burnGash = (rimBand * 1.05 + hotStreak * 1.50) * moltenLvl;
 
             float heatPulse = 0.76 + 0.24 * sin(uTime * 4.1 + baseField * 10.5 + uDamageSeed);
-            float hotCore = clamp(hotCrack * 1.35 + gashRidge * 0.80 * moltenLvl, 0.0, 1.0);
-            vec3 cherryOrange = vec3(0.98, 0.14, 0.02);
-            vec3 moltenAmber = vec3(1.0, 0.56, 0.08);
-            vec3 whiteHotEdge = vec3(1.0, 0.92, 0.56);
-            vec3 emberCol = mix(cherryOrange, moltenAmber, clamp(burnGash * 1.15, 0.0, 1.0));
-            emberCol = mix(emberCol, whiteHotEdge, pow(hotCore, 2.1) * 0.78);
-
+            vec3 emberCol = mix(vec3(0.98, 0.14, 0.02), vec3(1.0, 0.56, 0.08), clamp(burnGash * 1.15, 0.0, 1.0));
+            emberCol = mix(emberCol, vec3(1.0, 0.92, 0.56), clamp(hotStreak * moltenLvl * 0.85, 0.0, 1.0));
             rbdDamageEmissive += emberCol * burnGash * heatPulse * (1.55 + moltenLvl * 1.45);
           }
 
-          // Below 30% hull (uDamage > 0.70): occasional erratic electric micro-spark flickers along damaged panel seams
-          if (uDamage > 0.70) {
-            float critLvl = smoothstep(0.70, 0.98, uDamage);
+          // Critical damage (<32% hull): erratic electric micro-spark flickers along damaged streaks
+          if (uDamage > 0.68) {
+            float critLvl = smoothstep(0.68, 0.98, uDamage);
             vec3 sparkCell = floor(vObjPos * 2.4 + seedOff * 0.5);
-            float cellId = rbd_hash31(sparkCell);
-            float rate = 9.5 + cellId * 11.5;
-            float phase = uTime * rate + cellId * 41.0;
-            float timeBucket = floor(phase);
+            float cellId = rbd_hash1(sparkCell);
+            float phase = uTime * (9.5 + cellId * 11.5) + cellId * 41.0;
+            float strobe = step(0.85 - critLvl * 0.11, rbd_hash1(sparkCell + floor(phase) * 0.17));
             float fracPhase = fract(phase);
-            float strobe = step(0.85 - critLvl * 0.11, rbd_hash31(sparkCell + vec3(timeBucket * 0.17, timeBucket * 0.31, uDamageSeed * 0.1)));
-            float seamLine = pow(clamp(1.0 - abs(rbd_noise3(vObjPos * 5.6 + seedOff * 2.9 + vec3(0.0, uTime * 0.35, 0.0)) * 2.0 - 1.0), 0.0, 1.0), 8.2);
-            float localPulse = smoothstep(0.0, 0.14, fracPhase) * (1.0 - smoothstep(0.18, 0.58, fracPhase));
-            float sparkMask = seamLine * strobe * localPulse * (0.35 + 0.65 * rbdCharMask) * critLvl;
+            float localPulse = smoothstep(0.0, 0.14, fracPhase) * (1.0 - smoothstep(0.18, 0.56, fracPhase));
+            float sparkMask = streakRidge * strobe * localPulse * (0.35 + 0.65 * rbdCharMask) * critLvl;
             vec3 sparkCol = mix(vec3(1.0, 0.72, 0.28), vec3(0.75, 0.94, 1.0), step(0.45, cellId));
-            rbdDamageEmissive += sparkCol * sparkMask * 4.6;
+            rbdDamageEmissive += sparkCol * sparkMask * 4.4;
           }
         }
         `,
@@ -1104,7 +1069,7 @@ function createRaiderMuzzleFlashTextures(): THREE.CanvasTexture[] {
 
 /** Creates an animated additive fiery crimson-amber Mach shock-diamond plasma cone shader material. */
 function createRaiderPlasmaMaterial(): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
+  const mat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
@@ -1155,6 +1120,8 @@ function createRaiderPlasmaMaterial(): THREE.ShaderMaterial {
       }
     `,
   });
+  mat.customProgramCacheKey = () => 'wing_raider_plume';
+  return mat;
 }
 
 /**
@@ -1167,7 +1134,7 @@ function createRaiderPlasmaMaterial(): THREE.ShaderMaterial {
  * - Below 40% shield health: flickers fractured molten-amber/white arcs under fire
  */
 function createRaiderShieldMaterial(): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
+  const mat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
@@ -1490,6 +1457,8 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
       }
     `,
   });
+  mat.customProgramCacheKey = () => 'wing_raider_shield';
+  return mat;
 }
 
 export function createRaider(envMap: THREE.Texture): RaiderRig {
