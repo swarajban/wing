@@ -498,6 +498,22 @@ export class TuningLab {
           </section>
 
           <section class="lab-section">
+            <div class="lab-section-title">STICK CONTROLS</div>
+            <div class="lab-toggles">
+              <label class="lab-toggle-row lab-mechanic-row">
+                <span class="lab-toggle-text">
+                  <span class="lab-toggle-label">Invert Y-Axis (Flight Stick)</span>
+                  <span class="lab-toggle-hint">ON: Pull down to climb · OFF: Push up to climb</span>
+                </span>
+                <span class="lab-switch">
+                  <input type="checkbox" data-toggle="invertY" />
+                  <span class="lab-switch-track"></span>
+                </span>
+              </label>
+            </div>
+          </section>
+
+          <section class="lab-section">
             <div class="lab-section-title">COMBAT MECHANICS LAB</div>
             <div class="lab-toggles lab-mechanics-list">
               ${mechanicsHtml}
@@ -529,14 +545,6 @@ export class TuningLab {
           <section class="lab-section">
             <div class="lab-section-title">SYSTEMS &amp; GRAPHICS</div>
             <div class="lab-toggles">
-              <label class="lab-toggle-row">
-                <span class="lab-toggle-label">Invert Y-Axis</span>
-                <span class="lab-switch">
-                  <input type="checkbox" data-toggle="invertY" />
-                  <span class="lab-switch-track"></span>
-                </span>
-              </label>
-
               <label class="lab-toggle-row">
                 <span class="lab-toggle-label">Auto S-Foils</span>
                 <span class="lab-switch">

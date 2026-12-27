@@ -21,7 +21,7 @@ import { CombatSystem } from './combat/combatSystem';
 import { TacticalHUD } from './ui/hud';
 import { TuningLab } from './ui/tuningLab';
 
-const TUNING_STORAGE_KEY = 'wing_valkyrie_tuning_v2';
+const TUNING_STORAGE_KEY = 'wing_valkyrie_tuning_v3';
 
 const ORBITAL_CRUISER_POS = new THREE.Vector3(0, -35, -460);
 const PLANETARY_CRUISER_POS = new THREE.Vector3(0, 260, -520);
