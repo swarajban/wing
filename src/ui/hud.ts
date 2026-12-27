@@ -14,6 +14,7 @@ import type {
   SpecialWeaponType,
   TouchControlElements,
 } from '../types';
+import type { PWAState } from '../pwa/pwaManager';
 
 export interface HUDCallbacks {
   onStartMission: (mode: GameMode, arena: ArenaBiome) => void;
@@ -21,6 +22,8 @@ export interface HUDCallbacks {
   onNextWave: () => void;
   onToggleTuning: () => void;
   onToggleAudio: () => void;
+  onToggleFullscreen?: () => void;
+  onInstallPWA?: () => Promise<'prompted' | 'ios-guide' | 'unsupported'>;
 }
 
 const COLOR_ICE = '#eef6ff';
@@ -170,6 +173,11 @@ export class TacticalHUD {
   private readonly debriefNextBtn: HTMLButtonElement;
   private readonly debriefRestartBtn: HTMLButtonElement;
   private readonly debriefAltBtn: HTMLButtonElement;
+
+  // Fullscreen & PWA install elements
+  private readonly fullscreenBtn: HTMLButtonElement;
+  private readonly pwaInstallBtn: HTMLButtonElement;
+  private readonly pwaGuideModal: HTMLElement;
 
   // Active mechanics toggles (controls clutter-free HUD & button visibility)
   private mechanics: MechanicsToggles = {
@@ -353,6 +361,11 @@ export class TacticalHUD {
     this.debriefRestartBtn = this.q<HTMLButtonElement>('[data-action="restart"]');
     this.debriefAltBtn = this.q<HTMLButtonElement>('[data-action="debrief-sandbox"]');
 
+    // Fullscreen & PWA install elements
+    this.fullscreenBtn = this.q<HTMLButtonElement>('.hud-btn-fullscreen');
+    this.pwaInstallBtn = this.q<HTMLButtonElement>('[data-action="install-pwa"]');
+    this.pwaGuideModal = this.q<HTMLElement>('.hud-pwa-modal');
+
     // Title arena selector
     const arenas: ArenaBiome[] = ['orbital', 'planetary'];
     for (let i = 0; i < arenas.length; i++) {
@@ -392,6 +405,27 @@ export class TacticalHUD {
       e.stopPropagation();
       this.callbacks.onToggleAudio();
     });
+    this.fullscreenBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.callbacks.onToggleFullscreen?.();
+    });
+    this.pwaInstallBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!this.callbacks.onInstallPWA) return;
+      void this.callbacks.onInstallPWA().then((result) => {
+        if (result === 'ios-guide') {
+          this.pwaGuideModal.classList.add('is-visible');
+        }
+      });
+    });
+    this.q<HTMLButtonElement>('[data-action="close-pwa-guide"]').addEventListener('click', () => {
+      this.pwaGuideModal.classList.remove('is-visible');
+    });
+    this.pwaGuideModal.addEventListener('click', (e) => {
+      if (e.target === this.pwaGuideModal) {
+        this.pwaGuideModal.classList.remove('is-visible');
+      }
+    });
     this.q<HTMLButtonElement>('[data-action="dismiss-portrait"]').addEventListener('click', () => {
       this.portraitHint.classList.add('is-dismissed');
     });
@@ -400,6 +434,21 @@ export class TacticalHUD {
     this.applyMechanicsVisibility();
     this.resizeCanvases();
     this.showTitle(true);
+  }
+
+  public setPWAState(state: PWAState): void {
+    // Show top-right fullscreen button on browsers supporting requestFullscreen (desktop / Android)
+    this.fullscreenBtn.style.display = state.canFullscreen ? '' : 'none';
+    this.fullscreenBtn.classList.toggle('is-active', state.isFullscreen);
+    this.fullscreenBtn.title = state.isFullscreen ? 'Exit Fullscreen' : 'Fullscreen';
+
+    // Show Title Screen "INSTALL FULLSCREEN APP" pill when not yet running as an installed PWA
+    const showInstallPill = !state.isStandalone && (state.isIOS || state.canInstallPrompt);
+    this.pwaInstallBtn.style.display = showInstallPill ? '' : 'none';
+    const labelSpan = this.pwaInstallBtn.querySelector('span');
+    if (labelSpan) {
+      labelSpan.textContent = state.isIOS ? 'FULLSCREEN APP' : 'INSTALL APP';
+    }
   }
 
   public getTouchElements(): TouchControlElements {
@@ -2560,6 +2609,14 @@ export class TacticalHUD {
             </svg>
             <span>LAB</span>
           </button>
+          <button type="button" class="hud-icon-btn hud-btn-fullscreen" style="display:none" title="Fullscreen" aria-label="Toggle Fullscreen">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="15 3 21 3 21 9" />
+              <polyline points="9 21 3 21 3 15" />
+              <line x1="21" y1="3" x2="14" y2="10" />
+              <line x1="3" y1="21" x2="10" y2="14" />
+            </svg>
+          </button>
           <button type="button" class="hud-icon-btn hud-btn-audio" title="Mute Audio" aria-pressed="false">
             <svg class="hud-audio-on" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
               <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
@@ -2702,8 +2759,18 @@ export class TacticalHUD {
       <div class="hud-title-overlay is-visible">
         <div class="hud-title-lockup">
           <div class="hud-title-eyebrow">
-            <span class="hud-mind-dot" aria-hidden="true"></span>
-            <span>ROU SUBTLETY OPTIONAL</span>
+            <span class="hud-eyebrow-left">
+              <span class="hud-mind-dot" aria-hidden="true"></span>
+              <span>ROU SUBTLETY OPTIONAL</span>
+            </span>
+            <button type="button" class="hud-pwa-pill" data-action="install-pwa" style="display:none">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3v12" />
+                <polyline points="7 8 12 3 17 8" />
+                <path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4" />
+              </svg>
+              <span>FULLSCREEN APP</span>
+            </button>
           </div>
           <h1 class="hud-title-wordmark">WING</h1>
           <div class="hud-title-sub">VX-9 VALKYRIE // EMBEDDED SHIP MIND ONLINE</div>
@@ -2745,6 +2812,21 @@ export class TacticalHUD {
             <span><kbd>E</kbd> Roll</span>
             <span><kbd>T</kbd> Flight Lab</span>
           </div>
+        </div>
+      </div>
+
+      <!-- iOS Fullscreen PWA Install Guide Modal -->
+      <div class="hud-pwa-modal" role="dialog" aria-label="Install WING Fullscreen App">
+        <div class="hud-pwa-card">
+          <div class="hud-pwa-title">LAUNCH FULLSCREEN ON IPHONE</div>
+          <ol class="hud-pwa-steps">
+            <li>Tap Safari's <strong>Share</strong> button (square with upward arrow).</li>
+            <li>Scroll down and tap <strong>Add to Home Screen</strong> → <strong>Add</strong>.</li>
+            <li>Open <strong>WING</strong> from your Home Screen for true edge-to-edge fullscreen with zero Safari bars and screen wake lock!</li>
+          </ol>
+          <button type="button" class="hud-cta hud-btn-primary" data-action="close-pwa-guide">
+            GOT IT
+          </button>
         </div>
       </div>
 

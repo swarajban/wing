@@ -2779,3 +2779,110 @@ body,
     gap: 7px;
   }
 }
+
+/* ==========================================================================
+   PWA Fullscreen Controls & iOS Install Guide
+   ========================================================================== */
+
+.hud-btn-fullscreen {
+  width: 34px;
+  padding: 0;
+}
+
+.hud-btn-fullscreen.is-active {
+  border-color: var(--glass-border-cyan);
+  color: var(--cyan);
+}
+
+.hud-title-eyebrow {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.hud-eyebrow-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hud-pwa-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 232, 255, 0.48);
+  background: rgba(56, 232, 255, 0.14);
+  color: var(--cyan);
+  font-family: var(--font-display);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 100ms ease;
+}
+
+.hud-pwa-pill:hover,
+.hud-pwa-pill:active {
+  background: rgba(56, 232, 255, 0.26);
+  border-color: var(--cyan);
+}
+
+.hud-pwa-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(3, 7, 14, 0.78);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  pointer-events: auto;
+}
+
+.hud-pwa-modal.is-visible {
+  display: flex;
+}
+
+.hud-pwa-card {
+  width: min(390px, 92vw);
+  padding: 18px 20px;
+  border-radius: 10px;
+  background: rgba(7, 14, 26, 0.96);
+  border: 1px solid rgba(56, 232, 255, 0.36);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--ice);
+}
+
+.hud-pwa-title {
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--cyan);
+}
+
+.hud-pwa-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.38;
+  color: rgba(238, 246, 255, 0.9);
+}
+
+.hud-pwa-steps strong {
+  color: #ffffff;
+}
+

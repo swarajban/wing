@@ -20,6 +20,7 @@ import { VFXSystem } from './combat/vfx';
 import { CombatSystem } from './combat/combatSystem';
 import { TacticalHUD } from './ui/hud';
 import { TuningLab } from './ui/tuningLab';
+import { PWAManager } from './pwa/pwaManager';
 
 const TUNING_STORAGE_KEY = 'wing_valkyrie_tuning_v4';
 
@@ -196,6 +197,8 @@ function bootstrap(): void {
   window.addEventListener('pointerdown', unlockOnce, { passive: true });
   window.addEventListener('keydown', unlockOnce, { passive: true });
 
+  const pwa = new PWAManager();
+
   const startSession = (mode: GameMode, arena?: ArenaBiome) => {
     audio.unlock();
     const targetArena = arena ?? tuning.arena;
@@ -206,6 +209,7 @@ function bootstrap(): void {
     tuningLab.setActiveMode(mode);
     tuningLab.setOpen(false);
     inputManager.setTuningOpen(false);
+    pwa.setFlightActive(true);
   };
 
   const hud = new TacticalHUD(hudRoot, {
@@ -216,6 +220,7 @@ function bootstrap(): void {
       if (mission.phase === 'victory') {
         mission.phase = 'active';
         combat.spawnNextWave(mission);
+        pwa.setFlightActive(true);
       } else {
         startSession(mission.mode, tuning.arena);
       }
@@ -231,8 +236,13 @@ function bootstrap(): void {
       tuningLab.sync(tuning);
       saveTuning(tuning);
     },
+    onToggleFullscreen: () => {
+      void pwa.toggleFullscreen();
+    },
+    onInstallPWA: () => pwa.triggerInstall(),
   });
 
+  pwa.onChange((state) => hud.setPWAState(state));
   hud.setAudioMuted(!tuning.audioEnabled);
   hud.setMechanics(tuning.mechanics);
   inputManager.bindTouchControls(hud.getTouchElements());
