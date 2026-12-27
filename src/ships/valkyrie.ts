@@ -70,6 +70,153 @@ function mergeGeometries(geometries: THREE.BufferGeometry[]): THREE.BufferGeomet
   return merged;
 }
 
+/**
+ * Builds a seamless, watertight ship-conformal energy shield shell from one or more
+ * ship hull/wing geometries (already in their target parent space).
+ * Converts to non-indexed triangles, welds shared vertices by quantized (0.005) position
+ * to accumulate angle-weighted smooth outward normals, and inflates along those smooth
+ * normals so sharp faceted hulls & beveled wings expand without splitting edges apart.
+ */
+function createConformalShieldGeometry(
+  geometries: THREE.BufferGeometry[],
+  inflateOffset: number,
+): THREE.BufferGeometry {
+  const sources: THREE.BufferGeometry[] = [];
+  let totalVerts = 0;
+
+  for (const raw of geometries) {
+    const g = raw.index ? raw.toNonIndexed() : raw.clone();
+    const pos = g.getAttribute('position');
+    if (pos && pos.count > 0) {
+      totalVerts += pos.count;
+      sources.push(g);
+    } else {
+      g.dispose();
+    }
+  }
+
+  const positions = new Float32Array(totalVerts * 3);
+  let vOffset = 0;
+  for (const g of sources) {
+    const pos = g.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < pos.count; i++) {
+      const i3 = (vOffset + i) * 3;
+      positions[i3] = pos.getX(i);
+      positions[i3 + 1] = pos.getY(i);
+      positions[i3 + 2] = pos.getZ(i);
+    }
+    vOffset += pos.count;
+    g.dispose();
+  }
+
+  const INV_QUANT = 200; // 1 / 0.005
+  const normalAccum = new Map<string, [number, number, number]>();
+  const vertKeys = new Array<string>(totalVerts);
+
+  const a = new THREE.Vector3();
+  const b = new THREE.Vector3();
+  const c = new THREE.Vector3();
+  const e1 = new THREE.Vector3();
+  const e2 = new THREE.Vector3();
+  const fn = new THREE.Vector3();
+
+  const quantKey = (x: number, y: number, z: number): string =>
+    `${Math.round(x * INV_QUANT)},${Math.round(y * INV_QUANT)},${Math.round(z * INV_QUANT)}`;
+
+  for (let i = 0; i + 2 < totalVerts; i += 3) {
+    const i0 = i * 3;
+    const i1 = (i + 1) * 3;
+    const i2 = (i + 2) * 3;
+
+    a.set(positions[i0], positions[i0 + 1], positions[i0 + 2]);
+    b.set(positions[i1], positions[i1 + 1], positions[i1 + 2]);
+    c.set(positions[i2], positions[i2 + 1], positions[i2 + 2]);
+
+    const k0 = quantKey(a.x, a.y, a.z);
+    const k1 = quantKey(b.x, b.y, b.z);
+    const k2 = quantKey(c.x, c.y, c.z);
+    vertKeys[i] = k0;
+    vertKeys[i + 1] = k1;
+    vertKeys[i + 2] = k2;
+
+    e1.subVectors(b, a);
+    e2.subVectors(c, a);
+    fn.crossVectors(e1, e2);
+    const fnLenSq = fn.lengthSq();
+    if (fnLenSq < 1e-12) continue;
+    fn.divideScalar(Math.sqrt(fnLenSq));
+
+    const abLen = e1.length();
+    const acLen = e2.length();
+    const w0 =
+      abLen > 1e-7 && acLen > 1e-7
+        ? Math.acos(THREE.MathUtils.clamp(e1.dot(e2) / (abLen * acLen), -1, 1))
+        : 1.0;
+
+    e1.subVectors(c, b);
+    e2.subVectors(a, b);
+    const bcLen = e1.length();
+    const baLen = e2.length();
+    const w1 =
+      bcLen > 1e-7 && baLen > 1e-7
+        ? Math.acos(THREE.MathUtils.clamp(e1.dot(e2) / (bcLen * baLen), -1, 1))
+        : 1.0;
+
+    const w2 = Math.max(0.01, Math.PI - w0 - w1);
+
+    const accum = (key: string, weight: number) => {
+      const existing = normalAccum.get(key);
+      if (existing) {
+        existing[0] += fn.x * weight;
+        existing[1] += fn.y * weight;
+        existing[2] += fn.z * weight;
+      } else {
+        normalAccum.set(key, [fn.x * weight, fn.y * weight, fn.z * weight]);
+      }
+    };
+
+    accum(k0, w0);
+    accum(k1, w1);
+    accum(k2, w2);
+  }
+
+  for (const vec of normalAccum.values()) {
+    const len = Math.hypot(vec[0], vec[1], vec[2]);
+    if (len > 1e-7) {
+      vec[0] /= len;
+      vec[1] /= len;
+      vec[2] /= len;
+    } else {
+      vec[0] = 0;
+      vec[1] = 1;
+      vec[2] = 0;
+    }
+  }
+
+  const normals = new Float32Array(totalVerts * 3);
+  for (let i = 0; i < totalVerts; i++) {
+    const i3 = i * 3;
+    const sn = normalAccum.get(vertKeys[i]);
+    const nx = sn ? sn[0] : 0;
+    const ny = sn ? sn[1] : 1;
+    const nz = sn ? sn[2] : 0;
+
+    positions[i3] += nx * inflateOffset;
+    positions[i3 + 1] += ny * inflateOffset;
+    positions[i3 + 2] += nz * inflateOffset;
+
+    normals[i3] = nx;
+    normals[i3 + 1] = ny;
+    normals[i3 + 2] = nz;
+  }
+
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  out.computeBoundingSphere();
+  return out;
+}
+
 function scaleUVs(geo: THREE.BufferGeometry, su: number, sv: number): THREE.BufferGeometry {
   const uv = geo.getAttribute('uv');
   if (uv) {
@@ -265,8 +412,9 @@ function octRing(
 }
 
 /**
- * Creates a crisp ILM-style 128x128 anamorphic plasma muzzle star texture:
- * tight incandescent core + 4-point razor-spiky star + diagonal micro-glints + horizontal cinema lens flare.
+ * Creates a crisp ILM-style 128x128 anamorphic plasma muzzle star texture matching the
+ * living blue→purple rods of light: incandescent ice-blue core + 4-point electric cobalt-blue
+ * star spikes + neon-violet outer tips & wide horizontal cinema lens flare.
  */
 function createMuzzleStarTexture(): THREE.CanvasTexture {
   const size = 128;
@@ -280,26 +428,36 @@ function createMuzzleStarTexture(): THREE.CanvasTexture {
   ctx.clearRect(0, 0, size, size);
   ctx.globalCompositeOperation = 'lighter';
 
-  // 1. Subtle tight electric-cyan plasma halo (crisp dropoff, no muddy giant blob)
-  const outerGlow = ctx.createRadialGradient(cx, cy, 0, cx, cy, size * 0.34);
+  // 1. Tight electric cobalt-blue -> neon-violet plasma halo (crisp dropoff, no muddy blob)
+  const outerGlow = ctx.createRadialGradient(cx, cy, 0, cx, cy, size * 0.36);
   outerGlow.addColorStop(0.0, 'rgba(255,255,255,1.0)');
-  outerGlow.addColorStop(0.16, 'rgba(180,250,255,0.92)');
-  outerGlow.addColorStop(0.42, 'rgba(35,195,255,0.34)');
-  outerGlow.addColorStop(1.0, 'rgba(0,115,255,0.0)');
+  outerGlow.addColorStop(0.15, 'rgba(188,224,255,0.95)');
+  outerGlow.addColorStop(0.38, 'rgba(78,124,255,0.48)');
+  outerGlow.addColorStop(0.68, 'rgba(156,64,255,0.22)');
+  outerGlow.addColorStop(1.0, 'rgba(112,26,245,0.0)');
   ctx.fillStyle = outerGlow;
   ctx.fillRect(0, 0, size, size);
 
-  // Helper to draw a razor-tapered diamond star spike
-  const drawSpike = (length: number, halfWidth: number, angleRad: number, colorMid: string, alphaCore = 1.0) => {
+  // Helper to draw a razor-tapered diamond star spike with blue->violet gradient
+  const drawSpike = (
+    length: number,
+    halfWidth: number,
+    angleRad: number,
+    colorOuter: string,
+    colorMid: string,
+    alphaCore = 1.0,
+  ) => {
     ctx.save();
     ctx.translate(cx, cy);
     ctx.rotate(angleRad);
     const grad = ctx.createLinearGradient(-length, 0, length, 0);
-    grad.addColorStop(0.0, 'rgba(40,210,255,0.0)');
-    grad.addColorStop(0.32, colorMid);
-    grad.addColorStop(0.5, `rgba(255,255,255,${alphaCore})`);
-    grad.addColorStop(0.68, colorMid);
-    grad.addColorStop(1.0, 'rgba(40,210,255,0.0)');
+    grad.addColorStop(0.0, 'rgba(138,44,255,0.0)');
+    grad.addColorStop(0.18, colorOuter);
+    grad.addColorStop(0.36, colorMid);
+    grad.addColorStop(0.5, `rgba(242,248,255,${alphaCore})`);
+    grad.addColorStop(0.64, colorMid);
+    grad.addColorStop(0.82, colorOuter);
+    grad.addColorStop(1.0, 'rgba(138,44,255,0.0)');
     ctx.fillStyle = grad;
     ctx.beginPath();
     ctx.moveTo(-length, 0);
@@ -311,23 +469,23 @@ function createMuzzleStarTexture(): THREE.CanvasTexture {
     ctx.restore();
   };
 
-  // 2. Wide horizontal ILM anamorphic optical flare streak (outer cyan sheath + crisp white core)
-  drawSpike(size * 0.49, 4.8, 0, 'rgba(42,208,255,0.58)', 0.95);
-  drawSpike(size * 0.48, 1.9, 0, 'rgba(195,252,255,0.95)', 1.0);
+  // 2. Wide horizontal ILM anamorphic optical flare streak (neon-violet sheath -> electric cobalt -> ice-white core)
+  drawSpike(size * 0.49, 5.0, 0, 'rgba(156,62,255,0.52)', 'rgba(72,126,255,0.72)', 0.96);
+  drawSpike(size * 0.48, 2.0, 0, 'rgba(132,154,255,0.68)', 'rgba(198,228,255,0.96)', 1.0);
 
   // 3. Sharp vertical primary star spike (4-point cross)
-  drawSpike(size * 0.38, 3.6, Math.PI * 0.5, 'rgba(85,228,255,0.52)', 0.92);
-  drawSpike(size * 0.34, 1.5, Math.PI * 0.5, 'rgba(215,252,255,0.92)', 1.0);
+  drawSpike(size * 0.38, 3.6, Math.PI * 0.5, 'rgba(164,74,255,0.45)', 'rgba(84,142,255,0.64)', 0.92);
+  drawSpike(size * 0.34, 1.5, Math.PI * 0.5, 'rgba(150,170,255,0.62)', 'rgba(218,236,255,0.94)', 1.0);
 
   // 4. Crisp diagonal 45°/135° micro-spikes for crystalline star silhouette
-  drawSpike(size * 0.24, 1.9, Math.PI * 0.25, 'rgba(130,238,255,0.55)', 0.85);
-  drawSpike(size * 0.24, 1.9, -Math.PI * 0.25, 'rgba(130,238,255,0.55)', 0.85);
+  drawSpike(size * 0.25, 2.0, Math.PI * 0.25, 'rgba(168,78,255,0.46)', 'rgba(108,162,255,0.65)', 0.86);
+  drawSpike(size * 0.25, 2.0, -Math.PI * 0.25, 'rgba(168,78,255,0.46)', 'rgba(108,162,255,0.65)', 0.86);
 
-  // 5. Blazing pinpoint white-hot core
+  // 5. Blazing pinpoint incandescent ice-blue/white core
   const core = ctx.createRadialGradient(cx, cy, 0, cx, cy, size * 0.13);
   core.addColorStop(0.0, 'rgba(255,255,255,1.0)');
-  core.addColorStop(0.45, 'rgba(225,252,255,0.95)');
-  core.addColorStop(1.0, 'rgba(90,225,255,0.0)');
+  core.addColorStop(0.45, 'rgba(214,236,255,0.96)');
+  core.addColorStop(1.0, 'rgba(96,138,255,0.0)');
   ctx.fillStyle = core;
   ctx.beginPath();
   ctx.arc(cx, cy, size * 0.13, 0, Math.PI * 2);
@@ -444,13 +602,14 @@ function createPlumeShaderMaterial(seed: number): THREE.ShaderMaterial {
 }
 
 /**
- * Next-gen multi-layered procedural GLSL living energy shield shader for the VX-9 Valkyrie:
- * - Conformal dual-scale triplanar hexagonal honeycomb + geodesic energy plates + per-cell facet shimmer
- * - Flowing 3D auroral plasma filaments streaming nose-to-tail with chromatic prism edge iridescence
- * - Always subtly alive while shield > 0 (clean center for photorealistic hull, shimmering grazing rim)
- * - Living state transitions: healthy harmonic pulse, strained amber-cyan fissures (<45%),
- *   emerald-cyan sweeping row-by-row recharge wave, and 4-slot simultaneous localized weapon-typed impacts
- *   (laser, missile with vertex buckling, EMP lightning spiderweb + cell dropouts, torpedo chromatic splash)
+ * Ship-conformal multi-layered procedural GLSL energy shield shader for the VX-9 Valkyrie:
+ * - Shared seamlessly across the fuselage conformal shell AND all 4 articulated S-foil wing shells
+ *   via uShipInvMatrix so triplanar hex cells, recharge waves, and localized weapon impacts flow
+ *   continuously across the nose, canopy, stabilizer fins, and pivoting wings
+ * - Completely hidden when not under attack or recharging (zero always-on idle bubble!)
+ * - Erupts dramatically on impacts & recharge with weapon-typed reactions (laser crisp blue-cyan hex ring,
+ *   missile concussive golden-amber buckling wave + vertex flex, EMP violet-cyan lightning web,
+ *   torpedo crimson-magenta chromatic splash) + low-shield (<45%) amber-white strain crackle under fire
  */
 function createHexShieldMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -464,7 +623,7 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
       uFlash: { value: 0 },
       uRecharge: { value: 0 },
       uHealth: { value: 1.0 },
-      uShieldScale: { value: new THREE.Vector3(6.95, 2.25, 6.45) },
+      uShipInvMatrix: { value: new THREE.Matrix4() },
       uHitDirs: {
         value: [
           new THREE.Vector3(0, 0.15, -1).normalize(),
@@ -477,14 +636,13 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
       uHitKinds: { value: [0.0, 0.0, 0.0, 0.0] },
     },
     vertexShader: /* glsl */ `
-      uniform vec3 uShieldScale;
+      uniform mat4 uShipInvMatrix;
       uniform vec3 uHitDirs[4];
       uniform float uHitAges[4];
       uniform float uHitKinds[4];
 
-      varying vec3 vUnitPos;
-      varying vec3 vScaledPos;
-      varying vec3 vEllipsoidNormal;
+      varying vec3 vShipPos;
+      varying vec3 vShipNormal;
       varying vec3 vViewNormal;
       varying vec3 vViewDir;
       varying float vBuckle;
@@ -492,11 +650,12 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
       float sq(float x) { return x * x; }
 
       void main() {
-        vec3 pos = position;
-        vec3 scaledBase = position * uShieldScale;
-        vec3 hitSample = normalize(scaledBase);
+        // Transform vertex & smooth normal into ship-root space so fuselage + pivoting S-foils share one continuous field
+        mat4 toShip = uShipInvMatrix * modelMatrix;
+        vec3 shipBase = (toShip * vec4(position, 1.0)).xyz;
+        vec3 hitSample = length(shipBase) > 0.0001 ? normalize(shipBase) : vec3(0.0, 1.0, 0.0);
 
-        // Concussive radial shield buckling for heavy ordnance (missile & torpedo)
+        // Concussive radial shield flex for heavy ordnance (missile & torpedo), kept safely clear of hull
         float totalDisp = 0.0;
         for (int i = 0; i < 4; i++) {
           float age = uHitAges[i];
@@ -504,37 +663,37 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
             float kind = uHitKinds[i];
             float ang = acos(clamp(dot(hitSample, uHitDirs[i]), -1.0, 1.0));
             if (kind > 0.5 && kind < 1.5) {
-              // Missile: heavy concussive inward dent + rolling shock-crest
+              // Missile: concussive inward flex + rolling outward shock-crest
               float env = 1.0 - age;
-              float dent = -0.145 * exp(-ang * 3.1) * sin(clamp(age * 1.4, 0.0, 1.0) * 3.14159265) * env;
-              float crest = 0.068 * exp(-sq((ang - age * 1.45) * 5.2)) * env;
+              float dent = -0.095 * exp(-ang * 3.1) * sin(clamp(age * 1.4, 0.0, 1.0) * 3.14159265) * env;
+              float crest = 0.20 * exp(-sq((ang - age * 1.45) * 5.2)) * env;
               totalDisp += dent + crest;
             } else if (kind > 2.5) {
-              // Torpedo: crisp thermal punch dimple + shock ripple
+              // Torpedo: crisp thermal punch dimple + outward shock ripple
               float env = 1.0 - age;
-              float dent = -0.095 * exp(-ang * 4.2) * env * env;
-              float crest = 0.048 * exp(-sq((ang - age * 1.05) * 6.5)) * env;
+              float dent = -0.075 * exp(-ang * 4.2) * env * env;
+              float crest = 0.14 * exp(-sq((ang - age * 1.05) * 6.5)) * env;
               totalDisp += dent + crest;
             }
           }
         }
 
-        pos += normalize(normal) * totalDisp;
-        vBuckle = clamp(abs(totalDisp) * 9.0, 0.0, 1.0);
-        vUnitPos = position;
-        vScaledPos = pos * uShieldScale;
-        vEllipsoidNormal = normalize(position / uShieldScale);
+        vec3 smoothN = normalize(normal);
+        vec3 pos = position + smoothN * totalDisp;
+        vBuckle = clamp(abs(totalDisp) * 5.5, 0.0, 1.0);
+
+        vShipPos = (toShip * vec4(pos, 1.0)).xyz;
+        vShipNormal = normalize(mat3(toShip) * smoothN);
 
         vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
-        vViewNormal = normalize(normalMatrix * normal);
+        vViewNormal = normalize(normalMatrix * smoothN);
         vViewDir = normalize(-mvPos.xyz);
         gl_Position = projectionMatrix * mvPos;
       }
     `,
     fragmentShader: /* glsl */ `
-      varying vec3 vUnitPos;
-      varying vec3 vScaledPos;
-      varying vec3 vEllipsoidNormal;
+      varying vec3 vShipPos;
+      varying vec3 vShipNormal;
       varying vec3 vViewNormal;
       varying vec3 vViewDir;
       varying float vBuckle;
@@ -564,7 +723,7 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
         return vec3(d, hash, length(gv));
       }
 
-      // Uniform ship-space triplanar hex projection (eliminates polar pinching & ellipsoid stretch)
+      // Uniform ship-space triplanar hex projection across fuselage, canopy, fins & pivoting wings
       vec3 triplanarHex(vec3 p, vec3 n, float scale) {
         vec3 w = pow(max(abs(n), vec3(0.0001)), vec3(5.0));
         w /= max(w.x + w.y + w.z, 0.0001);
@@ -600,13 +759,13 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
         vec3 V = normalize(vViewDir);
         float ndotv = clamp(abs(dot(N, V)), 0.0, 1.0);
         float oneMinusNdotV = max(1.0 - ndotv, 0.0001);
-        float rim = pow(oneMinusNdotV, 2.8);
-        float extremeRim = pow(oneMinusNdotV, 5.0);
-        float softRim = pow(oneMinusNdotV, 1.6);
+        float rim = pow(oneMinusNdotV, 2.3);
+        float extremeRim = pow(oneMinusNdotV, 4.4);
+        float softRim = pow(oneMinusNdotV, 1.45);
 
-        vec3 ellN = normalize(vEllipsoidNormal);
-        vec3 fineHex = triplanarHex(vScaledPos, ellN, 2.35);
-        vec3 macroHex = triplanarHex(vScaledPos, ellN, 0.66);
+        vec3 shipN = normalize(vShipNormal);
+        vec3 fineHex = triplanarHex(vShipPos, shipN, 2.35);
+        vec3 macroHex = triplanarHex(vShipPos, shipN, 0.68);
 
         float fineBorder = smoothstep(0.415, 0.492, fineHex.x);
         float fineHairline = smoothstep(0.466, 0.498, fineHex.x);
@@ -614,60 +773,67 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
         float macroBorder = smoothstep(0.448, 0.496, macroHex.x);
         float macroHash = macroHex.y;
 
+        // Normalized nose (-1) to tail (+1) coordinate across the Valkyrie silhouette
+        float normZ = clamp((vShipPos.z + 0.7) / 6.0, -1.25, 1.25);
+
         // Per-cell iridescent crystal facet glint reacting to ship banking & view angle
         float cellFacet = (0.5 + 0.5 * sin(uTime * 1.55 + fineHash * 6.28318 + ndotv * 4.8)) * (1.0 - fineBorder);
-        float plateSheen = (0.5 + 0.5 * cos(uTime * 0.95 + macroHash * 6.28318 - vUnitPos.z * 3.2)) * (1.0 - macroBorder);
+        float plateSheen = (0.5 + 0.5 * cos(uTime * 0.95 + macroHash * 6.28318 - normZ * 3.2)) * (1.0 - macroBorder);
 
         // Animated auroral plasma currents streaming nose-to-tail
-        float aurora = auroraFlow(vScaledPos, uTime);
+        float aurora = auroraFlow(vShipPos, uTime);
 
-        // Chromatic prism palette: sapphire -> electric cyan -> ice-white -> Culture-Mind grazing violet
-        vec3 deepSapphire = vec3(0.05, 0.34, 0.98);
-        vec3 electricCyan = vec3(0.14, 0.86, 1.0);
-        vec3 iceWhite = vec3(0.86, 0.98, 1.0);
-        vec3 prismViolet = vec3(0.52, 0.28, 1.0);
+        // Chromatic prism palette: sapphire -> electric cyan -> ice-white -> grazing violet
+        vec3 deepSapphire = vec3(0.06, 0.36, 1.0);
+        vec3 electricCyan = vec3(0.16, 0.88, 1.0);
+        vec3 iceWhite = vec3(0.88, 0.98, 1.0);
+        vec3 prismViolet = vec3(0.54, 0.30, 1.0);
 
         vec3 prismColor = mix(deepSapphire, electricCyan, clamp(0.35 + aurora * 0.65 + fineBorder * 0.45, 0.0, 1.0));
         prismColor = mix(prismColor, iceWhite, clamp(fineHairline * 0.55 + extremeRim * 0.45, 0.0, 1.0));
-        prismColor = mix(prismColor, prismViolet, extremeRim * (0.34 + 0.28 * sin(vScaledPos.z * 0.65 - uTime * 1.4 + macroHash * 6.28)));
+        prismColor = mix(prismColor, prismViolet, extremeRim * (0.34 + 0.28 * sin(vShipPos.z * 0.65 - uTime * 1.4 + macroHash * 6.28)));
+
+        // Compute activity envelope: ZERO when idle, smooth 0..1 while hit, flashing, or recharging
+        float hitActivity = 0.0;
+        for (int i = 0; i < 4; i++) {
+          float age = uHitAges[i];
+          if (age > 0.0 && age < 1.0) {
+            hitActivity = max(hitActivity, 1.0 - smoothstep(0.42, 1.0, age));
+          }
+        }
+        float activeEnv = clamp(max(max(uFlash, uRecharge * 0.85), hitActivity), 0.0, 1.0);
+        if (activeEnv < 0.002) discard;
+
+        vec3 totalHdr = vec3(0.0);
 
         // =====================================================================
-        // 1. LIVING BASE SHIELD (ALWAYS SUBTLY ALIVE WHILE uHealth > 0.01)
+        // 1. REACTIVE SHIP-SHAPED CONFORMAL SILHOUETTE (ONLY DURING ATTACK / RECHARGE)
         // =====================================================================
+        float silhouetteRim = rim * (0.28 + fineBorder * 0.78 + macroBorder * 0.28 + aurora * 0.34 + plateSheen * 0.14);
+        float silhouetteBody = (0.045 + fineBorder * 0.24 + aurora * 0.14 + cellFacet * 0.08) * (0.42 + 0.58 * softRim);
+
+        // Low-shield (<45%) strain crackle amber-white fissures active under fire / recharge
         float aliveMask = smoothstep(0.005, 0.04, uHealth);
-        float strain = smoothstep(0.45, 0.04, uHealth) * aliveMask;
-
-        // Periodic serene harmonic pulse sweeping nose (-Z) to tail (+Z) every ~4.0s
-        float sweepPhase = fract(uTime * 0.25);
-        float sweepZ = mix(-1.45, 1.45, sweepPhase);
-        float harmonicSweep = exp(-sq((vUnitPos.z - sweepZ) * 4.8)) * smoothstep(0.0, 0.12, sweepPhase) * smoothstep(1.0, 0.82, sweepPhase);
-
-        // Soft outer feathering prevents a harsh plastic bubble outline while keeping the energy membrane alive
-        float edgeFeather = smoothstep(0.0, 0.22, ndotv);
-        float centerGossamer = 0.015 * (0.35 + fineBorder * 0.85 + aurora * 0.95 + cellFacet * 0.35);
-        float rimShell = rim * edgeFeather * (0.12 + fineBorder * 0.32 + macroBorder * 0.18 + aurora * 0.28 + plateSheen * 0.10);
-        float sweepBoost = harmonicSweep * edgeFeather * (0.045 + rim * 0.34 + fineBorder * 0.30 + aurora * 0.20);
-
-        // Strained/low-health flicker & erratic amber-cyan energy fissures
+        float strain = smoothstep(0.45, 0.04, uHealth) * aliveMask * activeEnv;
         vec3 strainCol = vec3(0.0);
         float strainDropout = 1.0;
         if (strain > 0.005) {
-          float tensePulse = 0.68 + 0.32 * sin(uTime * (8.5 + strain * 10.0) + vUnitPos.z * 4.5);
-          float crackle = lightningVein(vScaledPos * 0.85, uTime * (1.2 + strain * 1.1));
+          float tensePulse = 0.68 + 0.32 * sin(uTime * (8.5 + strain * 10.0) + normZ * 4.5);
+          float crackle = lightningVein(vShipPos * 0.85, uTime * (1.2 + strain * 1.1));
           float cellFlicker = fract(fineHash * 9.7 + floor(uTime * 13.0) * 0.41);
           float fracturedCell = step(0.80 - strain * 0.28, cellFlicker) * (0.25 + 0.75 * fineBorder);
           float deadCell = step(0.86 - strain * 0.24, fract(fineHash * 15.3 + floor(uTime * 9.0) * 0.29));
-          strainDropout = mix(1.0, 0.22, deadCell * strain);
+          strainDropout = mix(1.0, 0.24, deadCell * strain);
 
-          vec3 amberFissure = mix(vec3(1.0, 0.48, 0.08), vec3(1.0, 0.90, 0.48), crackle);
+          vec3 amberFissure = mix(vec3(1.0, 0.48, 0.08), vec3(1.0, 0.92, 0.54), crackle);
           vec3 stressCyan = vec3(0.35, 0.92, 1.0);
-          float fissureMask = crackle * (0.35 + rim * 0.95 + fineBorder * 0.85) * strain * tensePulse;
-          strainCol += amberFissure * fissureMask * 1.55;
-          strainCol += mix(amberFissure, stressCyan, cellFlicker) * fracturedCell * strain * (0.35 + rim * 0.9) * 1.35;
-          prismColor = mix(prismColor, vec3(0.95, 0.52, 0.22), strain * 0.32 * (0.5 + 0.5 * sin(uTime * 14.0)));
+          float fissureMask = crackle * (0.42 + rim * 0.95 + fineBorder * 0.85) * strain * tensePulse;
+          strainCol += amberFissure * fissureMask * 1.65;
+          strainCol += mix(amberFissure, stressCyan, cellFlicker) * fracturedCell * strain * (0.38 + rim * 0.9) * 1.4;
+          prismColor = mix(prismColor, vec3(0.98, 0.56, 0.24), strain * 0.35 * (0.5 + 0.5 * sin(uTime * 14.0)));
         }
 
-        vec3 totalHdr = prismColor * (centerGossamer + rimShell + sweepBoost) * aliveMask * strainDropout;
+        totalHdr += prismColor * (silhouetteRim + silhouetteBody) * activeEnv * 0.92 * strainDropout;
         totalHdr += strainCol;
 
         // =====================================================================
@@ -676,8 +842,8 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
         if (uRecharge > 0.005) {
           float recPhase = fract(uTime * 0.92);
           float recZ = mix(-1.25, 1.25, recPhase);
-          // Per-cell stagger makes individual hex rows snap online sequentially!
-          float cellZ = vUnitPos.z + (fineHash - 0.5) * 0.14;
+          // Per-cell stagger makes individual hex rows snap online sequentially from nose to wings & tail
+          float cellZ = normZ + (fineHash - 0.5) * 0.14;
           float waveFront = exp(-sq((cellZ - recZ) * 6.8));
           float wake = smoothstep(recZ + 0.12, recZ - 0.65, cellZ) * smoothstep(recZ - 0.95, recZ - 0.18, cellZ);
           float cellIgnite = smoothstep(0.18, 0.85, fineHash) * wake * (0.28 + 0.72 * fineBorder);
@@ -694,7 +860,7 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
         // =====================================================================
         // 3. 4-SLOT SIMULTANEOUS LOCALIZED WEAPON-TYPED IMPACTS
         // =====================================================================
-        vec3 hitSample = normalize(vScaledPos);
+        vec3 hitSample = length(vShipPos) > 0.0001 ? normalize(vShipPos) : vec3(0.0, 1.0, 0.0);
         float empAmbientAtten = 1.0;
 
         for (int i = 0; i < 4; i++) {
@@ -706,14 +872,14 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
             float fade = 1.0 - smoothstep(0.52, 1.0, age);
 
             if (kind < 0.5) {
-              // --- LASER (0.0): Tight surgical pinpoint hex ignition + crisp thin HDR cyan-white ring ---
+              // --- LASER (0.0): Tight surgical pinpoint hex ignition + crisp thin HDR blue-cyan ring ---
               float radius = age * 0.58;
               float ring = exp(-sq((ang - radius) * 18.0)) * (1.0 - age);
               float pinpoint = exp(-ang * 9.5) * (1.0 - smoothstep(0.0, 0.55, age));
-              float struckCells = (0.35 + 1.15 * fineBorder + 0.55 * fineHairline + 0.35 * fineHash) * (pinpoint * 1.5 + ring * 1.35);
+              float struckCells = (0.35 + 1.15 * fineBorder + 0.55 * fineHairline + 0.35 * fineHash) * (pinpoint * 1.55 + ring * 1.4);
 
               vec3 laserCore = mix(vec3(0.24, 0.92, 1.0), vec3(0.95, 1.0, 1.0), clamp(pinpoint + fineHairline * 0.7, 0.0, 1.0));
-              totalHdr += laserCore * struckCells * 2.25;
+              totalHdr += laserCore * struckCells * 2.35;
             } else if (kind < 1.5) {
               // --- MISSILE (1.0): Massive concussive shock-dome + molten white-gold/amber honeycomb strain ---
               float radius = age * 1.45;
@@ -728,7 +894,7 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
               vec3 missileCol = mix(moltenAmber, hotGold, clamp(ring1 * 0.7 + fineBorder * 0.5 + vBuckle * 0.5, 0.0, 1.0));
               missileCol = mix(missileCol, whiteHot, clamp(ring1 * fineBorder + dome * 0.45, 0.0, 1.0));
 
-              totalHdr += missileCol * ((ring1 * 1.65 + ring2 * 0.95 + dome * 0.75) * cellBurst + vBuckle * 0.45) * 1.95;
+              totalHdr += missileCol * ((ring1 * 1.65 + ring2 * 0.95 + dome * 0.75) * cellBurst + vBuckle * 0.45) * 2.05;
             } else if (kind < 2.5) {
               // --- EMP (2.0): Jagged electric-violet/hyper-cyan lightning spiderweb + hex static dropouts ---
               float radius = age * 1.85;
@@ -740,7 +906,7 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
               float spokeA = sin(ang * 20.0 + rel.x * 21.0 - rel.y * 17.0 - uTime * 36.0);
               float spokeB = cos(rel.y * 25.0 + rel.z * 23.0 - ang * 14.0 + uTime * 31.0);
               float branch = pow(clamp(1.0 - abs(spokeA * 0.55 + spokeB * 0.45), 0.0001, 1.0), 6.5);
-              float microArc = lightningVein(vScaledPos * 1.2 + hDir * 3.0, uTime * 2.2);
+              float microArc = lightningVein(vShipPos * 1.2 + hDir * 3.0, uTime * 2.2);
               float spiderweb = clamp(branch * 1.25 + microArc * 0.85, 0.0, 1.4) * (zone + surgeFront);
 
               // Flickering hexagonal cell dropouts / static glitch
@@ -755,11 +921,11 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
               vec3 empCol = mix(empViolet, hyperCyan, clamp(microArc + 0.45 * sin(uTime * 28.0 + fineHash * 6.28), 0.0, 1.0));
               empCol = mix(empCol, arcWhite, clamp(spiderweb * 0.65, 0.0, 1.0));
 
-              totalHdr += empCol * (spiderweb * 1.85 + surgeFront * (0.4 + fineBorder * 1.1) + shortedHex * 1.15) * 1.65;
+              totalHdr += empCol * (spiderweb * 1.85 + surgeFront * (0.4 + fineBorder * 1.1) + shortedHex * 1.15) * 1.72;
             } else {
               // --- TORPEDO (3.0): Intense plasma-magenta / crimson thermal splash + swirling chromatic aberration halo ---
               float radius = age * 1.08;
-              float swirl = 0.5 + 0.5 * sin(ang * 12.0 - uTime * 17.0 + (vScaledPos.x + vScaledPos.y) * 2.2 + vScaledPos.z * 1.8);
+              float swirl = 0.5 + 0.5 * sin(ang * 12.0 - uTime * 17.0 + (vShipPos.x + vShipPos.y) * 2.2 + vShipPos.z * 1.8);
               float splash = exp(-ang * 2.35) * fade * (0.55 + 0.45 * swirl);
 
               // Chromatic RGB split concentric aberration rings
@@ -775,7 +941,7 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
               splashCol = mix(splashCol, torpWhite, clamp(splash * fineBorder * 1.15, 0.0, 1.0));
 
               float hexMod = 0.35 + fineBorder * 1.2 + macroBorder * 0.45;
-              totalHdr += (splashCol * splash * hexMod * 2.15 + chromaRing * (0.55 + fineBorder * 1.35) * 2.35);
+              totalHdr += (splashCol * splash * hexMod * 2.2 + chromaRing * (0.55 + fineBorder * 1.35) * 2.4);
             }
           }
         }
@@ -783,11 +949,11 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
         // Apply EMP cell dropouts to ambient base while letting EMP arcs blaze above
         totalHdr *= mix(1.0, empAmbientAtten, 0.55);
 
-        // General impact flash resonance across the entire conformal shell (ties into state.shieldFlash)
+        // General impact flash resonance across the entire ship-shaped conformal shell
         if (uFlash > 0.005) {
-          float cascade = 0.55 + 0.45 * sin(vScaledPos.z * 1.45 - uTime * 22.0 + length(vScaledPos.xy) * 1.1);
-          float flashTerm = uFlash * cascade * (0.18 + fineBorder * 0.95 + softRim * 0.75);
-          totalHdr += mix(electricCyan, iceWhite, clamp(fineBorder * 0.65 + uFlash * 0.45, 0.0, 1.0)) * flashTerm * 1.15;
+          float cascade = 0.55 + 0.45 * sin(vShipPos.z * 1.45 - uTime * 22.0 + length(vShipPos.xy) * 1.1);
+          float flashTerm = uFlash * cascade * (0.18 + fineBorder * 0.98 + softRim * 0.78);
+          totalHdr += mix(electricCyan, iceWhite, clamp(fineBorder * 0.65 + uFlash * 0.45, 0.0, 1.0)) * flashTerm * 1.2;
         }
 
         float lum = max(totalHdr.r, max(totalHdr.g, totalHdr.b));
@@ -1489,6 +1655,25 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   const rightBladeBase = buildWingBladeGeo(1);
   const leftBladeBase = buildWingBladeGeo(-1);
 
+  // Shared ship-space conformal energy shield material & mesh registry (fuselage + 4 articulated S-foils)
+  const shieldMat = createHexShieldMaterial();
+  const shieldMeshes: THREE.Mesh[] = [];
+
+  const buildWingConformalShieldGeo = (side: -1 | 1, bladeBase: THREE.BufferGeometry): THREE.BufferGeometry => {
+    const podBox = transformGeo(new THREE.BoxGeometry(0.32, 0.24, 1.68), [side * 5.28, 0, 1.56]);
+    const podIntake = transformGeo(
+      new THREE.CylinderGeometry(0.14, 0.175, 0.68, 12),
+      [side * 5.28, 0, 0.58],
+      [Math.PI * 0.5, 0, 0],
+    );
+    const shieldGeo = createConformalShieldGeometry([bladeBase, podBox, podIntake], 0.22);
+    podBox.dispose();
+    podIntake.dispose();
+    return shieldGeo;
+  };
+  const rightWingShieldGeo = buildWingConformalShieldGeo(1, rightBladeBase);
+  const leftWingShieldGeo = buildWingConformalShieldGeo(-1, leftBladeBase);
+
   // Order: [0: upper-left, 1: upper-right, 2: lower-left, 3: lower-right]
   const wingConfigs: Array<{ name: string; side: -1 | 1; vert: -1 | 1 }> = [
     { name: 'SFoil_UpperLeft', side: -1, vert: 1 },
@@ -1692,15 +1877,23 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     barrelMesh.position.set(side * 5.28, 0, 0.42);
     pivot.add(barrelMesh);
 
+    // Articulated S-foil conformal energy shield hugging this wing blade & wingtip cannon pod
+    const wingShieldMesh = new THREE.Mesh(side === 1 ? rightWingShieldGeo : leftWingShieldGeo, shieldMat);
+    wingShieldMesh.visible = false;
+    wingShieldMesh.renderOrder = 6;
+    wingShieldMesh.name = `${cfg.name}_Shield`;
+    pivot.add(wingShieldMesh);
+    shieldMeshes.push(wingShieldMesh);
+
     // Exact muzzle tip world-position marker
     const muzzleMarker = new THREE.Object3D();
     muzzleMarker.position.set(side * 5.28, 0, -2.46);
     pivot.add(muzzleMarker);
 
-    // Additive HDR ILM anamorphic muzzle star sprite
+    // Additive HDR ILM anamorphic muzzle star sprite (blue→purple plasma palette)
     const flashMat = new THREE.SpriteMaterial({
       map: flashTex,
-      color: new THREE.Color(1.5, 2.55, 3.2),
+      color: new THREE.Color(1.65, 1.85, 3.45),
       transparent: true,
       opacity: 0,
       blending: THREE.AdditiveBlending,
@@ -1854,23 +2047,24 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   engineLight.position.set(0, 0, 6.4);
   group.add(engineLight);
 
-  // Pooled shared cyan muzzle flash PointLight casting subtle plasma glint onto firing wingtips
-  const muzzleLight = new THREE.PointLight(0x4be8ff, 0, 11, 2);
+  // Pooled shared electric blue-violet muzzle flash PointLight casting plasma glint onto firing wingtips
+  const muzzleLight = new THREE.PointLight(0x5a78ff, 0, 11, 2);
   muzzleLight.position.set(0, 0, -1.0);
   group.add(muzzleLight);
 
   // =========================================================================
-  // 9. LIVING CONFORMAL MULTI-LAYERED HEXAGONAL ENERGY SHIELD SHELL
+  // 9. SHIP-SHAPED CONFORMAL HEXAGONAL ENERGY SHIELD SHELL (FUSELAGE + 4 WINGS)
   // =========================================================================
-  const shieldGeo = new THREE.SphereGeometry(1, 48, 32);
-  const shieldMat = createHexShieldMaterial();
-  const shieldMesh = new THREE.Mesh(shieldGeo, shieldMat);
-  shieldMesh.scale.set(7.85, 2.52, 7.15);
-  shieldMesh.position.set(0, 0.04, 0.05);
-  shieldMesh.visible = true;
-  shieldMesh.renderOrder = 6;
-  shieldMesh.name = 'Energy_Shield';
-  group.add(shieldMesh);
+  const fuselageShieldGeo = createConformalShieldGeometry(
+    [mainBodyGeo, noseCap, canopyGlassGeo, ...finHullGeos],
+    0.26,
+  );
+  const fuselageShieldMesh = new THREE.Mesh(fuselageShieldGeo, shieldMat);
+  fuselageShieldMesh.visible = false;
+  fuselageShieldMesh.renderOrder = 6;
+  fuselageShieldMesh.name = 'Energy_Shield_Fuselage';
+  group.add(fuselageShieldMesh);
+  shieldMeshes.push(fuselageShieldMesh);
 
   // Ventral ordnance bay launch point marker
   const ordnanceMarker = new THREE.Object3D();
@@ -1893,6 +2087,13 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   let lastFlashVal = 0.0;
   const invQuat = new THREE.Quaternion();
   const tmpHitDir = new THREE.Vector3();
+  const invShipMatrix = shieldMat.uniforms.uShipInvMatrix.value as THREE.Matrix4;
+
+  function setShieldMeshesVisible(visible: boolean): void {
+    for (let i = 0; i < shieldMeshes.length; i++) {
+      shieldMeshes[i].visible = visible;
+    }
+  }
 
   function resolveHitKind(kind: ShieldHitKind): { code: number; duration: number } {
     switch (kind) {
@@ -1927,7 +2128,10 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     kinds[hitCursor] = cfg.code;
     hitDurations[hitCursor] = cfg.duration;
     hitCursor = (hitCursor + 1) % SHIELD_HIT_SLOTS;
-    shieldMesh.visible = true;
+
+    group.updateWorldMatrix(true, false);
+    invShipMatrix.copy(group.matrixWorld).invert();
+    setShieldMeshesVisible(true);
   }
 
   function update(dt: number, state: PlayerState, time: number): void {
@@ -2003,34 +2207,40 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     amberGlowMat.emissiveIntensity = 1.05 + 0.14 * Math.sin(time * 3.2);
     statusCyanMat.emissiveIntensity = 1.15 + 0.3 * Math.sin(time * 5.0);
 
-    // 5. Living conformal hexagonal energy shield shell (always alive while shield > 0, offline when broken)
-    const targetRecharge = state.shieldRecharging ? 1.0 : 0.0;
+    // 5. Ship-shaped conformal energy shield: 100% hidden unless being attacked or actively recharging
+    const isActivelyRecharging = state.shieldRecharging && state.shield < state.maxShield - 0.5;
+    const targetRecharge = isActivelyRecharging ? 1.0 : 0.0;
     rechargeAlpha += (targetRecharge - rechargeAlpha) * (1 - Math.exp(-5.5 * safeDt));
+    if (!isActivelyRecharging && rechargeAlpha < 0.004) {
+      rechargeAlpha = 0.0;
+    }
+
     const flashVal = THREE.MathUtils.clamp(state.shieldFlash, 0, 1);
     const healthRatio = state.maxShield > 0 ? THREE.MathUtils.clamp(state.shield / state.maxShield, 0, 1) : 0;
 
     const ages = shieldMat.uniforms.uHitAges.value as number[];
     let hasFreshHit = false;
     for (let i = 0; i < SHIELD_HIT_SLOTS; i++) {
-      if (ages[i] < 0.08) hasFreshHit = true;
+      if (ages[i] > 0.0 && ages[i] < 0.08) hasFreshHit = true;
     }
     if (flashVal > lastFlashVal + 0.22 && !hasFreshHit) {
       triggerShieldHit(undefined, 'laser');
     }
     lastFlashVal = flashVal;
 
-    let anyHitActive = false;
+    let hasActiveHit = false;
     for (let i = 0; i < SHIELD_HIT_SLOTS; i++) {
-      if (ages[i] < 1.0) {
+      if (ages[i] > 0.0 && ages[i] < 1.0) {
         ages[i] = Math.min(1.0, ages[i] + safeDt / hitDurations[i]);
-        if (ages[i] < 1.0) anyHitActive = true;
+        if (ages[i] < 1.0) hasActiveHit = true;
       }
     }
 
-    const shieldVisible =
-      healthRatio > 0.005 || flashVal > 0.005 || rechargeAlpha > 0.005 || anyHitActive;
-    shieldMesh.visible = shieldVisible;
+    const shieldVisible = flashVal > 0.004 || hasActiveHit || rechargeAlpha > 0.008;
+    setShieldMeshesVisible(shieldVisible);
     if (shieldVisible) {
+      group.updateWorldMatrix(true, false);
+      invShipMatrix.copy(group.matrixWorld).invert();
       shieldMat.uniforms.uTime.value = time;
       shieldMat.uniforms.uFlash.value = flashVal;
       shieldMat.uniforms.uRecharge.value = rechargeAlpha;

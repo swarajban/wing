@@ -587,10 +587,11 @@ function createSunRig(sunDirection: THREE.Vector3): {
 
 /**
  * Creates the vast sunlit animated ocean plane (`14000 x 14000` at `y = 0`) with
- * 6-octave Gerstner-inspired wave normals, deep indigo-teal troughs (#082436),
- * translucent emerald-turquoise sunlit wave crests (#176878), Schlick Fresnel sky
- * reflections, multi-scale sparkling golden-white sun-glint path, wind-driven foam
- * streaks/whitecaps, and seamless horizon fog matching the sky dome.
+ * 10-octave directional Gerstner waves + 3-octave domain-warped animated 2D gradient-noise
+ * micro-ripple normals (fwidth + distance anti-aliased), deep cobalt-indigo troughs,
+ * translucent emerald-turquoise sunlit wave crests, crisp Schlick Fresnel sky reflections,
+ * pinpoint diamond liquid-gold sun-glitter facets, high-res cellular lacy sea foam &
+ * downwind bubble-wake trails, and seamless horizon fog matching the sky dome.
  */
 function createOceanSurface(sunDirection: THREE.Vector3): {
   mesh: THREE.Mesh;
@@ -638,8 +639,58 @@ function createOceanSurface(sunDirection: THREE.Vector3): {
         return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
       }
 
-      // Evaluates a 6-octave Gerstner-inspired directional wave normal + sharpened crest height
-      vec4 sampleOceanWaves(vec2 p, float t, float detailFade, out vec3 glintNormal) {
+      vec2 hash22(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.xx + p3.yz) * p3.zy) * 2.0 - 1.0;
+      }
+
+      // Quintic-interpolated 2D analytical gradient noise returning vec3(value, d/dx, d/dy)
+      vec3 gNoise2Deriv(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+        vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+
+        vec2 ga = hash22(i + vec2(0.0, 0.0));
+        vec2 gb = hash22(i + vec2(1.0, 0.0));
+        vec2 gc = hash22(i + vec2(0.0, 1.0));
+        vec2 gd = hash22(i + vec2(1.0, 1.0));
+
+        float va = dot(ga, f - vec2(0.0, 0.0));
+        float vb = dot(gb, f - vec2(1.0, 0.0));
+        float vc = dot(gc, f - vec2(0.0, 1.0));
+        float vd = dot(gd, f - vec2(1.0, 1.0));
+
+        float k0 = va;
+        float k1 = vb - va;
+        float k2 = vc - va;
+        float k3 = va - vb - vc + vd;
+
+        float val = k0 + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+        vec2 grad =
+          ga + (gb - ga) * u.x + (gc - ga) * u.y + (ga - gb - gc + gd) * u.x * u.y +
+          du * (vec2(k1, k2) + k3 * u.yx);
+        return vec3(val, grad);
+      }
+
+      // Crisp cellular lacy sea-foam web filament (sharp frothy strands around clear-water cells)
+      float foamCell(vec2 p) {
+        float n = noise2(p);
+        float ridge = max(1.0 - abs(n * 2.0 - 1.0), 0.0);
+        return pow(ridge, 2.6);
+      }
+
+      // Evaluates 10-octave directional Gerstner waves + 3-octave animated 2D gradient micro-ripple normal map
+      vec4 sampleOceanWaves(
+        vec2 p,
+        float t,
+        float detailFade,
+        float aaChop,
+        float aaMicro,
+        float aaCap,
+        out vec3 glintNormal
+      ) {
         vec2 grad = vec2(0.0);
         float crest = 0.0;
 
@@ -648,16 +699,16 @@ function createOceanSurface(sunDirection: THREE.Vector3): {
         float ph1 = dot(p, d1) * 0.040 + t * 1.12;
         float s1 = sin(ph1);
         float c1 = cos(ph1);
-        float sharp1 = 0.24 * cos(ph1 * 2.0);
-        grad += d1 * ((c1 + sharp1) * 0.072);
-        crest += (s1 + 0.22 * sin(ph1 * 2.0)) * 0.34;
+        float sharp1 = 0.28 * cos(ph1 * 2.0);
+        grad += d1 * ((c1 + sharp1) * 0.078);
+        crest += (s1 + 0.25 * sin(ph1 * 2.0)) * 0.34;
 
         // Swell 2 (cross-swell with slight domain modulation)
         vec2 d2 = vec2(-0.56, 0.83);
-        float ph2 = dot(p, d2) * 0.071 - t * 1.44 + s1 * 0.35;
+        float ph2 = dot(p, d2) * 0.071 - t * 1.44 + s1 * 0.38;
         float s2 = sin(ph2);
         float c2 = cos(ph2);
-        grad += d2 * ((c2 + 0.18 * cos(ph2 * 2.0)) * 0.064);
+        grad += d2 * ((c2 + 0.22 * cos(ph2 * 2.0)) * 0.068);
         crest += s2 * 0.27;
 
         // Chop 3 (mid wind waves riding swells)
@@ -665,29 +716,67 @@ function createOceanSurface(sunDirection: THREE.Vector3): {
         float ph3 = dot(p, d3) * 0.142 + t * 2.18 + s1 * 0.58;
         float s3 = sin(ph3);
         float c3 = cos(ph3);
-        grad += d3 * (c3 * 0.074 * mix(0.42, 1.0, detailFade));
+        grad += d3 * ((c3 + 0.14 * cos(ph3 * 2.0)) * 0.078 * mix(0.42, 1.0, detailFade));
         crest += s3 * 0.22;
 
         // Chop 4 (cross wind-waves)
         vec2 d4 = vec2(-0.91, -0.41);
         float ph4 = dot(p, d4) * 0.285 - t * 3.05 + s2 * 0.48;
         float s4 = sin(ph4);
-        grad += d4 * (cos(ph4) * 0.068 * detailFade);
+        grad += d4 * (cos(ph4) * 0.072 * detailFade);
         crest += s4 * 0.16 * detailFade;
 
-        // Crisp ripples 5 & 6 (high-speed surface texture & sparkle facets)
+        // Crisp wind-waves 5 & 6
         vec2 d5 = vec2(0.67, -0.74);
         float ph5 = dot(p, d5) * 0.58 + t * 4.2 + s3 * 0.35;
         float c5 = cos(ph5);
-        grad += d5 * (c5 * 0.056 * detailFade * detailFade);
+        grad += d5 * (c5 * 0.062 * aaChop);
 
         vec2 d6 = vec2(-0.29, 0.96);
-        float ph6 = dot(p, d6) * 1.18 - t * 5.6;
+        float ph6 = dot(p, d6) * 1.18 - t * 5.6 + s4 * 0.28;
         float c6 = cos(ph6);
-        vec2 microGrad = d6 * (c6 * 0.052 * detailFade * detailFade) + d5 * (c5 * 0.036 * detailFade);
+        grad += d6 * (c6 * 0.056 * aaChop);
 
+        // 4 high-frequency cross-directional wind-chop & micro-capillary octaves (1.85, 3.3, 6.1, 11.4)
+        vec2 d7 = vec2(0.94, 0.34);
+        float ph7 = dot(p, d7) * 1.85 + t * 6.8 + s3 * 0.32;
+        float c7 = cos(ph7);
+
+        vec2 d8 = vec2(-0.62, -0.78);
+        float ph8 = dot(p, d8) * 3.30 - t * 8.9 + s4 * 0.24;
+        float c8 = cos(ph8);
+
+        vec2 d9 = vec2(0.41, -0.91);
+        float ph9 = dot(p, d9) * 6.10 + t * 11.6;
+        float c9 = cos(ph9);
+
+        vec2 d10 = vec2(-0.86, 0.51);
+        float ph10 = dot(p, d10) * 11.40 - t * 15.2;
+        float c10 = cos(ph10);
+
+        vec2 highWaveGrad =
+          d7 * (c7 * 0.052 * aaChop) +
+          d8 * (c8 * 0.048 * aaMicro) +
+          d9 * (c9 * 0.042 * aaMicro) +
+          d10 * (c10 * 0.034 * aaCap);
+
+        // 3-octave domain-warped animated 2D gradient-noise micro-ripple normal map (0.55, 1.45, 3.15)
+        vec3 ripA = gNoise2Deriv(p * 0.55 + vec2(t * 1.25, t * 0.78));
+        vec2 warpUV = p + ripA.yz * 0.42;
+        vec3 ripB = gNoise2Deriv(warpUV * 1.45 + vec2(-t * 1.65, t * 1.42));
+        vec3 ripC = gNoise2Deriv(p * 3.15 + vec2(t * 2.35, -t * 1.95));
+
+        vec2 rippleGrad =
+          ripA.yz * (0.072 * aaChop) +
+          ripB.yz * (0.068 * aaMicro) +
+          ripC.yz * (0.050 * aaCap);
+
+        grad += highWaveGrad * 0.68 + rippleGrad * 0.72;
+        crest += (ripA.x * 0.09 * aaChop + ripB.x * 0.05 * aaMicro);
+
+        vec2 glintExtra = highWaveGrad * 1.25 + rippleGrad * 1.55;
         vec3 N = normalize(vec3(-grad.x, 1.0, -grad.y));
-        glintNormal = normalize(vec3(-(grad.x + microGrad.x * 1.55), 1.0, -(grad.y + microGrad.y * 1.55)));
+        glintNormal = normalize(vec3(-(grad.x + glintExtra.x), 1.0, -(grad.y + glintExtra.y)));
         return vec4(N, crest);
       }
 
@@ -696,32 +785,37 @@ function createOceanSurface(sunDirection: THREE.Vector3): {
         float dist = length(toCam);
         vec3 V = toCam / max(dist, 0.001);
 
-        // Smooth distance attenuation prevents distant ripple aliasing on mobile displays
+        // Screen-space derivative + distance anti-aliasing: razor-sharp wavelets up close, zero distant moire
+        float fwXZ = length(fwidth(vWorldPos.xz));
         float detailFade = 1.0 / (1.0 + dist * 0.00175);
+        float aaChop  = clamp(1.0 - smoothstep(0.28, 1.05, fwXZ * 1.40), 0.0, 1.0) * (1.0 / (1.0 + dist * 0.0022));
+        float aaMicro = clamp(1.0 - smoothstep(0.25, 0.92, fwXZ * 2.95), 0.0, 1.0) * (1.0 / (1.0 + dist * 0.0036));
+        float aaCap   = clamp(1.0 - smoothstep(0.22, 0.82, fwXZ * 5.80), 0.0, 1.0) * (1.0 / (1.0 + dist * 0.0052));
+
         vec3 Nglint;
-        vec4 wave = sampleOceanWaves(vWorldPos.xz, uTime, detailFade, Nglint);
+        vec4 wave = sampleOceanWaves(vWorldPos.xz, uTime, detailFade, aaChop, aaMicro, aaCap, Nglint);
         vec3 N = wave.xyz;
         float crest = wave.w;
 
-        // Deep pelagic indigo-teal (#082436) shifting into rich coastal emerald-turquoise (#176878)
+        // Deep pelagic cobalt-indigo troughs shifting into rich coastal emerald-turquoise crests
         float bathy = noise2(vWorldPos.xz * 0.00125 + vec2(4.2, -1.7));
-        float shallowSwirl = noise2(vWorldPos.xz * 0.0036 - vec2(uTime * 0.014, uTime * 0.008));
-        float turquoiseMask = smoothstep(0.24, 0.80, bathy * 0.70 + shallowSwirl * 0.30);
+        float shallowSwirl = noise2(vWorldPos.xz * 0.0038 - vec2(uTime * 0.014, uTime * 0.008));
+        float turquoiseMask = smoothstep(0.24, 0.78, bathy * 0.68 + shallowSwirl * 0.32);
 
-        // Linear-calibrated tones so ACESFilmic yields authentic deep #082436 troughs & #176878 crests
-        vec3 deepIndigoTrough = vec3(0.0045, 0.036, 0.072);
-        vec3 emeraldTurquoise = vec3(0.011, 0.145, 0.198);
-        vec3 waterBase = mix(deepIndigoTrough, emeraldTurquoise, turquoiseMask);
+        // Deepened optical wave contrast: cobalt-indigo shadowed troughs vs emerald-turquoise sunlit crests
+        vec3 deepCobaltTrough = vec3(0.0032, 0.026, 0.064);
+        vec3 emeraldTurquoise = vec3(0.012, 0.156, 0.210);
+        vec3 waterBase = mix(deepCobaltTrough, emeraldTurquoise, turquoiseMask);
 
-        // Trough ambient darkening + translucent emerald-turquoise sunlit wave-crest SSS
-        float crestNorm = clamp(crest * 0.56 + 0.46, 0.0, 1.0);
-        waterBase *= mix(0.66, 1.18, crestNorm);
+        float crestNorm = clamp(crest * 0.60 + 0.46, 0.0, 1.0);
+        waterBase *= mix(0.54, 1.24, crestNorm);
 
-        float sunBacklit = pow(clamp(dot(-V, uSunDir), 0.0, 1.0), 2.4);
+        // Translucent emerald-turquoise backlit wave-crest subsurface scattering glow
+        float sunBacklit = pow(clamp(dot(-V, uSunDir), 0.0, 1.0), 2.3);
         float sunSlope = clamp(dot(N, uSunDir) * 0.5 + 0.5, 0.0, 1.0);
-        float sssMask = pow(crestNorm, 1.65) * (0.34 + 0.66 * sunBacklit) * (0.55 + 0.45 * sunSlope);
-        vec3 sssEmerald = vec3(0.022, 0.345, 0.395);
-        waterBase += sssEmerald * sssMask * (0.58 + 0.52 * turquoiseMask);
+        float sssMask = pow(crestNorm, 1.75) * (0.36 + 0.64 * sunBacklit) * (0.50 + 0.50 * sunSlope);
+        vec3 sssEmerald = vec3(0.025, 0.395, 0.435);
+        waterBase += sssEmerald * sssMask * (0.62 + 0.54 * turquoiseMask);
 
         // Physically calibrated Schlick Fresnel sky reflection (F0 = 0.02 for seawater)
         float ndv = max(dot(N, V), 0.0);
@@ -739,8 +833,8 @@ function createOceanSurface(sunDirection: THREE.Vector3): {
           vec3(0.985, 0.710, 0.445),
           pow(horizSun, 1.75) * 0.82 + pow(sunAlign, 3.0) * 0.25
         );
-        vec3 skyZenith = vec3(0.045, 0.165, 0.445);
-        vec3 skyMid = vec3(0.24, 0.54, 0.80);
+        vec3 skyZenith = vec3(0.042, 0.162, 0.465);
+        vec3 skyMid = vec3(0.22, 0.54, 0.82);
         vec3 skyRefl = mix(skyMid, skyZenith, smoothstep(0.06, 0.66, rh));
         skyRefl = mix(skyRefl, horizonCol, exp(-rh * 6.8) * 0.92);
         // Reflected warm solar Mie horizon glow
@@ -749,40 +843,80 @@ function createOceanSurface(sunDirection: THREE.Vector3): {
 
         vec3 col = mix(waterBase, skyRefl, clamp(fresnel * 0.96, 0.0, 0.96));
 
-        // 3-lobe sparkling golden-white multi-scale solar specular glint path
+        // Tighter, higher-contrast liquid-gold diamond water-facet sparkles from capillary Nglint
         vec3 H = normalize(uSunDir + V);
         float ndh = max(dot(N, H), 0.0);
         float ndhGlint = max(dot(Nglint, H), 0.0);
-        float sparkleBreakup = noise2(vWorldPos.xz * 0.42 + vec2(uTime * 1.6, -uTime * 1.1));
-        float broadSheen = pow(ndh, 24.0) * 0.34;
-        float waveFacet = pow(ndh, 190.0) * (1.28 + 0.72 * detailFade);
-        float diamondGlint =
-          pow(ndhGlint, 820.0) *
-          (1.65 + 2.35 * detailFade) *
-          smoothstep(0.28, 0.88, sparkleBreakup);
+        float sparkleA = noise2(vWorldPos.xz * 0.72 + vec2(uTime * 1.9, -uTime * 1.3));
+        float sparkleB = noise2(vWorldPos.xz * 2.15 - vec2(uTime * 2.7, uTime * 2.1));
+        float sparkleCell = mix(sparkleA, sparkleA * 0.50 + sparkleB * 0.50, aaMicro);
+
+        float broadSheen = pow(ndh, 34.0) * 0.22;
+        float waveFacet = pow(ndh, 240.0) * (1.10 + 0.95 * aaChop);
+        float crispSparkle =
+          pow(ndhGlint, 920.0) *
+          (1.60 + 2.60 * aaChop) *
+          smoothstep(0.32, 0.86, sparkleCell);
+        float diamondPinpoint =
+          pow(ndhGlint, 2200.0) *
+          (2.20 + 3.40 * aaMicro) *
+          smoothstep(0.46, 0.92, sparkleCell);
+
         col +=
-          vec3(1.0, 0.75, 0.42) * broadSheen +
-          vec3(1.25, 1.08, 0.80) * waveFacet +
-          vec3(1.85, 1.72, 1.44) * diamondGlint;
+          vec3(1.0, 0.74, 0.40) * broadSheen +
+          vec3(1.22, 1.04, 0.76) * waveFacet +
+          vec3(1.75, 1.56, 1.22) * crispSparkle +
+          vec3(2.15, 2.02, 1.72) * diamondPinpoint;
 
-        // Wind-driven Langmuir foam streaks + crisp whitecap flecks on steep wave crests
+        // High-res cellular lacy webbed sea-foam (0.18, 0.52, 1.35) + frothy crests + downwind bubble wakes
+        vec2 foamWarp = vec2(
+          noise2(vWorldPos.xz * 0.085 + vec2(uTime * 0.22, -uTime * 0.16)),
+          noise2(vWorldPos.xz * 0.085 + vec2(-uTime * 0.18 + 7.3, uTime * 0.24))
+        ) - 0.5;
+        vec2 foamP = vWorldPos.xz + foamWarp * 3.8 + N.xz * 2.4;
+
+        float web18 = foamCell(foamP * 0.18 + vec2(uTime * 0.34, -uTime * 0.22));
+        float web52 = foamCell(foamP * 0.52 - vec2(uTime * 0.52, uTime * 0.38));
+        float web135 = foamCell(foamP * 1.35 + vec2(uTime * 0.76, -uTime * 0.61));
+        float fineFroth = mix(0.46, noise2(foamP * 1.90 + vec2(-uTime * 0.68, uTime * 0.55)), aaMicro);
+
+        float lacyWeb =
+          web18 * 0.52 +
+          mix(0.30, web52, aaChop) * 0.34 +
+          mix(0.26, web135, aaMicro) * 0.28;
+
+        float distFoamFade = smoothstep(2600.0, 120.0, dist);
+        float crestEnv = smoothstep(0.36, 0.86, crest * 0.78 + (web18 - 0.34) * 0.42);
+        float lacyWhitecap =
+          smoothstep(0.40, 0.82, lacyWeb * 0.86 + fineFroth * 0.30) *
+          crestEnv * distFoamFade;
+        float frothyPeak =
+          smoothstep(0.66, 0.96, crest * 0.82 + fineFroth * 0.42) *
+          smoothstep(0.28, 0.72, lacyWeb + 0.18) * distFoamFade;
+
+        // Delicate underwater bubble-wake & crisp Langmuir wind-streaks trailing downwind
         vec2 windUv = vec2(
-          dot(vWorldPos.xz, vec2(0.84, 0.54)) * 0.022,
-          dot(vWorldPos.xz, vec2(-0.54, 0.84)) * 0.095
+          dot(vWorldPos.xz, vec2(0.84, 0.54)) * 0.024,
+          dot(vWorldPos.xz, vec2(-0.54, 0.84)) * 0.135
         );
-        float streakNoise = noise2(windUv + vec2(uTime * 0.14, 0.0));
-        float foamLace1 = noise2(vWorldPos.xz * 0.095 + vec2(uTime * 0.48, -uTime * 0.34));
-        float foamLace2 = noise2(vWorldPos.xz * 0.24 - vec2(uTime * 0.62, uTime * 0.28));
-        float foamDetail = foamLace1 * 0.62 + foamLace2 * 0.38;
-
-        float distFoamFade = smoothstep(2600.0, 140.0, dist);
-        float whitecap = smoothstep(0.60, 0.90, crest * 0.70 + foamDetail * 0.62) * distFoamFade;
+        float streakBand = noise2(windUv + vec2(uTime * 0.14, foamWarp.x * 0.65));
+        float streakFiligree = foamCell(vec2(windUv.x * 7.5, windUv.y * 4.2) + vec2(uTime * 0.28, -uTime * 0.12));
         float windStreak =
-          smoothstep(0.74, 0.93, streakNoise * 0.68 + foamLace1 * 0.32) *
-          smoothstep(0.10, 0.55, crestNorm) *
+          smoothstep(0.66, 0.90, streakBand * 0.64 + streakFiligree * 0.44) *
+          smoothstep(0.08, 0.56, crestNorm) *
+          distFoamFade * 0.30;
+
+        // Submerged aerated aqua bubble-wake veil visible beneath surface foam trails
+        float bubbleWake =
+          smoothstep(0.24, 0.68, crest * 0.62 + web18 * 0.52) *
+          smoothstep(0.56, 0.90, streakBand * 0.55 + web18 * 0.45) *
           distFoamFade * 0.26;
-        float foamTotal = clamp(whitecap * 0.54 + windStreak, 0.0, 0.72);
-        vec3 foamTint = mix(vec3(0.84, 0.93, 0.97), vec3(1.0, 0.96, 0.90), 0.45 + 0.55 * sunSlope);
+        col = mix(col, vec3(0.055, 0.34, 0.40), bubbleWake * (1.0 - lacyWhitecap));
+
+        float foamTotal = clamp(lacyWhitecap * 0.64 + frothyPeak * 0.56 + windStreak, 0.0, 0.86);
+        vec3 foamShadow = vec3(0.72, 0.86, 0.93);
+        vec3 foamSunlit = vec3(1.04, 0.99, 0.92);
+        vec3 foamTint = mix(foamShadow, foamSunlit, clamp(0.34 + 0.66 * sunSlope + frothyPeak * 0.24, 0.0, 1.0));
         col = mix(col, foamTint, foamTotal);
 
         // Seamless distance atmospheric horizon fog matching the sky dome & cliff aerial perspective
@@ -867,60 +1001,92 @@ function createCoastalSurfRings(
         return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
       }
 
+      // High-frequency cellular lacy bubbly foam filigree
+      float surfCell(vec2 p) {
+        float n = noise2(p);
+        float ridge = max(1.0 - abs(n * 2.0 - 1.0), 0.0);
+        return pow(ridge, 2.5);
+      }
+
       void main() {
+        // Compute screen-space derivative in uniform control flow before early radial discard
+        float fwXZ = length(fwidth(vWorldPos.xz));
         float r = length(vLocal);
         if (r > 1.0 || r < 0.30) discard;
 
         float angle = atan(vLocal.y, vLocal.x);
-        // World-space multi-octave frothy foam lace so breaking surf looks crisp & organic up close
-        float lace1 = noise2(vWorldPos.xz * 0.085 + vec2(uTime * 0.24, -uTime * 0.18));
-        float lace2 = noise2(vWorldPos.xz * 0.22 - vec2(uTime * 0.35, uTime * 0.26));
-        float lace = lace1 * 0.62 + lace2 * 0.38;
+        vec2 radDir = normalize(vLocal + vec2(0.0001));
+
+        // Screen-space derivative + distance AA keeps coastal surf filigree crisp up close with zero moire
+        float aa68  = clamp(1.0 - smoothstep(0.24, 0.92, fwXZ * 1.25), 0.0, 1.0) * (1.0 - smoothstep(420.0, 1450.0, vDist));
+        float aa165 = clamp(1.0 - smoothstep(0.22, 0.85, fwXZ * 2.80), 0.0, 1.0) * (1.0 - smoothstep(200.0, 880.0, vDist));
+
+        // Subtle organic radial backwash warp so foam webs stretch & curl around sea-stack bases
+        vec2 surfWarp = vec2(
+          noise2(vWorldPos.xz * 0.14 + vec2(uTime * 0.18, -uTime * 0.14)),
+          noise2(vWorldPos.xz * 0.14 + vec2(-uTime * 0.15 + 5.1, uTime * 0.21))
+        ) - 0.5;
+        vec2 surfP = vWorldPos.xz + surfWarp * 2.2 - radDir * (sin(uTime * 1.85 + vPhase) * 0.85);
+
+        // Multi-scale lacy bubbly foam filigree (0.22, 0.68, 1.65) + fine aerated bubble grain
+        float lace22  = surfCell(surfP * 0.22 + vec2(uTime * 0.24, -uTime * 0.18));
+        float lace68  = surfCell(surfP * 0.68 - vec2(uTime * 0.42, uTime * 0.31));
+        float lace165 = surfCell(surfP * 1.65 + vec2(uTime * 0.68, -uTime * 0.54));
+        float bubbleGrain = mix(0.46, noise2(surfP * 2.45 - vec2(uTime * 0.58, -uTime * 0.46)), aa165);
+
+        float filigree =
+          lace22 * 0.48 +
+          mix(0.32, lace68, aa68) * 0.34 +
+          mix(0.28, lace165, aa165) * 0.28;
 
         // Irregular sculpted coastal shoreline outline matching buttressed sea-stack skirts
         float wobble =
           sin(angle * 4.0 + vPhase) * 0.048 +
           cos(angle * 7.0 - vPhase * 1.4 + uTime * 0.35) * 0.028 +
           sin(angle * 13.0 + vPhase * 0.7) * 0.015 +
-          (lace1 - 0.5) * 0.065;
+          (surfWarp.x) * 0.072;
         float rw = r + wobble;
 
         // Luminous shallow emerald-turquoise shoal glow surrounding every rock base
         float shoal = smoothstep(0.99, 0.50, rw) * smoothstep(0.34, 0.48, rw);
 
-        // Crisp surging breaking whitewater rings with lacy cellular trailing foam
-        float surgeA = sin(rw * 23.0 - uTime * 2.45 + vPhase + lace1 * 2.2);
-        float surgeB = sin(rw * 39.0 - uTime * 3.35 + angle * 2.0 + vPhase * 1.7 - lace2 * 2.0);
-        float ringEnvelope = smoothstep(0.94, 0.46, rw) * smoothstep(0.36, 0.45, rw);
-        float breakingRings =
-          smoothstep(0.30, 0.86, surgeA * 0.62 + surgeB * 0.38 + (lace - 0.46) * 0.75) *
+        // Sharp surging breaking whitewater fronts with crisp frothy crests and trailing cellular web
+        float surgePhaseA = rw * 24.0 - uTime * 2.45 + vPhase + lace22 * 1.8;
+        float surgePhaseB = rw * 41.0 - uTime * 3.35 + angle * 2.0 + vPhase * 1.7 - lace68 * 1.4;
+        float surgeWave = sin(surgePhaseA) * 0.64 + sin(surgePhaseB) * 0.36;
+        float ringEnvelope = smoothstep(0.93, 0.46, rw) * smoothstep(0.36, 0.45, rw);
+
+        // Sharp breaking crest edge + fine frothy lace along each surge line
+        float breakFront =
+          smoothstep(0.36, 0.84, surgeWave + (filigree - 0.38) * 0.78 + (bubbleGrain - 0.5) * 0.30) *
+          smoothstep(0.22, 0.68, filigree + bubbleGrain * 0.38) *
           ringEnvelope;
 
-        // Bright frothy shoreline splash collar clinging directly to the rock waterline
-        float collarEnv = smoothstep(0.61, 0.41, rw) * smoothstep(0.33, 0.42, rw);
-        float collar = collarEnv * smoothstep(0.18, 0.64, lace + collarEnv * 0.45);
+        // Crisp frothy rock-clinging waterline splash collar with scalloped bubbly edges
+        float collarEnv = smoothstep(0.58, 0.40, rw) * smoothstep(0.33, 0.42, rw);
+        float collarEdge = smoothstep(0.28, 0.74, filigree * 0.72 + bubbleGrain * 0.36 + collarEnv * 0.54);
+        float collar = collarEnv * collarEdge;
 
-        // Subtle outer lacy sea-foam web trailing between surges
+        // Delicate outer lacy cellular sea-foam filigree drifting between breaking surges
         float webLace =
-          smoothstep(0.56, 0.82, lace) *
-          smoothstep(0.86, 0.45, rw) *
-          smoothstep(0.37, 0.46, rw) * 0.52;
+          smoothstep(0.46, 0.80, filigree) *
+          smoothstep(0.88, 0.44, rw) *
+          smoothstep(0.37, 0.46, rw) * 0.58;
 
-        float foamMask = clamp(collar * 1.05 + breakingRings * 0.84 + webLace, 0.0, 1.0);
+        float foamMask = clamp(collar * 1.12 + breakFront * 0.94 + webLace, 0.0, 1.0);
         float distFade = 1.0 - smoothstep(1350.0, 3200.0, vDist);
 
         // Directional golden-hour sunlight tint on whitewater crests vs cool aqua shadow
-        vec2 radDir = normalize(vLocal + vec2(0.0001));
         vec2 sunDirXZ = normalize(uSunDir.xz + vec2(0.0001));
         float sunSide = dot(radDir, sunDirXZ) * 0.5 + 0.5;
 
-        vec3 turquoiseShoal = vec3(0.038, 0.35, 0.41);
-        vec3 shadowFoam = vec3(0.76, 0.89, 0.94);
-        vec3 sunlitFoam = vec3(1.02, 0.99, 0.94);
-        vec3 foamCol = mix(shadowFoam, sunlitFoam, 0.35 + 0.65 * sunSide);
+        vec3 turquoiseShoal = vec3(0.035, 0.36, 0.42);
+        vec3 shadowFoam = vec3(0.72, 0.87, 0.93);
+        vec3 sunlitFoam = vec3(1.04, 1.00, 0.94);
+        vec3 foamCol = mix(shadowFoam, sunlitFoam, clamp(0.32 + 0.68 * sunSide + collar * 0.18, 0.0, 1.0));
 
-        vec3 col = mix(turquoiseShoal, foamCol, clamp(foamMask * 1.25, 0.0, 1.0));
-        float alpha = clamp((shoal * 0.32 + foamMask * 0.82) * distFade, 0.0, 0.90);
+        vec3 col = mix(turquoiseShoal, foamCol, clamp(foamMask * 1.28, 0.0, 1.0));
+        float alpha = clamp((shoal * 0.30 + foamMask * 0.88) * distFade, 0.0, 0.92);
 
         if (alpha < 0.01) discard;
         gl_FragColor = vec4(col, alpha);

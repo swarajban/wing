@@ -3078,6 +3078,7 @@ export class TacticalHUD {
               </button>
 
               <button type="button" class="touch-btn touch-btn-boost" data-touch="boost">
+                <span class="touch-speed-chev" aria-hidden="true">▲▲</span>
                 <span class="touch-btn-label">BST</span>
               </button>
 
@@ -3087,6 +3088,7 @@ export class TacticalHUD {
               </button>
 
               <button type="button" class="touch-btn touch-btn-drift" data-touch="drift">
+                <span class="touch-speed-chev" aria-hidden="true">▼▼</span>
                 <span class="touch-btn-label touch-drift-label">BRK</span>
               </button>
 

@@ -110,6 +110,153 @@ function mergeSimpleGeometries(geometries: THREE.BufferGeometry[]): THREE.Buffer
 }
 
 /**
+ * Builds a seamless, watertight ship-conformal energy shield shell from one or more
+ * ship hull/wing geometries (already in Raider ship-root coordinates).
+ * Converts to non-indexed triangles, welds shared corners by quantized (0.005) position
+ * to compute angle-weighted smooth outward normals, and inflates along those smooth normals
+ * without mutating or disposing the input geometries.
+ */
+function createConformalShieldGeometry(
+  geometries: THREE.BufferGeometry[],
+  inflateOffset: number,
+): THREE.BufferGeometry {
+  const sources: THREE.BufferGeometry[] = [];
+  let totalVerts = 0;
+
+  for (const raw of geometries) {
+    const g = raw.index ? raw.toNonIndexed() : raw.clone();
+    const pos = g.getAttribute('position');
+    if (pos && pos.count > 0) {
+      totalVerts += pos.count;
+      sources.push(g);
+    } else {
+      g.dispose();
+    }
+  }
+
+  const positions = new Float32Array(totalVerts * 3);
+  let vOffset = 0;
+  for (const g of sources) {
+    const pos = g.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < pos.count; i++) {
+      const i3 = (vOffset + i) * 3;
+      positions[i3] = pos.getX(i);
+      positions[i3 + 1] = pos.getY(i);
+      positions[i3 + 2] = pos.getZ(i);
+    }
+    vOffset += pos.count;
+    g.dispose();
+  }
+
+  const INV_QUANT = 200; // 1 / 0.005
+  const normalAccum = new Map<string, [number, number, number]>();
+  const vertKeys = new Array<string>(totalVerts);
+
+  const a = new THREE.Vector3();
+  const b = new THREE.Vector3();
+  const c = new THREE.Vector3();
+  const e1 = new THREE.Vector3();
+  const e2 = new THREE.Vector3();
+  const fn = new THREE.Vector3();
+
+  const quantKey = (x: number, y: number, z: number): string =>
+    `${Math.round(x * INV_QUANT)},${Math.round(y * INV_QUANT)},${Math.round(z * INV_QUANT)}`;
+
+  for (let i = 0; i + 2 < totalVerts; i += 3) {
+    const i0 = i * 3;
+    const i1 = (i + 1) * 3;
+    const i2 = (i + 2) * 3;
+
+    a.set(positions[i0], positions[i0 + 1], positions[i0 + 2]);
+    b.set(positions[i1], positions[i1 + 1], positions[i1 + 2]);
+    c.set(positions[i2], positions[i2 + 1], positions[i2 + 2]);
+
+    const k0 = quantKey(a.x, a.y, a.z);
+    const k1 = quantKey(b.x, b.y, b.z);
+    const k2 = quantKey(c.x, c.y, c.z);
+    vertKeys[i] = k0;
+    vertKeys[i + 1] = k1;
+    vertKeys[i + 2] = k2;
+
+    e1.subVectors(b, a);
+    e2.subVectors(c, a);
+    fn.crossVectors(e1, e2);
+    const fnLenSq = fn.lengthSq();
+    if (fnLenSq < 1e-12) continue;
+    fn.divideScalar(Math.sqrt(fnLenSq));
+
+    const abLen = e1.length();
+    const acLen = e2.length();
+    const w0 =
+      abLen > 1e-7 && acLen > 1e-7
+        ? Math.acos(THREE.MathUtils.clamp(e1.dot(e2) / (abLen * acLen), -1, 1))
+        : 1.0;
+
+    e1.subVectors(c, b);
+    e2.subVectors(a, b);
+    const bcLen = e1.length();
+    const baLen = e2.length();
+    const w1 =
+      bcLen > 1e-7 && baLen > 1e-7
+        ? Math.acos(THREE.MathUtils.clamp(e1.dot(e2) / (bcLen * baLen), -1, 1))
+        : 1.0;
+
+    const w2 = Math.max(0.01, Math.PI - w0 - w1);
+
+    const accum = (key: string, weight: number) => {
+      const existing = normalAccum.get(key);
+      if (existing) {
+        existing[0] += fn.x * weight;
+        existing[1] += fn.y * weight;
+        existing[2] += fn.z * weight;
+      } else {
+        normalAccum.set(key, [fn.x * weight, fn.y * weight, fn.z * weight]);
+      }
+    };
+
+    accum(k0, w0);
+    accum(k1, w1);
+    accum(k2, w2);
+  }
+
+  for (const vec of normalAccum.values()) {
+    const len = Math.hypot(vec[0], vec[1], vec[2]);
+    if (len > 1e-7) {
+      vec[0] /= len;
+      vec[1] /= len;
+      vec[2] /= len;
+    } else {
+      vec[0] = 0;
+      vec[1] = 1;
+      vec[2] = 0;
+    }
+  }
+
+  const normals = new Float32Array(totalVerts * 3);
+  for (let i = 0; i < totalVerts; i++) {
+    const i3 = i * 3;
+    const sn = normalAccum.get(vertKeys[i]);
+    const nx = sn ? sn[0] : 0;
+    const ny = sn ? sn[1] : 1;
+    const nz = sn ? sn[2] : 0;
+
+    positions[i3] += nx * inflateOffset;
+    positions[i3 + 1] += ny * inflateOffset;
+    positions[i3 + 2] += nz * inflateOffset;
+
+    normals[i3] = nx;
+    normals[i3 + 1] = ny;
+    normals[i3 + 2] = nz;
+  }
+
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  out.computeBoundingSphere();
+  return out;
+}
+
+/**
  * Builds a watertight faceted lofted BufferGeometry from ordered cross-section rings.
  * Each ring must have identical vertex count and consistent winding around the loft axis.
  */
@@ -539,7 +686,10 @@ function getSharedRaiderAssets(): SharedRaiderAssets {
   plasmaConeGeo.translate(0, -0.5, 0);
   plasmaConeGeo.rotateX(-Math.PI * 0.5);
 
-  const shieldGeo = new THREE.SphereGeometry(1, 40, 28);
+  const shieldGeo = createConformalShieldGeometry(
+    [fuselageGeo, spineGeo, wingRightGeo, wingLeftGeo, dorsalFinGeo, cockpitGeo],
+    0.28,
+  );
   const muzzleFlashTex = createRaiderMuzzleStarTexture();
 
   cachedAssets = {
@@ -700,11 +850,13 @@ function createRaiderPlasmaMaterial(): THREE.ShaderMaterial {
 }
 
 /**
- * Living textured obsidian-crimson / molten-amber hexagonal energy shield shader for the VEX Raider:
- * - Uniform ship-space dual-scale triplanar hex honeycomb + flowing molten plasma veins
- * - Always subtly alive while shield > 0 (readable from 200m+ without HUD numbers!)
- * - Below 40% shield health: unstable flickering molten-amber/white fracture arcs
- * - 4-slot simultaneous localized weapon-typed impacts (laser, missile + vertex buckling, EMP spiderweb, torpedo splash)
+ * Ship-conformal crimson / molten-amber hexagonal energy shield shader for the VEX Raider:
+ * - Hugs the exact dagger fuselage, dorsal spine/fin, cockpit, and curved scythe wings
+ * - Completely hidden when not being attacked (zero always-on idle crimson bubble!)
+ * - Flares vividly on impact with 4-slot simultaneous localized weapon-typed reactions
+ *   (laser crisp crimson-white ring, missile concussive molten-amber buckling + vertex flex,
+ *   EMP violet-cyan lightning spiderweb, torpedo magenta-crimson chromatic splash)
+ * - Below 40% shield health: flickers fractured molten-amber/white arcs under fire
  */
 function createRaiderShieldMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -717,7 +869,6 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
       uFlash: { value: 0.0 },
       uTime: { value: 0.0 },
       uHealth: { value: 1.0 },
-      uShieldScale: { value: new THREE.Vector3(6.25, 2.35, 6.05) },
       uHitDirs: {
         value: [
           new THREE.Vector3(0, 0.1, -1).normalize(),
@@ -730,14 +881,12 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
       uHitKinds: { value: [0.0, 0.0, 0.0, 0.0] },
     },
     vertexShader: /* glsl */ `
-      uniform vec3 uShieldScale;
       uniform vec3 uHitDirs[4];
       uniform float uHitAges[4];
       uniform float uHitKinds[4];
 
-      varying vec3 vUnitPos;
-      varying vec3 vScaledPos;
-      varying vec3 vEllipsoidNormal;
+      varying vec3 vShipPos;
+      varying vec3 vShipNormal;
       varying vec3 vNormalView;
       varying vec3 vViewDir;
       varying float vBuckle;
@@ -745,11 +894,9 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
       float sq(float x) { return x * x; }
 
       void main() {
-        vec3 pos = position;
-        vec3 scaledBase = position * uShieldScale;
-        vec3 hitSample = normalize(scaledBase);
+        vec3 hitSample = length(position) > 0.0001 ? normalize(position) : vec3(0.0, 1.0, 0.0);
 
-        // Concussive radial indentation / shock-crest for heavy missile & torpedo hits
+        // Concussive radial flex for heavy missile & torpedo hits, safely clear of hull
         float totalDisp = 0.0;
         for (int i = 0; i < 4; i++) {
           float age = uHitAges[i];
@@ -758,26 +905,26 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
             float ang = acos(clamp(dot(hitSample, uHitDirs[i]), -1.0, 1.0));
             if (kind > 0.5 && kind < 1.5) {
               float env = 1.0 - age;
-              float dent = -0.15 * exp(-ang * 3.0) * sin(clamp(age * 1.4, 0.0, 1.0) * 3.14159265) * env;
-              float crest = 0.07 * exp(-sq((ang - age * 1.45) * 5.0)) * env;
+              float dent = -0.10 * exp(-ang * 3.0) * sin(clamp(age * 1.4, 0.0, 1.0) * 3.14159265) * env;
+              float crest = 0.21 * exp(-sq((ang - age * 1.45) * 5.0)) * env;
               totalDisp += dent + crest;
             } else if (kind > 2.5) {
               float env = 1.0 - age;
-              float dent = -0.095 * exp(-ang * 4.1) * env * env;
-              float crest = 0.05 * exp(-sq((ang - age * 1.05) * 6.4)) * env;
+              float dent = -0.08 * exp(-ang * 4.1) * env * env;
+              float crest = 0.15 * exp(-sq((ang - age * 1.05) * 6.4)) * env;
               totalDisp += dent + crest;
             }
           }
         }
 
-        pos += normalize(normal) * totalDisp;
-        vBuckle = clamp(abs(totalDisp) * 9.0, 0.0, 1.0);
-        vUnitPos = position;
-        vScaledPos = pos * uShieldScale;
-        vEllipsoidNormal = normalize(position / uShieldScale);
+        vec3 smoothN = normalize(normal);
+        vec3 pos = position + smoothN * totalDisp;
+        vBuckle = clamp(abs(totalDisp) * 5.5, 0.0, 1.0);
+        vShipPos = pos;
+        vShipNormal = smoothN;
 
         vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
-        vNormalView = normalize(normalMatrix * normal);
+        vNormalView = normalize(normalMatrix * smoothN);
         vViewDir = normalize(-mvPos.xyz);
         gl_Position = projectionMatrix * mvPos;
       }
@@ -790,9 +937,8 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
       uniform float uHitAges[4];
       uniform float uHitKinds[4];
 
-      varying vec3 vUnitPos;
-      varying vec3 vScaledPos;
-      varying vec3 vEllipsoidNormal;
+      varying vec3 vShipPos;
+      varying vec3 vShipNormal;
       varying vec3 vNormalView;
       varying vec3 vViewDir;
       varying float vBuckle;
@@ -844,22 +990,23 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
         vec3 V = normalize(vViewDir);
         float ndotv = clamp(abs(dot(N, V)), 0.0, 1.0);
         float oneMinusNdotV = max(1.0 - ndotv, 0.0001);
-        float rim = pow(oneMinusNdotV, 2.7);
-        float extremeRim = pow(oneMinusNdotV, 4.8);
-        float softRim = pow(oneMinusNdotV, 1.65);
+        float rim = pow(oneMinusNdotV, 2.25);
+        float extremeRim = pow(oneMinusNdotV, 4.4);
+        float softRim = pow(oneMinusNdotV, 1.45);
 
-        vec3 ellN = normalize(vEllipsoidNormal);
-        vec3 fineHex = triplanarHex(vScaledPos, ellN, 2.25);
-        vec3 macroHex = triplanarHex(vScaledPos, ellN, 0.68);
+        vec3 shipN = normalize(vShipNormal);
+        vec3 fineHex = triplanarHex(vShipPos, shipN, 2.25);
+        vec3 macroHex = triplanarHex(vShipPos, shipN, 0.68);
 
         float fineBorder = smoothstep(0.415, 0.492, fineHex.x);
         float fineHairline = smoothstep(0.466, 0.498, fineHex.x);
         float fineHash = fineHex.y;
         float macroBorder = smoothstep(0.45, 0.496, macroHex.x);
 
-        float molten = moltenFlow(vScaledPos, uTime);
+        float molten = moltenFlow(vShipPos, uTime);
+        float normZ = clamp((vShipPos.z + 0.7) / 5.2, -1.25, 1.25);
 
-        vec3 deepCrimson = vec3(0.86, 0.06, 0.10);
+        vec3 deepCrimson = vec3(0.88, 0.06, 0.10);
         vec3 moltenOrange = vec3(1.0, 0.36, 0.06);
         vec3 hotGold = vec3(1.0, 0.88, 0.56);
         vec3 hotWhite = vec3(1.0, 0.96, 0.90);
@@ -867,39 +1014,44 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
         vec3 baseCol = mix(deepCrimson, moltenOrange, clamp(0.28 + molten * 0.65 + fineBorder * 0.45, 0.0, 1.0));
         baseCol = mix(baseCol, hotGold, clamp(fineHairline * 0.45 + extremeRim * 0.42, 0.0, 1.0));
 
-        // 1. Living menacing crimson-amber shimmer while Raider shield is intact (readable at 200m+)
+        // Activity envelope: ZERO when not under attack, smooth 0..1 while struck
+        float hitActivity = 0.0;
+        for (int i = 0; i < 4; i++) {
+          float age = uHitAges[i];
+          if (age > 0.0 && age < 1.0) {
+            hitActivity = max(hitActivity, 1.0 - smoothstep(0.42, 1.0, age));
+          }
+        }
+        float activeEnv = clamp(max(uFlash, hitActivity), 0.0, 1.0);
+        if (activeEnv < 0.002) discard;
+
+        // 1. Reactive scythe-winged crimson conformal silhouette (ONLY during impacts)
+        float silhouetteRim = rim * (0.28 + fineBorder * 0.78 + macroBorder * 0.28 + molten * 0.34);
+        float silhouetteBody = (0.045 + fineBorder * 0.24 + molten * 0.14) * (0.42 + 0.58 * softRim);
+
+        // Below 40% shield: fractured molten-amber / white arcs flicker under fire
         float aliveMask = smoothstep(0.005, 0.04, uHealth);
-        float strain = smoothstep(0.40, 0.04, uHealth) * aliveMask;
-
-        float sweepPhase = fract(uTime * 0.28 + 0.35);
-        float sweepZ = mix(-1.4, 1.4, sweepPhase);
-        float sweep = exp(-sq((vUnitPos.z - sweepZ) * 4.5)) * smoothstep(0.0, 0.14, sweepPhase) * smoothstep(1.0, 0.82, sweepPhase);
-
-        float centerTrace = 0.018 * (0.35 + fineBorder * 0.85 + molten * 0.9);
-        float rimShell = rim * (0.16 + fineBorder * 0.36 + macroBorder * 0.22 + molten * 0.28);
-        float sweepBoost = sweep * (0.04 + rim * 0.32 + fineBorder * 0.26);
-
-        // Below 40% shield: unstable flickering molten-amber / white fracture arcs warn shield is cracking
+        float strain = smoothstep(0.40, 0.04, uHealth) * aliveMask * activeEnv;
         vec3 strainCol = vec3(0.0);
         float strainDropout = 1.0;
         if (strain > 0.005) {
-          float pulse = 0.62 + 0.38 * sin(uTime * (10.0 + strain * 10.0) + vUnitPos.z * 5.0);
-          float arc = crackleArc(vScaledPos * 0.9, uTime * (1.3 + strain * 1.2));
+          float pulse = 0.62 + 0.38 * sin(uTime * (10.0 + strain * 10.0) + normZ * 5.0);
+          float arc = crackleArc(vShipPos * 0.9, uTime * (1.3 + strain * 1.2));
           float flick = fract(fineHash * 11.3 + floor(uTime * 15.0) * 0.37);
           float hotCell = step(0.78 - strain * 0.30, flick) * (0.3 + 0.7 * fineBorder);
           float deadCell = step(0.84 - strain * 0.26, fract(fineHash * 16.7 + floor(uTime * 11.0) * 0.29));
-          strainDropout = mix(1.0, 0.18, deadCell * strain);
+          strainDropout = mix(1.0, 0.20, deadCell * strain);
 
           vec3 fracCol = mix(moltenOrange, hotWhite, clamp(arc * 0.85, 0.0, 1.0));
-          strainCol += fracCol * arc * (0.38 + rim * 0.95 + fineBorder * 0.85) * strain * pulse * 1.7;
-          strainCol += mix(hotGold, hotWhite, flick) * hotCell * strain * (0.35 + rim * 0.9) * 1.45;
+          strainCol += fracCol * arc * (0.42 + rim * 0.95 + fineBorder * 0.85) * strain * pulse * 1.75;
+          strainCol += mix(hotGold, hotWhite, flick) * hotCell * strain * (0.38 + rim * 0.9) * 1.5;
         }
 
-        vec3 totalHdr = baseCol * (centerTrace + rimShell + sweepBoost) * aliveMask * strainDropout;
+        vec3 totalHdr = baseCol * (silhouetteRim + silhouetteBody) * activeEnv * 0.95 * strainDropout;
         totalHdr += strainCol;
 
         // 2. 4-Slot Simultaneous Localized Weapon-Typed Impacts
-        vec3 hitSample = normalize(vScaledPos);
+        vec3 hitSample = length(vShipPos) > 0.0001 ? normalize(vShipPos) : vec3(0.0, 1.0, 0.0);
         float empAmbientAtten = 1.0;
 
         for (int i = 0; i < 4; i++) {
@@ -918,7 +1070,7 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
               float cells = (0.35 + 1.2 * fineBorder + 0.55 * fineHairline + 0.35 * fineHash) * (pinpoint * 1.55 + ring * 1.4);
 
               vec3 laserCol = mix(vec3(1.0, 0.24, 0.18), vec3(1.0, 0.94, 0.90), clamp(pinpoint + fineHairline * 0.72, 0.0, 1.0));
-              totalHdr += laserCol * cells * 2.35;
+              totalHdr += laserCol * cells * 2.4;
             } else if (kind < 1.5) {
               // --- MISSILE (1.0): Massive concussive shock-dome + blazing white-gold/molten-amber strain ---
               float radius = age * 1.45;
@@ -929,7 +1081,7 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
 
               vec3 mCol = mix(moltenOrange, hotGold, clamp(ring1 * 0.7 + fineBorder * 0.5 + vBuckle * 0.5, 0.0, 1.0));
               mCol = mix(mCol, hotWhite, clamp(ring1 * fineBorder + dome * 0.48, 0.0, 1.0));
-              totalHdr += mCol * ((ring1 * 1.7 + ring2 * 0.98 + dome * 0.78) * cells + vBuckle * 0.45) * 2.05;
+              totalHdr += mCol * ((ring1 * 1.7 + ring2 * 0.98 + dome * 0.78) * cells + vBuckle * 0.45) * 2.1;
             } else if (kind < 2.5) {
               // --- EMP (2.0): Jagged electric-violet / hyper-cyan lightning spiderweb + hex cell dropouts ---
               float radius = age * 1.85;
@@ -940,7 +1092,7 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
               float spokeA = sin(ang * 20.0 + rel.x * 21.0 - rel.y * 17.0 - uTime * 36.0);
               float spokeB = cos(rel.y * 25.0 + rel.z * 23.0 - ang * 14.0 + uTime * 31.0);
               float branch = pow(clamp(1.0 - abs(spokeA * 0.55 + spokeB * 0.45), 0.0001, 1.0), 6.5);
-              float microArc = crackleArc(vScaledPos * 1.2 + hDir * 3.0, uTime * 2.2);
+              float microArc = crackleArc(vShipPos * 1.2 + hDir * 3.0, uTime * 2.2);
               float spiderweb = clamp(branch * 1.25 + microArc * 0.85, 0.0, 1.4) * (zone + surgeFront);
 
               float glitch = fract(fineHash * 17.3 + floor(uTime * 26.0) * 0.37);
@@ -954,11 +1106,11 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
               vec3 empCol = mix(empViolet, hyperCyan, clamp(microArc + 0.45 * sin(uTime * 28.0 + fineHash * 6.28), 0.0, 1.0));
               empCol = mix(empCol, arcWhite, clamp(spiderweb * 0.65, 0.0, 1.0));
 
-              totalHdr += empCol * (spiderweb * 1.9 + surgeFront * (0.4 + fineBorder * 1.1) + shortedHex * 1.2) * 1.75;
+              totalHdr += empCol * (spiderweb * 1.9 + surgeFront * (0.4 + fineBorder * 1.1) + shortedHex * 1.2) * 1.8;
             } else {
               // --- TORPEDO (3.0): Intense plasma-magenta / crimson thermal splash + swirling chromatic halo ---
               float radius = age * 1.08;
-              float swirl = 0.5 + 0.5 * sin(ang * 12.0 - uTime * 17.0 + (vScaledPos.x + vScaledPos.y) * 2.2 + vScaledPos.z * 1.8);
+              float swirl = 0.5 + 0.5 * sin(ang * 12.0 - uTime * 17.0 + (vShipPos.x + vShipPos.y) * 2.2 + vShipPos.z * 1.8);
               float splash = exp(-ang * 2.35) * fade * (0.55 + 0.45 * swirl);
 
               float ringR = exp(-sq((ang - (radius + 0.065)) * 10.5)) * fade;
@@ -973,16 +1125,16 @@ function createRaiderShieldMaterial(): THREE.ShaderMaterial {
               splashCol = mix(splashCol, torpWhite, clamp(splash * fineBorder * 1.15, 0.0, 1.0));
 
               float hexMod = 0.35 + fineBorder * 1.2 + macroBorder * 0.45;
-              totalHdr += (splashCol * splash * hexMod * 2.2 + chromaRing * (0.55 + fineBorder * 1.35) * 2.4);
+              totalHdr += (splashCol * splash * hexMod * 2.25 + chromaRing * (0.55 + fineBorder * 1.35) * 2.45);
             }
           }
         }
 
         totalHdr *= mix(1.0, empAmbientAtten, 0.55);
 
-        // Full-shell honeycomb impact flash resonance
+        // Full-shell honeycomb impact flash resonance across the scythe-shaped shell
         if (uFlash > 0.005) {
-          float cascade = 0.55 + 0.45 * sin(vScaledPos.z * 1.5 - uTime * 22.0 + length(vScaledPos.xy) * 1.1);
+          float cascade = 0.55 + 0.45 * sin(vShipPos.z * 1.5 - uTime * 22.0 + length(vShipPos.xy) * 1.1);
           float flashTerm = uFlash * cascade * (0.20 + fineBorder * 1.05 + softRim * 0.85);
           totalHdr += mix(moltenOrange, hotWhite, clamp(fineBorder * 0.65 + uFlash * 0.5, 0.0, 1.0)) * flashTerm * 1.35;
         }
@@ -1186,11 +1338,11 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
     plasmaCones.push(cone);
   }
 
-  // Conformal living crimson-amber hexagonal energy shield wrapping the Raider hull & scythe wings
+  // Ship-shaped scythe-winged conformal energy shield (hidden unless struck!)
   const shieldMesh = new THREE.Mesh(assets.shieldGeo, shieldMat);
-  shieldMesh.scale.set(6.25, 2.35, 6.05);
-  shieldMesh.position.set(0, -0.1, -0.2);
-  shieldMesh.visible = true;
+  shieldMesh.scale.set(1, 1, 1);
+  shieldMesh.position.set(0, 0, 0);
+  shieldMesh.visible = false;
   shieldMesh.renderOrder = 6;
   group.add(shieldMesh);
 
@@ -1302,29 +1454,29 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
       }
     }
 
-    // Living crimson-amber hexagonal energy shield + 4-slot multi-impact ring buffer
+    // Ship-shaped scythe-winged conformal shield: hidden unless under attack
     const healthRatio = THREE.MathUtils.clamp(shieldRatio, 0, 1);
     const flash = THREE.MathUtils.clamp(shieldFlash, 0, 1);
 
     const ages = shieldMat.uniforms.uHitAges.value as number[];
     let hasFreshHit = false;
     for (let i = 0; i < SHIELD_HIT_SLOTS; i++) {
-      if (ages[i] < 0.08) hasFreshHit = true;
+      if (ages[i] > 0.0 && ages[i] < 0.08) hasFreshHit = true;
     }
     if (flash > lastFlashVal + 0.22 && !hasFreshHit) {
       triggerShieldHit(undefined, 'laser');
     }
     lastFlashVal = flash;
 
-    let anyHitActive = false;
+    let hasActiveHit = false;
     for (let i = 0; i < SHIELD_HIT_SLOTS; i++) {
-      if (ages[i] < 1.0) {
+      if (ages[i] > 0.0 && ages[i] < 1.0) {
         ages[i] = Math.min(1.0, ages[i] + safeDt / hitDurations[i]);
-        if (ages[i] < 1.0) anyHitActive = true;
+        if (ages[i] < 1.0) hasActiveHit = true;
       }
     }
 
-    const shieldVisible = healthRatio > 0.005 || flash > 0.01 || anyHitActive;
+    const shieldVisible = flash > 0.008 || hasActiveHit;
     shieldMesh.visible = shieldVisible;
     if (shieldVisible) {
       shieldMat.uniforms.uFlash.value = flash;

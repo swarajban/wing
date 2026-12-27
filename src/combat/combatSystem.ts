@@ -210,27 +210,53 @@ const SPECIAL_ORDER: SpecialWeaponType[] = ['limpet', 'emp', 'bomb'];
 // AAA PROCEDURAL GEOMETRIES & HDR GLSL SHADERS (ACESFilmic + UnrealBloom >1.18)
 // ============================================================================
 
-function createTaperedBoltGeometry(
+function createLightRodGeometry(
   radius: number,
   length: number,
-  radialSegments = 12,
+  radialSegments = 16,
 ): THREE.LatheGeometry {
-  const steps = 14;
+  const halfLen = length * 0.5;
+  const capRadius = Math.min(radius, halfLen * 0.25);
+  const bodyHalf = Math.max(0.01, halfLen - capRadius);
+  const capSteps = 6;
+  const bodySteps = 12;
   const pts: THREE.Vector2[] = [];
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps; // 0 = tail tip (-Y), 1 = leading plasma nose (+Y)
-    const y = (t - 0.5) * length;
-    let profile: number;
-    if (t < 0.72) {
-      profile = Math.pow(t / 0.72, 0.52);
-    } else {
-      profile = Math.pow(Math.max(0, 1 - (t - 0.72) / 0.28), 0.62);
-    }
-    const r = Math.max(0.0025 * radius, profile * radius);
+
+  // Rear hemispherical cap (-Y tail tip -> start of cylindrical rod body)
+  for (let i = 0; i <= capSteps; i++) {
+    const angle = -Math.PI * 0.5 + (i / capSteps) * (Math.PI * 0.5);
+    const r = Math.max(0.001 * radius, Math.cos(angle) * radius);
+    const y = -bodyHalf + Math.sin(angle) * capRadius;
     pts.push(new THREE.Vector2(r, y));
   }
+
+  // Uniform straight cylindrical rod body
+  for (let i = 1; i <= bodySteps; i++) {
+    const t = i / bodySteps;
+    const y = -bodyHalf + t * (bodyHalf * 2);
+    pts.push(new THREE.Vector2(radius, y));
+  }
+
+  // Front hemispherical cap (end of cylindrical rod body -> +Y leading nose)
+  for (let i = 1; i <= capSteps; i++) {
+    const angle = (i / capSteps) * (Math.PI * 0.5);
+    const r = Math.max(0.001 * radius, Math.cos(angle) * radius);
+    const y = bodyHalf + Math.sin(angle) * capRadius;
+    pts.push(new THREE.Vector2(r, y));
+  }
+
   const geo = new THREE.LatheGeometry(pts, radialSegments);
   geo.computeVertexNormals();
+
+  // Remap uv.y to exact normalized physical position along rod (0.0 = tail tip, 1.0 = leading nose)
+  const posAttr = geo.getAttribute('position');
+  const uvAttr = geo.getAttribute('uv');
+  for (let i = 0; i < posAttr.count; i++) {
+    const y = posAttr.getY(i);
+    uvAttr.setY(i, Math.max(0, Math.min(1, (y + halfLen) / length)));
+  }
+  uvAttr.needsUpdate = true;
+
   return geo;
 }
 
@@ -390,24 +416,30 @@ function createWeatheredTitaniumTexture(): THREE.CanvasTexture | null {
   return tex;
 }
 
+interface LightRodMaterialConfig {
+  tipColor: THREE.Vector3;
+  midColor: THREE.Vector3;
+  tailColor: THREE.Vector3;
+  coreColor: THREE.Vector3;
+  auraIntensity: number;
+  waveSpeed: number;
+  pulseStrength: number;
+}
+
 function createPlasmaBoltMaterial(
   timeUniform: { value: number },
-  coreHex: number,
-  coronaHex: number,
-  accentHex: number,
-  coreIntensity: number,
-  coronaIntensity: number,
-  flowSpeed: number,
+  config: LightRodMaterialConfig,
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       uTime: timeUniform,
-      uCoreColor: { value: new THREE.Color(coreHex) },
-      uCoronaColor: { value: new THREE.Color(coronaHex) },
-      uAccentColor: { value: new THREE.Color(accentHex) },
-      uCoreIntensity: { value: coreIntensity },
-      uCoronaIntensity: { value: coronaIntensity },
-      uFlowSpeed: { value: flowSpeed },
+      uTipColor: { value: config.tipColor.clone() },
+      uMidColor: { value: config.midColor.clone() },
+      uTailColor: { value: config.tailColor.clone() },
+      uCoreColor: { value: config.coreColor.clone() },
+      uAuraIntensity: { value: config.auraIntensity },
+      uWaveSpeed: { value: config.waveSpeed },
+      uPulseStrength: { value: config.pulseStrength },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -424,12 +456,13 @@ function createPlasmaBoltMaterial(
     `,
     fragmentShader: /* glsl */ `
       uniform float uTime;
+      uniform vec3 uTipColor;
+      uniform vec3 uMidColor;
+      uniform vec3 uTailColor;
       uniform vec3 uCoreColor;
-      uniform vec3 uCoronaColor;
-      uniform vec3 uAccentColor;
-      uniform float uCoreIntensity;
-      uniform float uCoronaIntensity;
-      uniform float uFlowSpeed;
+      uniform float uAuraIntensity;
+      uniform float uWaveSpeed;
+      uniform float uPulseStrength;
 
       varying vec2 vUv;
       varying vec3 vNormalView;
@@ -453,32 +486,50 @@ function createPlasmaBoltMaterial(
       }
 
       void main() {
-        float ndotv = abs(dot(normalize(vNormalView), normalize(vViewDir)));
-        float along = vUv.y;
+        float ndotv = clamp(abs(dot(normalize(vNormalView), normalize(vViewDir))), 0.0, 1.0);
+        float vAlong = vUv.y;
+        float angle = vUv.x * 6.2831853;
 
-        float tailEnv = smoothstep(0.0, 0.56, along);
-        float noseSurge = 0.84 + 0.48 * smoothstep(0.54, 0.94, along);
-        float tipFeather = smoothstep(1.0, 0.95, along);
+        // High-speed helical & longitudinal energy waves + subtle plasma heartbeat
+        float helixPrimary = sin(vAlong * 18.0 - uTime * uWaveSpeed + angle * 2.0);
+        float helixHarmonic = sin(vAlong * 31.0 - uTime * (uWaveSpeed * 1.48) - angle * 3.0);
+        float heartbeat = 0.5 + 0.5 * sin(vAlong * 7.5 - uTime * (uWaveSpeed * 0.42));
+        float plasmaNoise = vnoise(vec2(
+          cos(angle) * 1.6 + sin(angle) * 1.6,
+          vAlong * 14.0 - uTime * (uWaveSpeed * 0.55)
+        ));
 
-        float ang = vUv.x * 6.2831853;
-        float p1 = vnoise(vec2(sin(ang) * 1.45 + cos(ang) * 1.45, along * 9.0 - uTime * uFlowSpeed));
-        float p2 = vnoise(vec2(cos(ang * 2.0) * 1.8, along * 18.0 - uTime * (uFlowSpeed * 1.65)));
-        float plasma = 0.62 * p1 + 0.38 * p2;
+        float livingWave = 0.5 + 0.28 * helixPrimary + 0.14 * helixHarmonic + 0.08 * (plasmaNoise * 2.0 - 1.0);
 
-        // Blazing HDR white-hot axial needle core (blooms cleanly above 1.18)
-        float axialCore = pow(ndotv, 3.2) * smoothstep(0.10, 0.62, along);
-        float noseCore = pow(ndotv, 1.55) * smoothstep(0.68, 0.96, along) * 0.72;
-        float coreMask = clamp(axialCore + noseCore, 0.0, 1.4);
+        // Dynamically shift the tail <-> mid <-> tip transition boundary so the light-rod feels alive
+        float gradShift = (helixPrimary * 0.065 + helixHarmonic * 0.03 + (heartbeat - 0.5) * 0.08) * uPulseStrength;
+        float g = clamp(vAlong + gradShift, 0.0, 1.0);
 
-        // Turbulent flowing plasma corona with soft Fresnel edge roll-off
-        float coronaMask = pow(ndotv, 1.05) * smoothstep(0.02, 0.32, ndotv);
-        float coronaWave = 0.72 + 0.54 * plasma;
-        vec3 sheathCol = mix(uCoronaColor, uAccentColor, smoothstep(0.55, 0.95, plasma) * 0.45);
+        // Smooth 3-stop luminous gradient along the rod length (0.0 tail -> 1.0 leading tip)
+        float tTailToMid = smoothstep(0.08, 0.44, g);
+        float tMidToTip = smoothstep(0.42, 0.86, g);
+        vec3 rodGradient = mix(uTailColor, uMidColor, tTailToMid);
+        rodGradient = mix(rodGradient, uTipColor, tMidToTip);
 
-        vec3 col = sheathCol * (uCoronaIntensity * coronaMask * coronaWave * tailEnv * noseSurge);
-        col += uCoreColor * (uCoreIntensity * coreMask * noseSurge);
+        // Uniform glowing light-rod envelope (keeps rear & front rounded caps smoothly luminous)
+        float tailCap = smoothstep(0.0, 0.085, vAlong);
+        float rodBodyEnv = mix(0.45, 1.0, tailCap);
+        float noseSurge = 0.90 + 0.28 * smoothstep(0.58, 0.95, vAlong);
 
-        float alpha = clamp((coronaMask * 0.88 + coreMask) * tailEnv * (0.4 + 0.6 * tipFeather), 0.0, 1.0);
+        // Smooth luminous Fresnel plasma aura with crisp HDR bloom (> 1.18) and zero hard dark edges
+        float edgeFeather = smoothstep(0.0, 0.24, ndotv);
+        float auraProfile = pow(ndotv, 0.85) * edgeFeather;
+        float waveMod = 0.78 + 0.42 * livingWave + 0.16 * heartbeat;
+        vec3 auraCol = rodGradient * (auraProfile * waveMod * rodBodyEnv * noseSurge * uAuraIntensity);
+
+        // Razor-bright incandescent axial core running cleanly down the center of the rod
+        float corePulse = 0.90 + 0.14 * livingWave + 0.08 * heartbeat;
+        float axialCore = pow(ndotv, 2.8) * smoothstep(0.03, 0.16, vAlong);
+        float noseCore = pow(ndotv, 1.8) * smoothstep(0.76, 0.98, vAlong) * 0.42;
+        vec3 coreCol = uCoreColor * ((axialCore + noseCore) * corePulse * noseSurge);
+
+        vec3 col = auraCol + coreCol;
+        float alpha = clamp(edgeFeather * (0.48 + 0.52 * tailCap), 0.0, 1.0);
         gl_FragColor = vec4(col, alpha);
       }
     `,
@@ -495,12 +546,14 @@ function createTipGlareMaterial(
   flareHex: number,
   intensity: number,
   streakAspect: number,
+  streakHex: number = flareHex,
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       uTime: timeUniform,
       uCoreColor: { value: new THREE.Color(coreHex) },
       uFlareColor: { value: new THREE.Color(flareHex) },
+      uStreakColor: { value: new THREE.Color(streakHex) },
       uIntensity: { value: intensity },
       uStreakAspect: { value: streakAspect },
     },
@@ -515,6 +568,7 @@ function createTipGlareMaterial(
       uniform float uTime;
       uniform vec3 uCoreColor;
       uniform vec3 uFlareColor;
+      uniform vec3 uStreakColor;
       uniform float uIntensity;
       uniform float uStreakAspect;
 
@@ -533,8 +587,10 @@ function createTipGlareMaterial(
                    + exp(-abs(p.x - p.y) * 16.0) * exp(-abs(p.x + p.y) * 9.0) * 0.34;
 
         float shimmer = 0.92 + 0.08 * sin(uTime * 42.0 + r * 6.0);
-        vec3 col = uFlareColor * (softHalo * 0.85 + (hStreak * 0.82 + vStreak * 0.48 + diag) * 0.92);
-        col += uCoreColor * (hotCore * 1.42 + hStreak * 0.38);
+        vec3 anamorphicCol = mix(uFlareColor, uStreakColor, smoothstep(0.14, 0.72, abs(p.x)));
+        vec3 col = uFlareColor * (softHalo * 0.85 + vStreak * 0.44);
+        col += anamorphicCol * ((hStreak * 0.90 + diag) * 0.92);
+        col += uCoreColor * (hotCore * 1.42 + hStreak * 0.34);
         col *= uIntensity * shimmer;
 
         float alpha = clamp(hotCore + softHalo * 0.85 + hStreak * 0.72 + vStreak * 0.45, 0.0, 1.0);
@@ -959,14 +1015,14 @@ export class CombatSystem {
   // Shared single-update uniform driving ALL custom HDR shaders simultaneously
   private readonly sharedTimeUniform = { value: 0 };
 
-  // Shared sculpted geometries for zero-leak AAA performance
-  private readonly playerBoltGeo = createTaperedBoltGeometry(0.54, 21.0, 12);
-  private readonly overchargeBoltGeo = createTaperedBoltGeometry(0.72, 24.5, 12);
-  private readonly enemyBoltGeo = createTaperedBoltGeometry(0.56, 18.0, 12);
-  private readonly counterBoltGeo = createTaperedBoltGeometry(0.74, 24.0, 12);
-  private readonly flakBoltGeo = createTaperedBoltGeometry(0.46, 17.5, 10);
-  private readonly boltTipGlareGeo = createCrossedFlareGeometry(2.8, 4.8);
-  private readonly heavyTipGlareGeo = createCrossedFlareGeometry(4.0, 6.2);
+  // Shared sculpted light-rod geometries for zero-leak AAA performance
+  private readonly playerBoltGeo = createLightRodGeometry(0.34, 28.0, 16);
+  private readonly overchargeBoltGeo = createLightRodGeometry(0.46, 33.0, 16);
+  private readonly enemyBoltGeo = createLightRodGeometry(0.34, 22.0, 16);
+  private readonly counterBoltGeo = createLightRodGeometry(0.46, 32.0, 16);
+  private readonly flakBoltGeo = createLightRodGeometry(0.30, 20.0, 14);
+  private readonly boltTipGlareGeo = createCrossedFlareGeometry(3.4, 3.8);
+  private readonly heavyTipGlareGeo = createCrossedFlareGeometry(4.6, 5.0);
 
   // Sculpted PBR homing missile geometries
   private readonly missileBodyGeo = new THREE.CylinderGeometry(0.54, 0.62, 3.6, 14);
@@ -1119,86 +1175,91 @@ export class CombatSystem {
     this.onCameraShake = onCameraShake;
     this.onHaptic = onHaptic;
 
-    // 1. Cinema-Grade ILM HDR Plasma Laser Bolt Materials
-    this.playerLaserBoltMat = createPlasmaBoltMaterial(
-      this.sharedTimeUniform,
-      0xf2feff,
-      0x2be8ff,
-      0x76f7ff,
-      2.85,
-      1.75,
-      28.0,
-    );
+    // 1. Living Blue-to-Purple HDR Light-Rod & Anamorphic Tip-Glare Materials
+    this.playerLaserBoltMat = createPlasmaBoltMaterial(this.sharedTimeUniform, {
+      tipColor: new THREE.Vector3(0.32, 1.35, 3.4),
+      midColor: new THREE.Vector3(0.28, 0.52, 3.2),
+      tailColor: new THREE.Vector3(1.85, 0.24, 3.15),
+      coreColor: new THREE.Vector3(2.8, 3.1, 3.8),
+      auraIntensity: 1.05,
+      waveSpeed: 36.0,
+      pulseStrength: 1.0,
+    });
     this.playerLaserGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
-      0xffffff,
-      0x2be8ff,
-      2.65,
-      1.55,
+      0xeef8ff,
+      0x3898ff,
+      2.55,
+      1.85,
+      0xa855ff,
     );
-    this.overchargeBoltMat = createPlasmaBoltMaterial(
-      this.sharedTimeUniform,
-      0xfffdf0,
-      0x8cfaff,
-      0xffdf7a,
-      3.3,
-      2.05,
-      36.0,
-    );
+    this.overchargeBoltMat = createPlasmaBoltMaterial(this.sharedTimeUniform, {
+      tipColor: new THREE.Vector3(0.85, 2.35, 4.1),
+      midColor: new THREE.Vector3(0.38, 0.88, 3.9),
+      tailColor: new THREE.Vector3(2.85, 0.28, 3.65),
+      coreColor: new THREE.Vector3(3.6, 3.9, 4.5),
+      auraIntensity: 1.22,
+      waveSpeed: 48.0,
+      pulseStrength: 1.3,
+    });
     this.overchargeGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
-      0xfffbe6,
-      0x8cfaff,
+      0xffffff,
+      0x5ce8ff,
       3.15,
-      1.85,
+      2.1,
+      0xd85cff,
     );
-    this.enemyLaserBoltMat = createPlasmaBoltMaterial(
-      this.sharedTimeUniform,
-      0xffe8ee,
-      0xff2048,
-      0xff5c8a,
-      2.85,
-      1.85,
-      26.0,
-    );
+    this.enemyLaserBoltMat = createPlasmaBoltMaterial(this.sharedTimeUniform, {
+      tipColor: new THREE.Vector3(3.6, 1.55, 0.42),
+      midColor: new THREE.Vector3(3.35, 0.24, 0.38),
+      tailColor: new THREE.Vector3(2.45, 0.14, 0.82),
+      coreColor: new THREE.Vector3(3.8, 2.75, 2.35),
+      auraIntensity: 1.05,
+      waveSpeed: 30.0,
+      pulseStrength: 0.9,
+    });
     this.enemyLaserGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
-      0xfff0f4,
-      0xff2048,
-      2.6,
-      1.5,
+      0xfff0e6,
+      0xff2842,
+      2.5,
+      1.6,
+      0xff5a28,
     );
-    this.counterBoltMat = createPlasmaBoltMaterial(
-      this.sharedTimeUniform,
-      0xffffff,
-      0x3ef8ff,
-      0xfff0a0,
-      3.35,
-      2.1,
-      38.0,
-    );
+    this.counterBoltMat = createPlasmaBoltMaterial(this.sharedTimeUniform, {
+      tipColor: new THREE.Vector3(0.95, 2.45, 4.2),
+      midColor: new THREE.Vector3(0.42, 0.95, 4.0),
+      tailColor: new THREE.Vector3(2.55, 0.36, 3.85),
+      coreColor: new THREE.Vector3(3.8, 4.0, 4.6),
+      auraIntensity: 1.25,
+      waveSpeed: 52.0,
+      pulseStrength: 1.35,
+    });
     this.counterGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
       0xffffff,
-      0x3ef8ff,
-      3.2,
-      1.9,
+      0x68f0ff,
+      3.25,
+      2.15,
+      0xc460ff,
     );
-    this.flakBoltMat = createPlasmaBoltMaterial(
-      this.sharedTimeUniform,
-      0xe8fff6,
-      0x32ffb8,
-      0x8affd8,
-      2.65,
-      1.7,
-      24.0,
-    );
+    this.flakBoltMat = createPlasmaBoltMaterial(this.sharedTimeUniform, {
+      tipColor: new THREE.Vector3(1.15, 3.35, 2.55),
+      midColor: new THREE.Vector3(0.24, 2.75, 1.65),
+      tailColor: new THREE.Vector3(0.12, 1.85, 1.55),
+      coreColor: new THREE.Vector3(2.8, 3.6, 3.25),
+      auraIntensity: 1.0,
+      waveSpeed: 26.0,
+      pulseStrength: 0.8,
+    });
     this.flakGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
       0xf0fff9,
       0x32ffb8,
-      2.4,
-      1.45,
+      2.35,
+      1.5,
+      0x1ae8c4,
     );
 
     // 2. Sculpted PBR Weathered Metallic Ordnance & HDR Mach Exhaust Materials
@@ -2629,7 +2690,7 @@ export class CombatSystem {
       overcharged ? this.heavyTipGlareGeo : this.boltTipGlareGeo,
       overcharged ? this.overchargeGlareMat : this.playerLaserGlareMat,
     );
-    tipGlare.position.set(0, overcharged ? 5.6 : 4.6, 0);
+    tipGlare.position.set(0, overcharged ? 33.0 * 0.46 : 28.0 * 0.46, 0);
     group.add(bolt);
     group.add(tipGlare);
 
@@ -2666,7 +2727,7 @@ export class CombatSystem {
     const group = new THREE.Group();
     const bolt = new THREE.Mesh(this.enemyBoltGeo, this.enemyLaserBoltMat);
     const tipGlare = new THREE.Mesh(this.boltTipGlareGeo, this.enemyLaserGlareMat);
-    tipGlare.position.set(0, 4.3, 0);
+    tipGlare.position.set(0, 22.0 * 0.46, 0);
     group.add(bolt);
     group.add(tipGlare);
 
@@ -2737,7 +2798,7 @@ export class CombatSystem {
     const group = new THREE.Group();
     const bolt = new THREE.Mesh(this.flakBoltGeo, this.flakBoltMat);
     const tipGlare = new THREE.Mesh(this.boltTipGlareGeo, this.flakGlareMat);
-    tipGlare.position.set(0, 4.1, 0);
+    tipGlare.position.set(0, 20.0 * 0.46, 0);
     tipGlare.scale.setScalar(0.85);
     group.add(bolt);
     group.add(tipGlare);
@@ -4209,7 +4270,7 @@ export class CombatSystem {
                 }
               }
             } else if (p.kind === 'deflected_counter') {
-              this.vfx.spawnExplosion(impactPoint, 1.15, 0x3ef8ff);
+              this.vfx.spawnExplosion(impactPoint, 1.15, 0x8c72ff);
               this.audio.playExplosion(0.95);
               this.onCameraShake(0.35);
               this.damageEnemy(
@@ -4226,7 +4287,7 @@ export class CombatSystem {
               if (enemy.shield > 0) {
                 this.vfx.spawnLaserImpact(
                   impactPoint,
-                  p.kind === 'player_overcharge' ? 0x8cfaff : 0x2be8ff,
+                  p.kind === 'player_overcharge' ? 0xb870ff : 0x7c6cff,
                   true,
                 );
               }
@@ -4234,8 +4295,8 @@ export class CombatSystem {
                 impactPoint,
                 enemy.shield > 0
                   ? p.kind === 'player_overcharge'
-                    ? 0xa4ffff
-                    : 0x62f2ff
+                    ? 0xb870ff
+                    : 0x7c6cff
                   : 0xffaa44,
                 p.kind === 'player_overcharge' ? 12 : 8,
               );
@@ -4420,12 +4481,12 @@ export class CombatSystem {
       counterDir.copy(p.velocity).negate().normalize();
     }
 
-    // Swap mesh to a blazing HDR supercharged electric-cyan counter-bolt
+    // Swap mesh to a blazing HDR supercharged blue-violet counter light-rod
     this.combatRoot.remove(p.mesh);
     const group = new THREE.Group();
     const bolt = new THREE.Mesh(this.counterBoltGeo, this.counterBoltMat);
     const tipGlare = new THREE.Mesh(this.heavyTipGlareGeo, this.counterGlareMat);
-    tipGlare.position.set(0, 5.8, 0);
+    tipGlare.position.set(0, 32.0 * 0.46, 0);
     group.add(bolt);
     group.add(tipGlare);
     group.position.copy(p.position);
