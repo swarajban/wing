@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { createRaider, type RaiderRig } from '../ships/raider';
-import type { ValkyrieRig } from '../ships/valkyrie';
+import type { ShieldHitKind, ValkyrieRig } from '../ships/valkyrie';
 import type { StarCruiserRig } from '../ships/cruiser';
 import type {
   ControlInput,
@@ -31,11 +31,11 @@ type ProjectileKind =
   | 'bomb';
 
 interface MissileRibbon {
-  mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+  mesh: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
   geometry: THREE.BufferGeometry;
-  material: THREE.MeshBasicMaterial;
+  material: THREE.ShaderMaterial;
   positions: Float32Array;
-  colors: Float32Array;
+  uvs: Float32Array;
   points: THREE.Vector3[];
   sampleTimer: number;
   fading: boolean;
@@ -62,6 +62,8 @@ interface Projectile {
   stage2Ignited?: boolean;
   flareGroup?: THREE.Group;
   ribbon?: MissileRibbon;
+  ringA?: THREE.Object3D;
+  ringB?: THREE.Object3D;
 }
 
 interface PendingSalvoMissile {
@@ -115,6 +117,7 @@ interface PickupEntity {
   type: 'repair';
   mesh: THREE.Group;
   ring: THREE.Mesh;
+  ringB: THREE.Mesh;
   position: THREE.Vector3;
   velocity: THREE.Vector3;
   age: number;
@@ -203,6 +206,739 @@ const RIBBON_SEGMENTS = 32;
 
 const SPECIAL_ORDER: SpecialWeaponType[] = ['limpet', 'emp', 'bomb'];
 
+// ============================================================================
+// AAA PROCEDURAL GEOMETRIES & HDR GLSL SHADERS (ACESFilmic + UnrealBloom >1.18)
+// ============================================================================
+
+function createTaperedBoltGeometry(
+  radius: number,
+  length: number,
+  radialSegments = 12,
+): THREE.LatheGeometry {
+  const steps = 14;
+  const pts: THREE.Vector2[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps; // 0 = tail tip (-Y), 1 = leading plasma nose (+Y)
+    const y = (t - 0.5) * length;
+    let profile: number;
+    if (t < 0.72) {
+      profile = Math.pow(t / 0.72, 0.52);
+    } else {
+      profile = Math.pow(Math.max(0, 1 - (t - 0.72) / 0.28), 0.62);
+    }
+    const r = Math.max(0.0025 * radius, profile * radius);
+    pts.push(new THREE.Vector2(r, y));
+  }
+  const geo = new THREE.LatheGeometry(pts, radialSegments);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function createCrossedFlareGeometry(width: number, height: number): THREE.BufferGeometry {
+  const hw = width * 0.5;
+  const hh = height * 0.5;
+  const hd = width * 0.58;
+
+  // Three crossed quads (XY, ZY, and head-on XZ) merged into 1 draw call
+  const positions = new Float32Array([
+    // Quad 1: XY plane
+    -hw, -hh, 0,
+     hw, -hh, 0,
+     hw,  hh, 0,
+    -hw,  hh, 0,
+    // Quad 2: ZY plane
+    0, -hh, -hw,
+    0, -hh,  hw,
+    0,  hh,  hw,
+    0,  hh, -hw,
+    // Quad 3: XZ plane (head-on star glare)
+    -hd, 0, -hd,
+     hd, 0, -hd,
+     hd, 0,  hd,
+    -hd, 0,  hd,
+  ]);
+  const uvs = new Float32Array([
+    0, 0, 1, 0, 1, 1, 0, 1,
+    0, 0, 1, 0, 1, 1, 0, 1,
+    0, 0, 1, 0, 1, 1, 0, 1,
+  ]);
+  const indices = [
+    0, 1, 2, 0, 2, 3,
+    4, 5, 6, 4, 6, 7,
+    8, 9, 10, 8, 10, 11,
+  ];
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  return geo;
+}
+
+function createSweptFinGeometry(
+  rootRadius: number,
+  span: number,
+  rootChord: number,
+  tipChord: number,
+  sweepBack: number,
+  thickness: number,
+): THREE.ExtrudeGeometry {
+  const shape = new THREE.Shape();
+  const halfRoot = rootChord * 0.5;
+  shape.moveTo(rootRadius, halfRoot);
+  shape.lineTo(rootRadius + span, halfRoot - sweepBack);
+  shape.lineTo(rootRadius + span, halfRoot - sweepBack - tipChord);
+  shape.lineTo(rootRadius, -halfRoot);
+  shape.closePath();
+
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: thickness,
+    bevelEnabled: true,
+    bevelThickness: thickness * 0.25,
+    bevelSize: thickness * 0.2,
+    bevelSegments: 1,
+  });
+  geo.translate(0, 0, -thickness * 0.5);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function createMissileSeekerDomeGeometry(
+  baseRadius: number,
+  height: number,
+): THREE.LatheGeometry {
+  const pts: THREE.Vector2[] = [];
+  const steps = 10;
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const y = t * height;
+    // Smooth tangent-ogive nose tapering into recessed IR optic ring
+    const r = Math.max(baseRadius * 0.34, baseRadius * Math.cos(t * Math.PI * 0.44));
+    pts.push(new THREE.Vector2(r, y));
+  }
+  const geo = new THREE.LatheGeometry(pts, 14);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function createMissileNozzleGeometry(): THREE.LatheGeometry {
+  const pts = [
+    new THREE.Vector2(0.58, 0.0),
+    new THREE.Vector2(0.44, -0.22),
+    new THREE.Vector2(0.56, -0.58),
+    new THREE.Vector2(0.48, -0.58),
+    new THREE.Vector2(0.36, -0.22),
+  ];
+  const geo = new THREE.LatheGeometry(pts, 14);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function createMachPlumeGeometry(
+  nozzleRadius: number,
+  length: number,
+): THREE.LatheGeometry {
+  const steps = 14;
+  const pts: THREE.Vector2[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps; // 0 = sharp plume tip (-length), 1 = nozzle exit (0)
+    const y = -(1 - t) * length;
+    const bulge = Math.sin(t * Math.PI) * 0.28;
+    const r = Math.max(0.015, nozzleRadius * (Math.pow(t, 0.58) * 1.12 + bulge));
+    pts.push(new THREE.Vector2(r, y));
+  }
+  const geo = new THREE.LatheGeometry(pts, 14);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function createWeatheredTitaniumTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.fillStyle = '#cfd8e4';
+  ctx.fillRect(0, 0, 128, 128);
+
+  // Subtle brushed titanium streaks
+  for (let y = 0; y < 128; y += 2) {
+    const v = 192 + Math.floor(((Math.sin(y * 1.7) + 1) * 0.5) * 32);
+    ctx.fillStyle = `rgb(${v},${v + 5},${v + 12})`;
+    ctx.fillRect(0, y, 128, 1);
+  }
+  // Panel seams & maintenance bands
+  ctx.fillStyle = '#5a6575';
+  ctx.fillRect(0, 26, 128, 2);
+  ctx.fillRect(0, 82, 128, 2);
+  ctx.fillRect(0, 108, 128, 3);
+  ctx.fillStyle = '#7c8798';
+  ctx.fillRect(32, 0, 1, 128);
+  ctx.fillRect(96, 0, 1, 128);
+  // Subtle soot weathering near aft section
+  const grad = ctx.createLinearGradient(0, 96, 0, 128);
+  grad.addColorStop(0, 'rgba(30, 32, 38, 0)');
+  grad.addColorStop(1, 'rgba(26, 24, 22, 0.52)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 96, 128, 32);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createPlasmaBoltMaterial(
+  timeUniform: { value: number },
+  coreHex: number,
+  coronaHex: number,
+  accentHex: number,
+  coreIntensity: number,
+  coronaIntensity: number,
+  flowSpeed: number,
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: timeUniform,
+      uCoreColor: { value: new THREE.Color(coreHex) },
+      uCoronaColor: { value: new THREE.Color(coronaHex) },
+      uAccentColor: { value: new THREE.Color(accentHex) },
+      uCoreIntensity: { value: coreIntensity },
+      uCoronaIntensity: { value: coronaIntensity },
+      uFlowSpeed: { value: flowSpeed },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+
+      void main() {
+        vUv = uv;
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vNormalView = normalize(normalMatrix * normal);
+        vViewDir = normalize(-mvPos.xyz);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec3 uCoreColor;
+      uniform vec3 uCoronaColor;
+      uniform vec3 uAccentColor;
+      uniform float uCoreIntensity;
+      uniform float uCoronaIntensity;
+      uniform float uFlowSpeed;
+
+      varying vec2 vUv;
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+
+      float vnoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+
+      void main() {
+        float ndotv = abs(dot(normalize(vNormalView), normalize(vViewDir)));
+        float along = vUv.y;
+
+        float tailEnv = smoothstep(0.0, 0.56, along);
+        float noseSurge = 0.84 + 0.48 * smoothstep(0.54, 0.94, along);
+        float tipFeather = smoothstep(1.0, 0.95, along);
+
+        float ang = vUv.x * 6.2831853;
+        float p1 = vnoise(vec2(sin(ang) * 1.45 + cos(ang) * 1.45, along * 9.0 - uTime * uFlowSpeed));
+        float p2 = vnoise(vec2(cos(ang * 2.0) * 1.8, along * 18.0 - uTime * (uFlowSpeed * 1.65)));
+        float plasma = 0.62 * p1 + 0.38 * p2;
+
+        // Blazing HDR white-hot axial needle core (blooms cleanly above 1.18)
+        float axialCore = pow(ndotv, 3.2) * smoothstep(0.10, 0.62, along);
+        float noseCore = pow(ndotv, 1.55) * smoothstep(0.68, 0.96, along) * 0.72;
+        float coreMask = clamp(axialCore + noseCore, 0.0, 1.4);
+
+        // Turbulent flowing plasma corona with soft Fresnel edge roll-off
+        float coronaMask = pow(ndotv, 1.05) * smoothstep(0.02, 0.32, ndotv);
+        float coronaWave = 0.72 + 0.54 * plasma;
+        vec3 sheathCol = mix(uCoronaColor, uAccentColor, smoothstep(0.55, 0.95, plasma) * 0.45);
+
+        vec3 col = sheathCol * (uCoronaIntensity * coronaMask * coronaWave * tailEnv * noseSurge);
+        col += uCoreColor * (uCoreIntensity * coreMask * noseSurge);
+
+        float alpha = clamp((coronaMask * 0.88 + coreMask) * tailEnv * (0.4 + 0.6 * tipFeather), 0.0, 1.0);
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.FrontSide,
+  });
+}
+
+function createTipGlareMaterial(
+  timeUniform: { value: number },
+  coreHex: number,
+  flareHex: number,
+  intensity: number,
+  streakAspect: number,
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: timeUniform,
+      uCoreColor: { value: new THREE.Color(coreHex) },
+      uFlareColor: { value: new THREE.Color(flareHex) },
+      uIntensity: { value: intensity },
+      uStreakAspect: { value: streakAspect },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec3 uCoreColor;
+      uniform vec3 uFlareColor;
+      uniform float uIntensity;
+      uniform float uStreakAspect;
+
+      varying vec2 vUv;
+
+      void main() {
+        vec2 p = vUv * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+
+        float hotCore = exp(-r * r * 18.0);
+        float softHalo = exp(-r * r * 4.4) * (1.0 - smoothstep(0.55, 1.0, r));
+        float hStreak = exp(-abs(p.y) * 18.0) * exp(-abs(p.x) * (3.0 / uStreakAspect));
+        float vStreak = exp(-abs(p.x) * 18.0) * exp(-abs(p.y) * 5.2);
+        float diag = exp(-abs(p.x + p.y) * 16.0) * exp(-abs(p.x - p.y) * 9.0) * 0.34
+                   + exp(-abs(p.x - p.y) * 16.0) * exp(-abs(p.x + p.y) * 9.0) * 0.34;
+
+        float shimmer = 0.92 + 0.08 * sin(uTime * 42.0 + r * 6.0);
+        vec3 col = uFlareColor * (softHalo * 0.85 + (hStreak * 0.82 + vStreak * 0.48 + diag) * 0.92);
+        col += uCoreColor * (hotCore * 1.42 + hStreak * 0.38);
+        col *= uIntensity * shimmer;
+
+        float alpha = clamp(hotCore + softHalo * 0.85 + hStreak * 0.72 + vStreak * 0.45, 0.0, 1.0);
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+}
+
+function createMachPlumeMaterial(timeUniform: { value: number }): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: timeUniform,
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+
+      void main() {
+        vUv = uv;
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vNormalView = normalize(normalMatrix * normal);
+        vViewDir = normalize(-mvPos.xyz);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+
+      varying vec2 vUv;
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+
+      void main() {
+        float ndotv = abs(dot(normalize(vNormalView), normalize(vViewDir)));
+        float nozzleProx = vUv.y; // 1.0 at rocket nozzle exit, 0.0 at trailing tip
+
+        float flicker = 0.88 + 0.14 * sin(uTime * 58.0 + nozzleProx * 10.0) + 0.08 * sin(uTime * 97.0);
+
+        // Standing Mach shock diamond pressure nodes along supersonic core
+        float shockWave = pow(max(0.0, cos((1.0 - nozzleProx) * 26.0 - uTime * 8.5)), 5.0);
+        float diamonds = shockWave * smoothstep(0.14, 0.88, nozzleProx) * pow(ndotv, 2.0);
+
+        // Hot amber-white inner core + roaring orange outer plasma cone
+        float core = pow(ndotv, 2.6) * smoothstep(0.10, 0.84, nozzleProx);
+        float sheath = pow(ndotv, 1.1) * smoothstep(0.02, 0.34, ndotv) * smoothstep(0.0, 0.56, nozzleProx);
+        float throatFade = smoothstep(1.0, 0.94, nozzleProx);
+
+        vec3 outerFlame = vec3(2.05, 0.58, 0.09);
+        vec3 innerFlame = vec3(3.0, 1.65, 0.42);
+        vec3 shockHot = vec3(3.6, 3.05, 2.2);
+
+        vec3 col = (sheath * outerFlame + core * innerFlame + diamonds * shockHot) * flicker;
+        float alpha = clamp((sheath * 0.85 + core + diamonds) * (0.55 + 0.45 * throatFade), 0.0, 1.0);
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.FrontSide,
+  });
+}
+
+function createMissileRibbonMaterial(
+  timeUniform: { value: number },
+  seed: number,
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: timeUniform,
+      uOpacity: { value: 0.96 },
+      uFadeProgress: { value: 0.0 },
+      uSeed: { value: seed },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform float uOpacity;
+      uniform float uFadeProgress;
+      uniform float uSeed;
+
+      varying vec2 vUv;
+
+      float hash21(vec2 p) {
+        p = fract(p * vec2(127.1, 311.7));
+        p += dot(p, p + 34.23);
+        return fract(p.x * p.y);
+      }
+
+      float vnoise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+
+      float fbm(vec2 p) {
+        float v = 0.0;
+        float a = 0.52;
+        for (int i = 0; i < 3; i++) {
+          v += a * vnoise(p);
+          p = p * 2.07 + vec2(11.3, 7.1);
+          a *= 0.5;
+        }
+        return v;
+      }
+
+      void main() {
+        float along = vUv.x; // 0.0 = rocket nozzle head, 1.0 = tail
+        float lat = abs(vUv.y - 0.5) * 2.0;
+
+        // Curling billowing smoke coordinates
+        float swirl = sin(along * 13.0 + uSeed * 6.2831 - uTime * 2.1) * 0.34;
+        vec2 smokeUv = vec2(along * 15.5 + uSeed * 19.7 - uTime * 0.85, (vUv.y - 0.5) * 3.1 + swirl);
+        float n1 = fbm(smokeUv);
+        float n2 = fbm(smokeUv * 2.35 + vec2(4.2, -uTime * 1.45));
+        float billow = 0.64 * n1 + 0.36 * n2;
+
+        // Near rocket head (vUv.x < 0.18): blazing HDR molten gold-orange exhaust (>2.0)
+        float heatActive = clamp(1.0 - uFadeProgress * 2.2, 0.0, 1.0);
+        float headMask = (1.0 - smoothstep(0.02, 0.20, along)) * heatActive;
+        float hotCore = exp(-lat * lat * 4.5);
+        float exhaustFlicker = 0.90 + 0.14 * sin(uTime * 54.0 + along * 28.0 + uSeed * 9.0);
+        vec3 exhaustCol = mix(
+          vec3(2.35, 0.92, 0.18),
+          vec3(3.35, 2.45, 1.15),
+          clamp(hotCore * (1.0 - along * 3.2), 0.0, 1.0)
+        ) * exhaustFlicker;
+
+        // Mid-to-tail (vUv.x >= 0.18): dense curling sunlit rocket smoke (reads in space & bright sky!)
+        float lightGrad = 0.52 + 0.48 * vUv.y;
+        float smokeShade = clamp(billow * 0.72 + lightGrad * 0.38, 0.0, 1.0);
+        vec3 smokeShadow = vec3(0.40, 0.43, 0.50);
+        vec3 smokeSunlit = vec3(0.97, 0.94, 0.89);
+        vec3 smokeCol = mix(smokeShadow, smokeSunlit, smokeShade);
+
+        // Glowing hot embers carried inside early turbulent rocket-wash
+        float emberZone = smoothstep(0.06, 0.16, along) * (1.0 - smoothstep(0.20, 0.45, along)) * heatActive;
+        float emberSpark = smoothstep(0.66, 0.85, n2) * (1.0 - smoothstep(0.2, 0.88, lat));
+        vec3 emberCol = vec3(2.65, 1.18, 0.22) * (emberZone * emberSpark * 1.15);
+
+        // Soft feathered turbulent edges & graceful tail dissipation
+        float edgeRagged = (billow - 0.48) * 0.42;
+        float latAlpha = 1.0 - smoothstep(0.24 + edgeRagged, 0.98, lat);
+        float tailAlpha = 1.0 - smoothstep(0.60, 1.0, along);
+        float headAttach = smoothstep(0.0, 0.015, along);
+        float smokeAlpha = latAlpha * tailAlpha * headAttach * (0.64 + 0.36 * billow);
+
+        vec3 col = mix(smokeCol, exhaustCol, clamp(headMask * (0.48 + 0.52 * hotCore), 0.0, 1.0));
+        col += emberCol;
+
+        float alpha = max(smokeAlpha, headMask * hotCore * 0.96) * uOpacity;
+        if (alpha < 0.01) discard;
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+    transparent: true,
+    blending: THREE.NormalBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+}
+
+function createPlasmaOrbMaterial(
+  timeUniform: { value: number },
+  colorAHex: number,
+  colorBHex: number,
+  coreHex: number,
+  intensity: number,
+  pulseSpeed: number,
+  swirlSpeed: number,
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: timeUniform,
+      uColorA: { value: new THREE.Color(colorAHex) },
+      uColorB: { value: new THREE.Color(colorBHex) },
+      uCoreColor: { value: new THREE.Color(coreHex) },
+      uIntensity: { value: intensity },
+      uPulseSpeed: { value: pulseSpeed },
+      uSwirlSpeed: { value: swirlSpeed },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vLocalPos;
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+
+      void main() {
+        vLocalPos = normalize(position);
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vNormalView = normalize(normalMatrix * normal);
+        vViewDir = normalize(-mvPos.xyz);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec3 uColorA;
+      uniform vec3 uColorB;
+      uniform vec3 uCoreColor;
+      uniform float uIntensity;
+      uniform float uPulseSpeed;
+      uniform float uSwirlSpeed;
+
+      varying vec3 vLocalPos;
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+
+      void main() {
+        vec3 p = vLocalPos;
+        float t = uTime * uSwirlSpeed;
+
+        // Swirling spherical plasma convection turbulence
+        float w1 = sin(p.x * 5.2 + t) * cos(p.y * 5.6 - t * 1.15) * sin(p.z * 5.0 + t * 0.8);
+        float w2 = sin((p.x + p.y) * 9.5 - t * 1.7) * cos((p.y - p.z) * 9.0 + t * 1.35);
+        float w3 = cos((p.z - p.x) * 14.0 + t * 2.2);
+        float turb = 0.5 + 0.34 * w1 + 0.24 * w2 + 0.14 * w3;
+        float veins = smoothstep(0.56, 0.92, turb);
+
+        float ndotv = clamp(abs(dot(normalize(vNormalView), normalize(vViewDir))), 0.0, 1.0);
+        float fresnel = pow(1.0 - ndotv, 2.1);
+        float pulse = 0.88 + 0.18 * sin(uTime * uPulseSpeed);
+
+        vec3 basePlasma = mix(uColorA, uColorB, clamp(turb, 0.0, 1.0));
+        vec3 col = basePlasma * (0.95 + 0.45 * fresnel) + uCoreColor * (veins * 0.92 + pow(ndotv, 2.5) * 0.48);
+        col *= uIntensity * pulse;
+
+        gl_FragColor = vec4(col, 0.98);
+      }
+    `,
+    transparent: true,
+    depthWrite: true,
+    side: THREE.FrontSide,
+  });
+}
+
+function createEnergyRingMaterial(
+  timeUniform: { value: number },
+  colorAHex: number,
+  colorBHex: number,
+  intensity: number,
+  arcCount: number,
+  spinSpeed: number,
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: timeUniform,
+      uColorA: { value: new THREE.Color(colorAHex) },
+      uColorB: { value: new THREE.Color(colorBHex) },
+      uIntensity: { value: intensity },
+      uArcCount: { value: arcCount },
+      uSpinSpeed: { value: spinSpeed },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec3 uColorA;
+      uniform vec3 uColorB;
+      uniform float uIntensity;
+      uniform float uArcCount;
+      uniform float uSpinSpeed;
+
+      varying vec2 vUv;
+
+      void main() {
+        float angle = vUv.x * 6.2831853;
+        float wave = 0.5 + 0.5 * sin(angle * uArcCount - uTime * uSpinSpeed);
+        float pulse = pow(wave, 2.2);
+        float fine = 0.5 + 0.5 * sin(angle * (uArcCount * 3.0) + uTime * (uSpinSpeed * 1.8));
+
+        vec3 col = mix(uColorA, uColorB, pulse * 0.78 + fine * 0.22);
+        col *= uIntensity * (0.55 + 0.85 * pulse);
+        float alpha = clamp(0.45 + 0.55 * pulse, 0.0, 1.0);
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+}
+
+function createEmeraldCrystalMaterial(timeUniform: { value: number }): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: timeUniform,
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vLocalPos;
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+
+      void main() {
+        vLocalPos = position;
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vNormalView = normalize(normalMatrix * normal);
+        vViewDir = normalize(-mvPos.xyz);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+
+      varying vec3 vLocalPos;
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+
+      void main() {
+        vec3 n = normalize(vNormalView);
+        vec3 v = normalize(vViewDir);
+        float ndotv = clamp(abs(dot(n, v)), 0.0, 1.0);
+        float fresnel = pow(1.0 - ndotv, 1.9);
+
+        // Bioluminescent emerald shimmer sweeping across crystal facets
+        float wave = 0.5 + 0.5 * sin(vLocalPos.y * 4.5 - uTime * 5.2 + vLocalPos.x * 2.4);
+        float spec = pow(clamp(dot(n, normalize(vec3(0.45, 0.75, 0.6))), 0.0, 1.0), 8.0);
+        float pulse = 0.90 + 0.16 * sin(uTime * 4.6);
+
+        vec3 deepEmerald = vec3(0.08, 1.15, 0.68);
+        vec3 brightBio = vec3(0.32, 2.45, 1.55);
+        vec3 glintWhite = vec3(1.55, 3.1, 2.35);
+
+        vec3 col = mix(deepEmerald, brightBio, 0.45 + 0.55 * wave);
+        col += brightBio * (fresnel * 1.05);
+        col += glintWhite * (spec * 0.95);
+        col *= pulse;
+
+        gl_FragColor = vec4(col, 0.98);
+      }
+    `,
+    transparent: false,
+    depthWrite: true,
+    side: THREE.FrontSide,
+  });
+}
+
+function createSoftAuraMaterial(
+  timeUniform: { value: number },
+  colorHex: number,
+  intensity: number,
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: timeUniform,
+      uColor: { value: new THREE.Color(colorHex) },
+      uIntensity: { value: intensity },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+
+      void main() {
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vNormalView = normalize(normalMatrix * normal);
+        vViewDir = normalize(-mvPos.xyz);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec3 uColor;
+      uniform float uIntensity;
+
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+
+      void main() {
+        float ndotv = clamp(abs(dot(normalize(vNormalView), normalize(vViewDir))), 0.0, 1.0);
+        float rim = pow(1.0 - ndotv, 2.4) * smoothstep(0.0, 0.35, ndotv);
+        float breath = 0.82 + 0.18 * sin(uTime * 4.4);
+        vec3 col = uColor * (uIntensity * rim * breath);
+        gl_FragColor = vec4(col, clamp(rim * 0.72, 0.0, 1.0));
+      }
+    `,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.FrontSide,
+  });
+}
+
 export class CombatSystem {
   private readonly scene: THREE.Scene;
   private readonly envMap: THREE.Texture;
@@ -220,164 +956,87 @@ export class CombatSystem {
   private readonly incomingThreats: IncomingThreat[] = [];
   private readonly announcedThreatIds = new Set<string>();
 
-  // Shared geometries & materials for zero-leak mobile performance
-  private readonly boltOuterGeo = new THREE.CylinderGeometry(0.24, 0.24, 13.5, 6, 1, true);
-  private readonly boltCoreGeo = new THREE.CylinderGeometry(0.11, 0.11, 13.0, 6, 1, true);
-  private readonly overchargeOuterGeo = new THREE.CylinderGeometry(0.42, 0.42, 16.5, 6, 1, true);
-  private readonly overchargeCoreGeo = new THREE.CylinderGeometry(0.2, 0.2, 16.0, 6, 1, true);
-  private readonly enemyBoltOuterGeo = new THREE.CylinderGeometry(0.32, 0.32, 12.5, 6, 1, true);
-  private readonly enemyTorpCoreGeo = new THREE.SphereGeometry(1.15, 12, 10);
-  private readonly enemyTorpHaloGeo = new THREE.TorusGeometry(1.85, 0.16, 6, 20);
-  private readonly counterOuterGeo = new THREE.CylinderGeometry(0.46, 0.46, 17.0, 6, 1, true);
-  private readonly flakGeo = new THREE.CylinderGeometry(0.22, 0.22, 11.5, 6, 1, true);
-  private readonly missileBodyGeo = new THREE.CylinderGeometry(0.56, 0.72, 3.8, 8);
-  private readonly missileNoseGeo = new THREE.ConeGeometry(0.56, 1.8, 8);
-  private readonly missileBandGeo = new THREE.CylinderGeometry(0.66, 0.68, 0.55, 8);
-  private readonly missileFinGeo = new THREE.BoxGeometry(2.15, 1.05, 0.14);
-  private readonly missileFlareCoreGeo = new THREE.SphereGeometry(0.95, 10, 8);
-  private readonly missileFlareOuterGeo = new THREE.SphereGeometry(1.0, 10, 8);
-  private readonly limpetCoreGeo = new THREE.SphereGeometry(0.95, 12, 10);
-  private readonly limpetRingGeo = new THREE.TorusGeometry(1.55, 0.14, 6, 20);
-  private readonly bombCoreGeo = new THREE.SphereGeometry(1.45, 14, 12);
-  private readonly bombHaloGeo = new THREE.TorusGeometry(2.2, 0.17, 8, 24);
-  private readonly pickupCrystalGeo = new THREE.OctahedronGeometry(2.1, 0);
-  private readonly pickupRingGeo = new THREE.TorusGeometry(3.2, 0.18, 8, 28);
-  private readonly pickupGlowGeo = new THREE.SphereGeometry(3.8, 12, 10);
+  // Shared single-update uniform driving ALL custom HDR shaders simultaneously
+  private readonly sharedTimeUniform = { value: 0 };
 
-  private readonly playerLaserOuterMat = new THREE.MeshBasicMaterial({
-    color: 0x35e8ff,
-    transparent: true,
-    opacity: 0.88,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly overchargeOuterMat = new THREE.MeshBasicMaterial({
-    color: 0x92f8ff,
-    transparent: true,
-    opacity: 0.96,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly boltCoreMat = new THREE.MeshBasicMaterial({
-    color: 0xffffff,
-    transparent: true,
-    opacity: 0.98,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly enemyLaserOuterMat = new THREE.MeshBasicMaterial({
-    color: 0xff2b55,
-    transparent: true,
-    opacity: 0.92,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly enemyLaserCoreMat = new THREE.MeshBasicMaterial({
-    color: 0xffccd6,
-    transparent: true,
-    opacity: 0.96,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly enemyTorpCoreMat = new THREE.MeshBasicMaterial({
-    color: 0xff2860,
-    transparent: true,
-    opacity: 0.96,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly enemyTorpHaloMat = new THREE.MeshBasicMaterial({
-    color: 0xff94b2,
-    transparent: true,
-    opacity: 0.9,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly counterOuterMat = new THREE.MeshBasicMaterial({
-    color: 0x3ef8ff,
-    transparent: true,
-    opacity: 0.96,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly cruiserFlakMat = new THREE.MeshBasicMaterial({
-    color: 0x4dffb8,
-    transparent: true,
-    opacity: 0.88,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly missileBodyMat = new THREE.MeshBasicMaterial({
-    color: 0xf7fbff,
-  });
-  private readonly missileNoseMat = new THREE.MeshBasicMaterial({
-    color: 0x1c222e,
-  });
-  private readonly missileBandMat = new THREE.MeshBasicMaterial({
-    color: 0xff5424,
-  });
-  private readonly missileFlareCoreMat = new THREE.MeshBasicMaterial({
-    color: 0xfff8dc,
-  });
-  private readonly missileFlareOuterMat = new THREE.MeshBasicMaterial({
-    color: 0xff881c,
-    transparent: true,
-    opacity: 0.94,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly missileFlareHaloMat = new THREE.MeshBasicMaterial({
-    color: 0xff5200,
-    transparent: true,
-    opacity: 0.46,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly limpetCoreMat = new THREE.MeshBasicMaterial({
-    color: 0x38f2ff,
-    transparent: true,
-    opacity: 0.95,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly limpetRingMat = new THREE.MeshBasicMaterial({
-    color: 0xffb84d,
-    transparent: true,
-    opacity: 0.92,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly bombCoreMat = new THREE.MeshBasicMaterial({
-    color: 0xffb347,
-    transparent: true,
-    opacity: 0.96,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly bombHaloMat = new THREE.MeshBasicMaterial({
-    color: 0x54f0ff,
-    transparent: true,
-    opacity: 0.85,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly pickupCrystalMat = new THREE.MeshBasicMaterial({
-    color: 0x26ffa6,
-  });
-  private readonly pickupRingMat = new THREE.MeshBasicMaterial({
-    color: 0x7effdf,
-    transparent: true,
-    opacity: 0.9,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  private readonly pickupGlowMat = new THREE.MeshBasicMaterial({
-    color: 0x19e696,
-    transparent: true,
-    opacity: 0.24,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
+  // Shared sculpted geometries for zero-leak AAA performance
+  private readonly playerBoltGeo = createTaperedBoltGeometry(0.54, 21.0, 12);
+  private readonly overchargeBoltGeo = createTaperedBoltGeometry(0.72, 24.5, 12);
+  private readonly enemyBoltGeo = createTaperedBoltGeometry(0.56, 18.0, 12);
+  private readonly counterBoltGeo = createTaperedBoltGeometry(0.74, 24.0, 12);
+  private readonly flakBoltGeo = createTaperedBoltGeometry(0.46, 17.5, 10);
+  private readonly boltTipGlareGeo = createCrossedFlareGeometry(2.8, 4.8);
+  private readonly heavyTipGlareGeo = createCrossedFlareGeometry(4.0, 6.2);
+
+  // Sculpted PBR homing missile geometries
+  private readonly missileBodyGeo = new THREE.CylinderGeometry(0.54, 0.62, 3.6, 14);
+  private readonly missileDomeGeo = createMissileSeekerDomeGeometry(0.54, 1.42);
+  private readonly missileOpticGeo = new THREE.SphereGeometry(0.22, 10, 8);
+  private readonly missileBandGeo = new THREE.CylinderGeometry(0.57, 0.59, 0.58, 14);
+  private readonly missileStripeGeo = new THREE.CylinderGeometry(0.605, 0.615, 0.24, 14);
+  private readonly missileTailFinGeo = createSweptFinGeometry(0.52, 1.25, 1.42, 0.58, 0.55, 0.11);
+  private readonly missileCanardGeo = createSweptFinGeometry(0.48, 0.52, 0.62, 0.24, 0.28, 0.08);
+  private readonly missileNozzleGeo = createMissileNozzleGeometry();
+  private readonly missileNozzleThroatGeo = new THREE.CircleGeometry(0.36, 12);
+  private readonly missilePlumeGeo = createMachPlumeGeometry(0.64, 5.4);
+  private readonly missileStarFlareGeo = createCrossedFlareGeometry(4.6, 4.6);
+
+  // Special ordnance & enemy torpedo sculpted geometries
+  private readonly enemyTorpOrbGeo = new THREE.SphereGeometry(1.26, 20, 16);
+  private readonly enemyTorpRingAGeo = new THREE.TorusGeometry(2.05, 0.13, 8, 32);
+  private readonly enemyTorpRingBGeo = new THREE.TorusGeometry(2.48, 0.095, 8, 32);
+  private readonly torpGlareGeo = createCrossedFlareGeometry(4.2, 4.2);
+
+  private readonly limpetCoreGeo = new THREE.SphereGeometry(0.92, 18, 14);
+  private readonly limpetCollarGeo = new THREE.CylinderGeometry(1.18, 1.18, 0.52, 8);
+  private readonly limpetProngGeo = new THREE.BoxGeometry(0.30, 0.88, 0.30);
+  private readonly limpetRingGeo = new THREE.TorusGeometry(1.72, 0.11, 8, 32);
+
+  private readonly bombCoreGeo = new THREE.SphereGeometry(1.48, 22, 18);
+  private readonly bombBeltGeo = new THREE.CylinderGeometry(1.74, 1.74, 0.68, 8);
+  private readonly bombCapGeo = new THREE.CylinderGeometry(0.88, 1.26, 0.42, 8);
+  private readonly bombRibGeo = new THREE.BoxGeometry(0.28, 2.55, 0.32);
+  private readonly bombRingAGeo = new THREE.TorusGeometry(2.35, 0.14, 8, 32);
+  private readonly bombRingBGeo = new THREE.TorusGeometry(2.74, 0.11, 8, 32);
+
+  private readonly pickupCrystalGeo = new THREE.OctahedronGeometry(2.15, 0);
+  private readonly pickupRingAGeo = new THREE.TorusGeometry(3.15, 0.14, 8, 36);
+  private readonly pickupRingBGeo = new THREE.TorusGeometry(3.85, 0.10, 8, 36);
+  private readonly pickupAuraGeo = new THREE.SphereGeometry(4.3, 18, 14);
+
+  // Custom HDR Plasma Bolt & Tip-Glare ShaderMaterials (blooming cleanly > 1.18!)
+  private readonly playerLaserBoltMat: THREE.ShaderMaterial;
+  private readonly playerLaserGlareMat: THREE.ShaderMaterial;
+  private readonly overchargeBoltMat: THREE.ShaderMaterial;
+  private readonly overchargeGlareMat: THREE.ShaderMaterial;
+  private readonly enemyLaserBoltMat: THREE.ShaderMaterial;
+  private readonly enemyLaserGlareMat: THREE.ShaderMaterial;
+  private readonly counterBoltMat: THREE.ShaderMaterial;
+  private readonly counterGlareMat: THREE.ShaderMaterial;
+  private readonly flakBoltMat: THREE.ShaderMaterial;
+  private readonly flakGlareMat: THREE.ShaderMaterial;
+
+  // PBR weathered metallic ordnance & HDR exhaust materials (initialized in constructor with envMap)
+  private readonly missileBodyMat: THREE.MeshStandardMaterial;
+  private readonly missileDarkMetalMat: THREE.MeshStandardMaterial;
+  private readonly missileBandMat: THREE.MeshStandardMaterial;
+  private readonly missileOpticMat: THREE.MeshStandardMaterial;
+  private readonly missileNozzleThroatMat: THREE.MeshStandardMaterial;
+  private readonly ordnanceArmorMat: THREE.MeshStandardMaterial;
+  private readonly missilePlumeMat: THREE.ShaderMaterial;
+  private readonly missileStarFlareMat: THREE.ShaderMaterial;
+
+  // Custom HDR Special Ordnance, Torpedo & Repair Pickup ShaderMaterials
+  private readonly enemyTorpOrbMat: THREE.ShaderMaterial;
+  private readonly enemyTorpRingMat: THREE.ShaderMaterial;
+  private readonly enemyTorpGlareMat: THREE.ShaderMaterial;
+  private readonly limpetCoreMat: THREE.ShaderMaterial;
+  private readonly limpetRingMat: THREE.ShaderMaterial;
+  private readonly bombCoreMat: THREE.ShaderMaterial;
+  private readonly bombRingMat: THREE.ShaderMaterial;
+  private readonly pickupCrystalMat: THREE.ShaderMaterial;
+  private readonly pickupRingMat: THREE.ShaderMaterial;
+  private readonly pickupAuraMat: THREE.ShaderMaterial;
 
   // Combat timers & state
   private primaryCooldown = 0;
@@ -412,6 +1071,7 @@ export class CombatSystem {
   private nameIndex = 0;
   private entityCounter = 0;
   private pendingRadio: PendingRadio | null = null;
+  private currentValkyrie: ValkyrieRig | null = null;
 
   // Last known player transform for spawning Wave 2+ Duel rivals right ahead
   private readonly lastPlayerPos = new THREE.Vector3(0, 0, 0);
@@ -422,6 +1082,11 @@ export class CombatSystem {
   private readonly tmpVecB = new THREE.Vector3();
   private readonly tmpVecC = new THREE.Vector3();
   private readonly tmpVecD = new THREE.Vector3();
+  private readonly tmpHitPos = new THREE.Vector3();
+  private readonly tmpHitNormal = new THREE.Vector3();
+  private readonly tmpHitSurface = new THREE.Vector3();
+  private readonly tmpLocalDir = new THREE.Vector3();
+  private readonly tmpInvQuat = new THREE.Quaternion();
   private readonly tmpForward = new THREE.Vector3();
   private readonly tmpRight = new THREE.Vector3();
   private readonly tmpUp = new THREE.Vector3();
@@ -435,6 +1100,9 @@ export class CombatSystem {
   private readonly tmpQuat = new THREE.Quaternion();
   private readonly unitY = new THREE.Vector3(0, 1, 0);
   private readonly worldUp = new THREE.Vector3(0, 1, 0);
+  private readonly valkyrieShieldRadii = new THREE.Vector3(8.2, 3.1, 10.2);
+  private readonly raiderShieldRadii = new THREE.Vector3(6.4, 3.0, 8.6);
+  private readonly aceShieldRadii = new THREE.Vector3(8.2, 3.85, 11.0);
 
   constructor(
     scene: THREE.Scene,
@@ -450,6 +1118,216 @@ export class CombatSystem {
     this.audio = audio;
     this.onCameraShake = onCameraShake;
     this.onHaptic = onHaptic;
+
+    // 1. Cinema-Grade ILM HDR Plasma Laser Bolt Materials
+    this.playerLaserBoltMat = createPlasmaBoltMaterial(
+      this.sharedTimeUniform,
+      0xf2feff,
+      0x2be8ff,
+      0x76f7ff,
+      2.85,
+      1.75,
+      28.0,
+    );
+    this.playerLaserGlareMat = createTipGlareMaterial(
+      this.sharedTimeUniform,
+      0xffffff,
+      0x2be8ff,
+      2.65,
+      1.55,
+    );
+    this.overchargeBoltMat = createPlasmaBoltMaterial(
+      this.sharedTimeUniform,
+      0xfffdf0,
+      0x8cfaff,
+      0xffdf7a,
+      3.3,
+      2.05,
+      36.0,
+    );
+    this.overchargeGlareMat = createTipGlareMaterial(
+      this.sharedTimeUniform,
+      0xfffbe6,
+      0x8cfaff,
+      3.15,
+      1.85,
+    );
+    this.enemyLaserBoltMat = createPlasmaBoltMaterial(
+      this.sharedTimeUniform,
+      0xffe8ee,
+      0xff2048,
+      0xff5c8a,
+      2.85,
+      1.85,
+      26.0,
+    );
+    this.enemyLaserGlareMat = createTipGlareMaterial(
+      this.sharedTimeUniform,
+      0xfff0f4,
+      0xff2048,
+      2.6,
+      1.5,
+    );
+    this.counterBoltMat = createPlasmaBoltMaterial(
+      this.sharedTimeUniform,
+      0xffffff,
+      0x3ef8ff,
+      0xfff0a0,
+      3.35,
+      2.1,
+      38.0,
+    );
+    this.counterGlareMat = createTipGlareMaterial(
+      this.sharedTimeUniform,
+      0xffffff,
+      0x3ef8ff,
+      3.2,
+      1.9,
+    );
+    this.flakBoltMat = createPlasmaBoltMaterial(
+      this.sharedTimeUniform,
+      0xe8fff6,
+      0x32ffb8,
+      0x8affd8,
+      2.65,
+      1.7,
+      24.0,
+    );
+    this.flakGlareMat = createTipGlareMaterial(
+      this.sharedTimeUniform,
+      0xf0fff9,
+      0x32ffb8,
+      2.4,
+      1.45,
+    );
+
+    // 2. Sculpted PBR Weathered Metallic Ordnance & HDR Mach Exhaust Materials
+    const titaniumTex = createWeatheredTitaniumTexture();
+    this.missileBodyMat = new THREE.MeshStandardMaterial({
+      color: 0xe6edf5,
+      map: titaniumTex,
+      metalness: 0.72,
+      roughness: 0.34,
+      envMap: this.envMap,
+      envMapIntensity: 1.35,
+    });
+    this.missileDarkMetalMat = new THREE.MeshStandardMaterial({
+      color: 0x262e3b,
+      metalness: 0.86,
+      roughness: 0.3,
+      envMap: this.envMap,
+      envMapIntensity: 1.45,
+    });
+    this.missileBandMat = new THREE.MeshStandardMaterial({
+      color: 0xe84a1e,
+      metalness: 0.34,
+      roughness: 0.46,
+      envMap: this.envMap,
+      envMapIntensity: 1.05,
+    });
+    this.missileOpticMat = new THREE.MeshStandardMaterial({
+      color: 0xff5a2b,
+      emissive: new THREE.Color(0xff3814),
+      emissiveIntensity: 3.1,
+      metalness: 0.2,
+      roughness: 0.15,
+      envMap: this.envMap,
+    });
+    this.missileNozzleThroatMat = new THREE.MeshStandardMaterial({
+      color: 0xffbb66,
+      emissive: new THREE.Color(0xff7718),
+      emissiveIntensity: 3.4,
+      roughness: 0.25,
+    });
+    this.ordnanceArmorMat = new THREE.MeshStandardMaterial({
+      color: 0x2d3544,
+      metalness: 0.88,
+      roughness: 0.28,
+      envMap: this.envMap,
+      envMapIntensity: 1.45,
+    });
+    this.missilePlumeMat = createMachPlumeMaterial(this.sharedTimeUniform);
+    this.missileStarFlareMat = createTipGlareMaterial(
+      this.sharedTimeUniform,
+      0xfff9e2,
+      0xff9824,
+      3.1,
+      1.7,
+    );
+
+    // 3. AAA Special Ordnance, Enemy Torpedoes & Repair Pickup HDR ShaderMaterials
+    this.enemyTorpOrbMat = createPlasmaOrbMaterial(
+      this.sharedTimeUniform,
+      0xb80838,
+      0xff2a68,
+      0xffd8e6,
+      2.55,
+      11.5,
+      3.6,
+    );
+    this.enemyTorpRingMat = createEnergyRingMaterial(
+      this.sharedTimeUniform,
+      0xff2055,
+      0xffa8c8,
+      2.25,
+      3.0,
+      7.5,
+    );
+    this.enemyTorpGlareMat = createTipGlareMaterial(
+      this.sharedTimeUniform,
+      0xffe8f0,
+      0xff2860,
+      2.35,
+      1.45,
+    );
+    this.limpetCoreMat = createPlasmaOrbMaterial(
+      this.sharedTimeUniform,
+      0x18c8e8,
+      0xffaa28,
+      0xf4ffff,
+      2.45,
+      13.0,
+      4.4,
+    );
+    this.limpetRingMat = createEnergyRingMaterial(
+      this.sharedTimeUniform,
+      0x2beeff,
+      0xffba42,
+      2.35,
+      4.0,
+      9.2,
+    );
+    this.bombCoreMat = createPlasmaOrbMaterial(
+      this.sharedTimeUniform,
+      0xd94408,
+      0xffa624,
+      0xfff6c8,
+      2.85,
+      9.8,
+      3.4,
+    );
+    this.bombRingMat = createEnergyRingMaterial(
+      this.sharedTimeUniform,
+      0x24d8ff,
+      0xa8ffff,
+      2.2,
+      3.0,
+      6.8,
+    );
+    this.pickupCrystalMat = createEmeraldCrystalMaterial(this.sharedTimeUniform);
+    this.pickupRingMat = createEnergyRingMaterial(
+      this.sharedTimeUniform,
+      0x18e896,
+      0xa8ffe4,
+      2.15,
+      2.0,
+      5.2,
+    );
+    this.pickupAuraMat = createSoftAuraMaterial(
+      this.sharedTimeUniform,
+      0x24ffa8,
+      1.85,
+    );
 
     this.combatRoot.name = 'CombatSystemRoot';
     this.scene.add(this.combatRoot);
@@ -666,6 +1544,8 @@ export class CombatSystem {
     const step = Math.min(dt, 0.05);
     const realStep = Math.min(realDt, 0.05);
 
+    this.sharedTimeUniform.value = time;
+    this.currentValkyrie = valkyrie;
     this.lastPlayerPos.copy(player.position);
     this.lastPlayerQuat.copy(player.quaternion);
 
@@ -1529,6 +2409,7 @@ export class CombatSystem {
     }
 
     const group = this.createLimpetMesh();
+    const arcRing = group.getObjectByName('limpetArcRing') ?? undefined;
 
     if (tailgaterBehind) {
       // Drop glowing proximity tailgater mine right behind Valkyrie's tail!
@@ -1553,6 +2434,7 @@ export class CombatSystem {
         proxMine: true,
         trailTimer: 0,
         pulsePhase: Math.random() * Math.PI * 2,
+        ringA: arcRing,
       });
 
       this.audio.playBombDrop();
@@ -1594,6 +2476,7 @@ export class CombatSystem {
       proxMine: false,
       trailTimer: 0,
       pulsePhase: Math.random() * Math.PI * 2,
+      ringA: arcRing,
     });
 
     this.audio.playBombDrop();
@@ -1632,17 +2515,37 @@ export class CombatSystem {
       if (!hit) continue;
 
       hitAny = true;
+      const prevShield = e.shield;
+
+      // Compute true localized EMP impact point & direction on the side facing the rail-lance
+      const radii = e.isAceDuel ? this.aceShieldRadii : this.raiderShieldRadii;
+      this.computeLocalizedShieldHit(
+        e.position,
+        e.quaternion,
+        start,
+        player.position,
+        radii,
+        this.tmpHitSurface,
+        this.tmpHitNormal,
+      );
+      const empSurfacePos = this.tmpHitSurface.clone();
+      const empHitDir = this.tmpHitNormal.clone();
+
+      // Electrify enemy shield with localized violet-cyan EMP lightning web!
+      e.rig.triggerShieldHit(empHitDir, 'emp');
+      this.vfx.spawnShieldImpact(empSurfacePos, empHitDir, 0x7a5cff, prevShield > 0, 'emp');
+
       // Shred 100% of enemy shield immediately!
       if (e.shield > 0) {
         e.shield = 0;
         e.shieldFlash = 1.0;
         e.shieldRegenDelay = 8.0;
-        this.vfx.spawnImpactSparks(e.position, 0x38e8ff, 18);
+        this.vfx.spawnImpactSparks(empSurfacePos, 0x7a5cff, 18);
         this.onHaptic?.('shieldBreak');
       }
 
       // Deal 22 hull damage (1.6x during Grid-Time handled inside damageEnemy)
-      this.damageEnemy(e, 22, 1.0, player, mission, true);
+      this.damageEnemy(e, 22, 1.0, player, mission, true, empSurfacePos, 'emp');
 
       if (e.alive) {
         e.stunnedTimer = 2.8;
@@ -1718,16 +2621,17 @@ export class CombatSystem {
     const dir = this.tmpVecB.subVectors(aimPoint, origin).normalize();
     const group = new THREE.Group();
 
-    const outer = new THREE.Mesh(
-      overcharged ? this.overchargeOuterGeo : this.boltOuterGeo,
-      overcharged ? this.overchargeOuterMat : this.playerLaserOuterMat,
+    const bolt = new THREE.Mesh(
+      overcharged ? this.overchargeBoltGeo : this.playerBoltGeo,
+      overcharged ? this.overchargeBoltMat : this.playerLaserBoltMat,
     );
-    const core = new THREE.Mesh(
-      overcharged ? this.overchargeCoreGeo : this.boltCoreGeo,
-      this.boltCoreMat,
+    const tipGlare = new THREE.Mesh(
+      overcharged ? this.heavyTipGlareGeo : this.boltTipGlareGeo,
+      overcharged ? this.overchargeGlareMat : this.playerLaserGlareMat,
     );
-    group.add(outer);
-    group.add(core);
+    tipGlare.position.set(0, overcharged ? 5.6 : 4.6, 0);
+    group.add(bolt);
+    group.add(tipGlare);
 
     group.position.copy(origin);
     group.quaternion.setFromUnitVectors(this.unitY, dir);
@@ -1760,10 +2664,11 @@ export class CombatSystem {
     ownerEnemyId: string,
   ): void {
     const group = new THREE.Group();
-    const outer = new THREE.Mesh(this.enemyBoltOuterGeo, this.enemyLaserOuterMat);
-    const core = new THREE.Mesh(this.boltCoreGeo, this.enemyLaserCoreMat);
-    group.add(outer);
-    group.add(core);
+    const bolt = new THREE.Mesh(this.enemyBoltGeo, this.enemyLaserBoltMat);
+    const tipGlare = new THREE.Mesh(this.boltTipGlareGeo, this.enemyLaserGlareMat);
+    tipGlare.position.set(0, 4.3, 0);
+    group.add(bolt);
+    group.add(tipGlare);
 
     group.position.copy(origin);
     group.quaternion.setFromUnitVectors(this.unitY, dir);
@@ -1794,10 +2699,16 @@ export class CombatSystem {
     ownerEnemyId: string,
   ): void {
     const group = new THREE.Group();
-    const core = new THREE.Mesh(this.enemyTorpCoreGeo, this.enemyTorpCoreMat);
-    const halo = new THREE.Mesh(this.enemyTorpHaloGeo, this.enemyTorpHaloMat);
+    const core = new THREE.Mesh(this.enemyTorpOrbGeo, this.enemyTorpOrbMat);
+    const ringA = new THREE.Mesh(this.enemyTorpRingAGeo, this.enemyTorpRingMat);
+    ringA.rotation.set(0.65, 0.2, 0.35);
+    const ringB = new THREE.Mesh(this.enemyTorpRingBGeo, this.enemyTorpRingMat);
+    ringB.rotation.set(-0.75, 0.45, -0.55);
+    const glare = new THREE.Mesh(this.torpGlareGeo, this.enemyTorpGlareMat);
     group.add(core);
-    group.add(halo);
+    group.add(ringA);
+    group.add(ringB);
+    group.add(glare);
     group.position.copy(origin);
     this.combatRoot.add(group);
 
@@ -1817,13 +2728,19 @@ export class CombatSystem {
       proxMine: false,
       trailTimer: 0,
       pulsePhase: Math.random() * Math.PI * 2,
+      ringA,
+      ringB,
     });
   }
 
   private spawnCruiserFlak(origin: THREE.Vector3, dir: THREE.Vector3): void {
     const group = new THREE.Group();
-    const bolt = new THREE.Mesh(this.flakGeo, this.cruiserFlakMat);
+    const bolt = new THREE.Mesh(this.flakBoltGeo, this.flakBoltMat);
+    const tipGlare = new THREE.Mesh(this.boltTipGlareGeo, this.flakGlareMat);
+    tipGlare.position.set(0, 4.1, 0);
+    tipGlare.scale.setScalar(0.85);
     group.add(bolt);
+    group.add(tipGlare);
     group.position.copy(origin);
     group.quaternion.setFromUnitVectors(this.unitY, dir);
     this.combatRoot.add(group);
@@ -1856,36 +2773,58 @@ export class CombatSystem {
     splayIndex: number,
     totalCount: number,
   ): void {
-    // High-contrast Macross missile mesh (radius 0.72, length 5.6 + blazing amber-orange flare!)
+    // Sculpted PBR weathered metallic seeker ordnance + HDR Mach shock-diamond plume
     const group = new THREE.Group();
-    const body = new THREE.Mesh(this.missileBodyGeo, this.missileBodyMat);
-    const nose = new THREE.Mesh(this.missileNoseGeo, this.missileNoseMat);
-    nose.position.set(0, 2.8, 0);
-    const band = new THREE.Mesh(this.missileBandGeo, this.missileBandMat);
-    band.position.set(0, 1.35, 0);
-    const finA = new THREE.Mesh(this.missileFinGeo, this.missileNoseMat);
-    finA.position.set(0, -1.35, 0);
-    const finB = new THREE.Mesh(this.missileFinGeo, this.missileNoseMat);
-    finB.position.set(0, -1.35, 0);
-    finB.rotation.y = Math.PI * 0.5;
 
-    // Blazing white-hot & fiery amber-orange rocket engine flare at tail
-    const flareGroup = new THREE.Group();
-    flareGroup.position.set(0, -2.35, 0);
-    const flareCore = new THREE.Mesh(this.missileFlareCoreGeo, this.missileFlareCoreMat);
-    const flareOuter = new THREE.Mesh(this.missileFlareOuterGeo, this.missileFlareOuterMat);
-    flareOuter.scale.setScalar(2.1);
-    const flareHalo = new THREE.Mesh(this.missileFlareOuterGeo, this.missileFlareHaloMat);
-    flareHalo.scale.setScalar(3.3);
-    flareGroup.add(flareCore);
-    flareGroup.add(flareOuter);
-    flareGroup.add(flareHalo);
+    const body = new THREE.Mesh(this.missileBodyGeo, this.missileBodyMat);
+    const seekerDome = new THREE.Mesh(this.missileDomeGeo, this.missileDarkMetalMat);
+    seekerDome.position.set(0, 1.8, 0);
+    const seekerOptic = new THREE.Mesh(this.missileOpticGeo, this.missileOpticMat);
+    seekerOptic.position.set(0, 3.16, 0);
+
+    const warheadBand = new THREE.Mesh(this.missileBandGeo, this.missileBandMat);
+    warheadBand.position.set(0, 1.15, 0);
+    const telemetryBand = new THREE.Mesh(this.missileStripeGeo, this.missileDarkMetalMat);
+    telemetryBand.position.set(0, -0.35, 0);
+
+    const nozzle = new THREE.Mesh(this.missileNozzleGeo, this.missileDarkMetalMat);
+    nozzle.position.set(0, -1.78, 0);
+    const nozzleThroat = new THREE.Mesh(
+      this.missileNozzleThroatGeo,
+      this.missileNozzleThroatMat,
+    );
+    nozzleThroat.rotation.x = Math.PI * 0.5;
+    nozzleThroat.position.set(0, -2.02, 0);
 
     group.add(body);
-    group.add(nose);
-    group.add(band);
-    group.add(finA);
-    group.add(finB);
+    group.add(seekerDome);
+    group.add(seekerOptic);
+    group.add(warheadBand);
+    group.add(telemetryBand);
+    group.add(nozzle);
+    group.add(nozzleThroat);
+
+    // 4 swept cruciform tail fins + 4 small forward guidance canards
+    for (let f = 0; f < 4; f++) {
+      const fin = new THREE.Mesh(this.missileTailFinGeo, this.missileDarkMetalMat);
+      fin.position.set(0, -1.12, 0);
+      fin.rotation.y = (f * Math.PI) * 0.5;
+      group.add(fin);
+
+      const canard = new THREE.Mesh(this.missileCanardGeo, this.missileDarkMetalMat);
+      canard.position.set(0, 1.56, 0);
+      canard.rotation.y = (f * Math.PI) * 0.5 + Math.PI * 0.25;
+      group.add(canard);
+    }
+
+    // HDR GLSL Mach Shock-Diamond Exhaust Cone + Blazing Golden-White Anamorphic Flare Star
+    const flareGroup = new THREE.Group();
+    flareGroup.position.set(0, -2.32, 0);
+    const machPlume = new THREE.Mesh(this.missilePlumeGeo, this.missilePlumeMat);
+    const starFlare = new THREE.Mesh(this.missileStarFlareGeo, this.missileStarFlareMat);
+    starFlare.position.set(0, -0.18, 0);
+    flareGroup.add(machPlume);
+    flareGroup.add(starFlare);
     group.add(flareGroup);
 
     // Stage-1 Drop & Splay velocity: separates visibly outward off left/right wings right in view!
@@ -1910,7 +2849,7 @@ export class CombatSystem {
     group.quaternion.setFromUnitVectors(this.unitY, dir);
     this.combatRoot.add(group);
 
-    // Persistent 3D crossed-ribbon smoke contrail that lingers & fades after detonation!
+    // Persistent 3D crossed-ribbon turbulent smoke & molten exhaust contrail!
     const ribbon = this.createMissileRibbon(origin);
 
     this.entityCounter += 1;
@@ -1938,7 +2877,7 @@ export class CombatSystem {
   private createMissileRibbon(origin: THREE.Vector3): MissileRibbon {
     const vertCount = RIBBON_SEGMENTS * 4;
     const positions = new Float32Array(vertCount * 3);
-    const colors = new Float32Array(vertCount * 3);
+    const uvs = new Float32Array(vertCount * 2);
     const indices: number[] = [];
 
     for (let strip = 0; strip < 2; strip++) {
@@ -1954,16 +2893,13 @@ export class CombatSystem {
 
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
     geometry.setIndex(indices);
 
-    const material = new THREE.MeshBasicMaterial({
-      vertexColors: true,
-      transparent: true,
-      opacity: 0.9,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
+    const material = createMissileRibbonMaterial(
+      this.sharedTimeUniform,
+      Math.random() * 100.0,
+    );
 
     const mesh = new THREE.Mesh(geometry, material);
     mesh.frustumCulled = false;
@@ -1974,13 +2910,13 @@ export class CombatSystem {
       geometry,
       material,
       positions,
-      colors,
+      uvs,
       points: [origin.clone(), origin.clone()],
       sampleTimer: 0,
       fading: false,
       fadeAge: 0,
-      fadeDuration: 1.3,
-      baseOpacity: 0.9,
+      fadeDuration: 1.45,
+      baseOpacity: 0.96,
     };
     this.rebuildRibbonGeometry(ribbon, 1.0);
     return ribbon;
@@ -2013,7 +2949,7 @@ export class CombatSystem {
     if (activeCount < 2) return;
 
     const pos = ribbon.positions;
-    const col = ribbon.colors;
+    const uvs = ribbon.uvs;
     const stripBOffset = RIBBON_SEGMENTS * 2;
     const denom = Math.max(1, activeCount - 1);
 
@@ -2044,33 +2980,12 @@ export class CombatSystem {
       this.ribbonSideA.normalize();
       this.ribbonSideB.crossVectors(this.ribbonTan, this.ribbonSideA).normalize();
 
-      // Width: bold ~1.8 at rocket, blooms slightly mid-plume, tapers cleanly to 0.18 at tail
+      // Width: tight molten exhaust at nozzle -> billows outward into curling sunlit smoke -> graceful taper
       let halfWidth = 0;
       if (s < activeCount) {
-        const bloom = Math.sin(Math.min(1, t * 2.2) * Math.PI) * 0.25;
-        const taper = 0.92 * (1 - t * 0.88) + bloom * (1 - t * 0.5);
-        halfWidth = Math.max(0.09, taper) * widthMult;
-      }
-
-      // Color gradient: blazing white-gold -> fiery amber-orange -> luminous warm smoke
-      let r: number;
-      let g: number;
-      let b: number;
-      if (t < 0.14) {
-        const u = t / 0.14;
-        r = 1.0;
-        g = 0.97 - u * 0.37;
-        b = 0.84 - u * 0.66;
-      } else if (t < 0.36) {
-        const u = (t - 0.14) / 0.22;
-        r = 1.0;
-        g = 0.6 + u * 0.32;
-        b = 0.18 + u * 0.62;
-      } else {
-        const u = (t - 0.36) / 0.64;
-        r = 1.0 - u * 0.14;
-        g = 0.92 - u * 0.12;
-        b = 0.8 - u * 0.08;
+        const billowSwell = Math.sin(Math.min(1, t * 1.45) * Math.PI) * 0.72;
+        const baseWidth = 1.08 * (1 - t * 0.62) + billowSwell * (1 - t * 0.35);
+        halfWidth = Math.max(0.16, baseWidth) * widthMult;
       }
 
       const ax = this.ribbonSideA.x * halfWidth;
@@ -2087,12 +3002,12 @@ export class CombatSystem {
       pos[pA1 + 1] = pt.y - ay;
       pos[pA1 + 2] = pt.z - az;
 
-      col[pA0] = r;
-      col[pA0 + 1] = g;
-      col[pA0 + 2] = b;
-      col[pA1] = r;
-      col[pA1 + 1] = g;
-      col[pA1 + 2] = b;
+      const uvA0 = vA0 * 2;
+      const uvA1 = (vA0 + 1) * 2;
+      uvs[uvA0] = t;
+      uvs[uvA0 + 1] = 0;
+      uvs[uvA1] = t;
+      uvs[uvA1 + 1] = 1;
 
       const bx = this.ribbonSideB.x * halfWidth;
       const by = this.ribbonSideB.y * halfWidth;
@@ -2108,18 +3023,18 @@ export class CombatSystem {
       pos[pB1 + 1] = pt.y - by;
       pos[pB1 + 2] = pt.z - bz;
 
-      col[pB0] = r;
-      col[pB0 + 1] = g;
-      col[pB0 + 2] = b;
-      col[pB1] = r;
-      col[pB1 + 1] = g;
-      col[pB1 + 2] = b;
+      const uvB0 = vB0 * 2;
+      const uvB1 = (vB0 + 1) * 2;
+      uvs[uvB0] = t;
+      uvs[uvB0 + 1] = 0;
+      uvs[uvB1] = t;
+      uvs[uvB1 + 1] = 1;
     }
 
     const posAttr = ribbon.geometry.getAttribute('position') as THREE.BufferAttribute;
-    const colAttr = ribbon.geometry.getAttribute('color') as THREE.BufferAttribute;
+    const uvAttr = ribbon.geometry.getAttribute('uv') as THREE.BufferAttribute;
     posAttr.needsUpdate = true;
-    colAttr.needsUpdate = true;
+    uvAttr.needsUpdate = true;
   }
 
   private detachMissileRibbon(ribbon: MissileRibbon): void {
@@ -2138,9 +3053,10 @@ export class CombatSystem {
         this.lingeringRibbons.splice(i, 1);
         continue;
       }
-      // Smoke softly blooms wider while fading out over 1.3s
-      this.rebuildRibbonGeometry(r, 1 + t * 0.55);
-      r.material.opacity = r.baseOpacity * Math.pow(1 - t, 1.45);
+      // Smoke softly blooms wider & cools from molten exhaust into dissipating smoke over 1.45s
+      this.rebuildRibbonGeometry(r, 1 + t * 0.65);
+      r.material.uniforms.uOpacity.value = r.baseOpacity * Math.pow(1 - t, 1.4);
+      r.material.uniforms.uFadeProgress.value = t;
     }
   }
 
@@ -2156,10 +3072,37 @@ export class CombatSystem {
     playerVelocity: THREE.Vector3,
   ): void {
     const group = new THREE.Group();
+
+    // Roaring HDR golden-orange thermonuclear core inside heavy armored metallic casing
     const core = new THREE.Mesh(this.bombCoreGeo, this.bombCoreMat);
-    const halo = new THREE.Mesh(this.bombHaloGeo, this.bombHaloMat);
+    const belt = new THREE.Mesh(this.bombBeltGeo, this.ordnanceArmorMat);
+    const topCap = new THREE.Mesh(this.bombCapGeo, this.ordnanceArmorMat);
+    topCap.position.set(0, 1.48, 0);
+    const botCap = new THREE.Mesh(this.bombCapGeo, this.ordnanceArmorMat);
+    botCap.position.set(0, -1.48, 0);
+    botCap.rotation.x = Math.PI;
+
     group.add(core);
-    group.add(halo);
+    group.add(belt);
+    group.add(topCap);
+    group.add(botCap);
+
+    for (let r = 0; r < 4; r++) {
+      const ang = (r * Math.PI) * 0.5;
+      const rib = new THREE.Mesh(this.bombRibGeo, this.ordnanceArmorMat);
+      rib.position.set(Math.cos(ang) * 1.56, 0, Math.sin(ang) * 1.56);
+      rib.rotation.y = -ang;
+      group.add(rib);
+    }
+
+    // Dual counter-rotating cyan magnetic containment rings
+    const ringA = new THREE.Mesh(this.bombRingAGeo, this.bombRingMat);
+    ringA.rotation.set(0.55, 0.25, 0);
+    const ringB = new THREE.Mesh(this.bombRingBGeo, this.bombRingMat);
+    ringB.rotation.set(-0.85, 0.5, 0.7);
+    group.add(ringA);
+    group.add(ringB);
+
     group.position.copy(origin);
     this.combatRoot.add(group);
 
@@ -2182,15 +3125,34 @@ export class CombatSystem {
       proxMine: false,
       trailTimer: 0,
       pulsePhase: Math.random() * Math.PI * 2,
+      ringA,
+      ringB,
     });
   }
 
   private createLimpetMesh(): THREE.Group {
     const group = new THREE.Group();
+
+    // Pulsing HDR electric-cyan/amber plasma core inside dark-titanium magnetic clamp housing
     const core = new THREE.Mesh(this.limpetCoreGeo, this.limpetCoreMat);
-    const ring = new THREE.Mesh(this.limpetRingGeo, this.limpetRingMat);
+    const collar = new THREE.Mesh(this.limpetCollarGeo, this.ordnanceArmorMat);
     group.add(core);
+    group.add(collar);
+
+    for (let p = 0; p < 4; p++) {
+      const ang = (p * Math.PI) * 0.5 + Math.PI * 0.25;
+      const prong = new THREE.Mesh(this.limpetProngGeo, this.ordnanceArmorMat);
+      prong.position.set(Math.cos(ang) * 1.08, -0.18, Math.sin(ang) * 1.08);
+      prong.rotation.y = -ang;
+      prong.rotation.z = 0.38;
+      group.add(prong);
+    }
+
+    const ring = new THREE.Mesh(this.limpetRingGeo, this.limpetRingMat);
+    ring.name = 'limpetArcRing';
+    ring.rotation.set(0.65, 0.3, 0);
     group.add(ring);
+
     return group;
   }
 
@@ -2386,27 +3348,17 @@ export class CombatSystem {
         e.hitRevealTimer = Math.max(0, e.hitRevealTimer - dt);
       }
 
-      // 3D visual hull damage smoke & flickering orange sparks
+      // 3D visual hull damage oil-smoke plume & flickering fire embers
       const hullRatio = e.hp / Math.max(1, e.maxHp);
       if (hullRatio < 0.58) {
         e.damageSmokeTimer -= dt;
         if (e.damageSmokeTimer <= 0) {
-          if (hullRatio < 0.3) {
-            this.vfx.spawnMissileTrail(
-              e.position,
-              Math.random() < 0.55 ? 0xff7028 : 0x4a3d36,
-            );
-            if (Math.random() < 0.6) {
-              this.vfx.spawnImpactSparks(e.position, 0xff8c2b, 4);
-            }
-            e.damageSmokeTimer = 0.075;
-          } else {
-            this.vfx.spawnMissileTrail(e.position, 0x554840);
-            if (Math.random() < 0.45) {
-              this.vfx.spawnImpactSparks(e.position, 0xff8c2b, 3);
-            }
-            e.damageSmokeTimer = 0.18;
+          const critical = hullRatio < 0.3;
+          this.vfx.spawnHullDamagePlume(e.position, critical);
+          if (critical && Math.random() < 0.45) {
+            this.vfx.spawnImpactSparks(e.position, 0xff8c2b, 4);
           }
+          e.damageSmokeTimer = critical ? 0.08 : 0.17;
         }
       }
 
@@ -2422,6 +3374,8 @@ export class CombatSystem {
         }
       }
 
+      const shieldRatio = e.shield / Math.max(1, e.maxShield);
+
       // Attached Magnetic Plasma Limpet countdown!
       if (e.limpetAttached) {
         e.limpetTimer -= dt;
@@ -2433,6 +3387,10 @@ export class CombatSystem {
           e.limpetMesh.scale.setScalar(pulse);
           e.limpetMesh.rotation.y += dt * (4 + urgency * 10);
           e.limpetMesh.rotation.x += dt * (3 + urgency * 8);
+          const arcRing = e.limpetMesh.getObjectByName('limpetArcRing');
+          if (arcRing) {
+            arcRing.rotation.z += dt * (8 + urgency * 18);
+          }
         }
 
         e.limpetBeepTimer -= dt;
@@ -2468,11 +3426,14 @@ export class CombatSystem {
         e.quaternion.multiply(this.tmpQuat).normalize();
         e.rig.group.position.copy(e.position);
         e.rig.group.quaternion.copy(e.quaternion);
-        e.rig.update(dt, 0.1, e.shieldFlash, time);
+        e.rig.update(dt, 0.1, e.shieldFlash, time, shieldRatio);
 
         e.stunSparkTimer -= dt;
         if (e.stunSparkTimer <= 0) {
           this.vfx.spawnStunSparks(e.position);
+          const ang = time * 11.3 + i * 2.1;
+          this.tmpHitNormal.set(Math.cos(ang), Math.sin(ang * 0.7) * 0.6, Math.sin(ang)).normalize();
+          e.rig.triggerShieldHit(this.tmpHitNormal, 'emp');
           e.stunSparkTimer = 0.17;
         }
 
@@ -2677,7 +3638,7 @@ export class CombatSystem {
       e.rig.group.position.copy(e.position);
       e.rig.group.quaternion.copy(e.quaternion);
       const throttle = THREE.MathUtils.clamp((e.speed - 30) / 50, 0.25, 1.15);
-      e.rig.update(dt, throttle, e.shieldFlash, time);
+      e.rig.update(dt, throttle, e.shieldFlash, time, shieldRatio);
 
       // Enemy Weapons Fire (readable laser bursts + telegraphed Crimson Plasma Torpedoes)
       this.updateEnemyFiring(dt, e, player, cruiser, mission, currentDir);
@@ -2704,6 +3665,7 @@ export class CombatSystem {
         if (alignment > minAlign) {
           const muzzle = enemy.rig.getMuzzleWorldPosition();
           const dir = this.tmpVecC.subVectors(player.position, muzzle).normalize();
+          enemy.rig.triggerMuzzleFlash();
           this.spawnEnemyTorpedo(muzzle, dir, enemy.id);
           enemy.torpedoCooldown = enemy.isAceDuel
             ? 4.1 + Math.random() * 0.8
@@ -2742,6 +3704,7 @@ export class CombatSystem {
         const boltDamage = aimAtPlayer
           ? 9
           : Math.max(0.65, mission.cruiserMaxHull * 0.008);
+        enemy.rig.triggerMuzzleFlash();
         this.spawnEnemyLaser(muzzle, dir, boltDamage, enemy.id);
 
         if (enemy.position.distanceTo(player.position) < 460) {
@@ -2896,8 +3859,44 @@ export class CombatSystem {
               target.stunnedTimer <= 0
             ) {
               target.flareCooldown = target.isAceDuel ? 6.8 : 9.5;
-              this.vfx.spawnImpactSparks(target.position, 0xffd27d, 18);
-              this.vfx.spawnMissileTrail(target.position, 0xfff0d0);
+              this.vfx.spawnImpactSparks(target.position, 0xffe4a0, 14);
+
+              // Launch 4 dramatic magnesium flare decoys arcing left/right/down behind the Ace!
+              const aceRight = this.tmpRight
+                .set(1, 0, 0)
+                .applyQuaternion(target.quaternion)
+                .normalize();
+              const aceUp = this.tmpUp
+                .set(0, 1, 0)
+                .applyQuaternion(target.quaternion)
+                .normalize();
+              const aceFwd = this.tmpVecC
+                .set(0, 0, -1)
+                .applyQuaternion(target.quaternion)
+                .normalize();
+
+              const flareOffsets: Array<[number, number, number]> = [
+                [-34, -14, -18],
+                [34, -14, -18],
+                [-50, -24, -26],
+                [50, -24, -26],
+              ];
+              for (let f = 0; f < flareOffsets.length; f++) {
+                const [latSpeed, downSpeed, aftSpeed] = flareOffsets[f];
+                const flareOrigin = target.position
+                  .clone()
+                  .addScaledVector(aceFwd, -3.2)
+                  .addScaledVector(aceRight, f % 2 === 0 ? -1.8 : 1.8)
+                  .addScaledVector(aceUp, -0.8);
+                const flareVel = target.velocity
+                  .clone()
+                  .multiplyScalar(0.42)
+                  .addScaledVector(aceRight, latSpeed)
+                  .addScaledVector(aceUp, downSpeed)
+                  .addScaledVector(aceFwd, aftSpeed);
+                this.vfx.spawnFlareDecoy(flareOrigin, flareVel);
+              }
+
               this.enterEvadeState(target, player.position);
               // Spoof this incoming missile so it veers cleanly off-lock!
               p.targetId = null;
@@ -2946,12 +3945,19 @@ export class CombatSystem {
         const dir = this.tmpVecA.copy(p.velocity).normalize();
         p.mesh.quaternion.setFromUnitVectors(this.unitY, dir);
 
-        // Pulsing fiery white-hot / amber-orange rocket engine flare
+        // Pulsing Mach shock-diamond plume + explosive flare surge at Stage-2 rocket ignition!
         if (p.flareGroup) {
-          p.pulsePhase += pDt * 34;
-          const stageBoost = p.stage2Ignited ? 1.28 : 0.82;
-          const flicker = stageBoost * (0.9 + Math.sin(p.pulsePhase) * 0.22);
-          p.flareGroup.scale.set(flicker, flicker * 1.35, flicker);
+          p.pulsePhase += pDt * 38;
+          const stage2Flash = p.stage2Ignited
+            ? Math.max(0, 1 - (p.age - 0.2) * 4.2)
+            : 0;
+          const stageBoost = p.stage2Ignited ? 1.24 + stage2Flash * 0.72 : 0.68;
+          const flicker = stageBoost * (0.92 + Math.sin(p.pulsePhase) * 0.16);
+          p.flareGroup.scale.set(
+            flicker,
+            flicker * (1.18 + stage2Flash * 0.55),
+            flicker,
+          );
         }
 
         // Tail nozzle world position for crisp ribbon & dense billowing smoke puffs
@@ -3017,10 +4023,17 @@ export class CombatSystem {
         }
 
         p.pulsePhase += pDt * 13;
-        const pulse = 1 + Math.sin(p.pulsePhase) * 0.25;
+        const pulse = 1 + Math.sin(p.pulsePhase) * 0.16;
         p.mesh.scale.setScalar(pulse);
-        p.mesh.rotation.x += pDt * 4.2;
-        p.mesh.rotation.y += pDt * 5.6;
+        p.mesh.rotation.y += pDt * 2.8;
+        if (p.ringA) {
+          p.ringA.rotation.x += pDt * 5.8;
+          p.ringA.rotation.z += pDt * 4.2;
+        }
+        if (p.ringB) {
+          p.ringB.rotation.x -= pDt * 4.9;
+          p.ringB.rotation.y += pDt * 6.4;
+        }
 
         p.trailTimer -= pDt;
         if (p.trailTimer <= 0) {
@@ -3032,10 +4045,14 @@ export class CombatSystem {
       // Magnetic Plasma Limpet (forward magnetic snap OR hovering tailgater mine)
       if (p.kind === 'limpet') {
         p.pulsePhase += pDt * 14;
-        const pulse = 1 + Math.sin(p.pulsePhase) * 0.22;
+        const pulse = 1 + Math.sin(p.pulsePhase) * 0.14;
         p.mesh.scale.setScalar(pulse);
-        p.mesh.rotation.y += pDt * 5.5;
-        p.mesh.rotation.z += pDt * 4.0;
+        p.mesh.rotation.y += pDt * 4.6;
+        p.mesh.rotation.z += pDt * 3.0;
+        if (p.ringA) {
+          p.ringA.rotation.x += pDt * 7.2;
+          p.ringA.rotation.y -= pDt * 5.4;
+        }
 
         if (p.proxMine) {
           p.velocity.multiplyScalar(Math.exp(-2.2 * pDt));
@@ -3074,13 +4091,21 @@ export class CombatSystem {
         }
       }
 
-      // Pulsing Heavy Proton Bomb animation & trail
+      // Pulsing Heavy Proton Bomb animation & dual counter-rotating containment rings
       if (p.kind === 'bomb') {
         p.pulsePhase += pDt * 11;
-        const pulse = 1 + Math.sin(p.pulsePhase) * 0.22;
+        const pulse = 1 + Math.sin(p.pulsePhase) * 0.14;
         p.mesh.scale.setScalar(pulse);
-        p.mesh.rotation.x += pDt * 3.8;
-        p.mesh.rotation.y += pDt * 5.2;
+        p.mesh.rotation.x += pDt * 2.2;
+        p.mesh.rotation.y += pDt * 3.1;
+        if (p.ringA) {
+          p.ringA.rotation.x += pDt * 5.2;
+          p.ringA.rotation.z += pDt * 3.8;
+        }
+        if (p.ringB) {
+          p.ringB.rotation.x -= pDt * 4.6;
+          p.ringB.rotation.y -= pDt * 5.8;
+        }
 
         p.trailTimer -= pDt;
         if (p.trailTimer <= 0) {
@@ -3124,14 +4149,23 @@ export class CombatSystem {
           if (!enemy.alive) continue;
 
           if (this.segmentHitsSphere(prevPos, p.position, enemy.position, hitRadius)) {
+            this.computeSegmentSphereHitPoint(
+              prevPos,
+              p.position,
+              enemy.position,
+              hitRadius,
+              this.tmpHitPos,
+            );
+            const impactPoint = this.tmpHitPos.clone();
+
             if (p.kind === 'bomb') {
-              this.detonateBomb(p.position, player, mission);
+              this.detonateBomb(impactPoint, player, mission);
             } else if (p.kind === 'limpet') {
               this.stickLimpetToEnemy(enemy, player);
             } else if (p.kind === 'missile') {
               // VISCERAL MACROSS MISSILE DETONATION JUICE!
-              this.vfx.spawnExplosion(p.position, 2.35, 0xff8c2b);
-              this.vfx.spawnImpactSparks(p.position, 0xffe082, 20);
+              this.vfx.spawnExplosion(impactPoint, 2.35, 0xff8c2b);
+              this.vfx.spawnImpactSparks(impactPoint, 0xffe082, 20);
               this.audio.playMissileImpact();
               this.onHaptic?.('missileImpact');
               this.onCameraShake(0.36);
@@ -3148,22 +4182,56 @@ export class CombatSystem {
                 1.15,
               );
 
-              this.damageEnemy(enemy, p.damage, 1.0, player, mission, true);
+              this.damageEnemy(
+                enemy,
+                p.damage,
+                1.0,
+                player,
+                mission,
+                true,
+                impactPoint,
+                'missile',
+              );
               for (let k = 0; k < this.enemies.length; k++) {
                 const other = this.enemies[k];
                 if (other === enemy || !other.alive) continue;
-                if (other.position.distanceTo(p.position) < 26) {
-                  this.damageEnemy(other, 22, 1.0, player, mission, true);
+                if (other.position.distanceTo(impactPoint) < 26) {
+                  this.damageEnemy(
+                    other,
+                    22,
+                    1.0,
+                    player,
+                    mission,
+                    true,
+                    impactPoint,
+                    'missile',
+                  );
                 }
               }
             } else if (p.kind === 'deflected_counter') {
-              this.vfx.spawnExplosion(p.position, 1.15, 0x3ef8ff);
+              this.vfx.spawnExplosion(impactPoint, 1.15, 0x3ef8ff);
               this.audio.playExplosion(0.95);
               this.onCameraShake(0.35);
-              this.damageEnemy(enemy, p.damage, 1.3, player, mission, true);
+              this.damageEnemy(
+                enemy,
+                p.damage,
+                1.3,
+                player,
+                mission,
+                true,
+                impactPoint,
+                'laser',
+              );
             } else {
+              if (enemy.shield > 0) {
+                this.vfx.spawnLaserImpact(
+                  impactPoint,
+                  p.kind === 'player_overcharge' ? 0x8cfaff : 0x2be8ff,
+                  true,
+                );
+              }
               this.vfx.spawnImpactSparks(
-                p.position,
+                impactPoint,
                 enemy.shield > 0
                   ? p.kind === 'player_overcharge'
                     ? 0xa4ffff
@@ -3171,7 +4239,16 @@ export class CombatSystem {
                   : 0xffaa44,
                 p.kind === 'player_overcharge' ? 12 : 8,
               );
-              this.damageEnemy(enemy, p.damage, p.shieldDamageMult, player, mission, true);
+              this.damageEnemy(
+                enemy,
+                p.damage,
+                p.shieldDamageMult,
+                player,
+                mission,
+                true,
+                impactPoint,
+                'laser',
+              );
             }
             hit = true;
             break;
@@ -3182,13 +4259,42 @@ export class CombatSystem {
           const enemy = this.enemies[j];
           if (!enemy.alive) continue;
           if (this.segmentHitsSphere(prevPos, p.position, enemy.position, 7.5)) {
-            this.vfx.spawnImpactSparks(p.position, 0x4dffb8, 7);
+            this.computeSegmentSphereHitPoint(
+              prevPos,
+              p.position,
+              enemy.position,
+              7.5,
+              this.tmpHitPos,
+            );
+            this.vfx.spawnImpactSparks(this.tmpHitPos, 0x4dffb8, 7);
             if (enemy.shield > 0) {
+              const prevShield = enemy.shield;
               enemy.shield = Math.max(0, enemy.shield - p.damage);
               enemy.shieldFlash = 0.85;
               enemy.shieldRegenDelay = 5.0;
-            } else if (enemy.hp > 14) {
-              enemy.hp = Math.max(14, enemy.hp - p.damage);
+              const radii = enemy.isAceDuel ? this.aceShieldRadii : this.raiderShieldRadii;
+              this.computeLocalizedShieldHit(
+                enemy.position,
+                enemy.quaternion,
+                this.tmpHitPos,
+                prevPos,
+                radii,
+                this.tmpHitSurface,
+                this.tmpHitNormal,
+              );
+              enemy.rig.triggerShieldHit(this.tmpHitNormal, 'laser');
+              this.vfx.spawnShieldImpact(
+                this.tmpHitSurface,
+                this.tmpHitNormal,
+                0xff4538,
+                prevShield > 0 && enemy.shield <= 0,
+                'laser',
+              );
+            } else {
+              this.vfx.spawnLaserImpact(this.tmpHitPos, 0x32ffb8, false);
+              if (enemy.hp > 14) {
+                enemy.hp = Math.max(14, enemy.hp - p.damage);
+              }
             }
             hit = true;
             break;
@@ -3215,9 +4321,20 @@ export class CombatSystem {
         }
 
         if (struckShip) {
+          this.computeSegmentSphereHitPoint(
+            prevPos,
+            p.position,
+            player.position,
+            directHitRadius,
+            this.tmpHitPos,
+          );
+          const impactPoint = this.tmpHitPos.clone();
+          const hitKind: ShieldHitKind =
+            p.kind === 'enemy_torpedo' ? 'torpedo' : 'laser';
+
           if (inRoll) {
             // Classic Star Fox fallback roll deflection when perfectDeflect toggle is off
-            this.vfx.spawnImpactSparks(p.position, 0x5beeff, 13);
+            this.vfx.spawnImpactSparks(impactPoint, 0x5beeff, 13);
             this.audio.playShieldHit(false);
             p.velocity.negate();
             p.velocity.x += (Math.random() - 0.5) * 140;
@@ -3229,10 +4346,10 @@ export class CombatSystem {
             p.mesh.quaternion.setFromUnitVectors(this.unitY, deflectedDir);
           } else {
             if (p.kind === 'enemy_torpedo') {
-              this.vfx.spawnExplosion(p.position, 1.15, 0xff2b55);
+              this.vfx.spawnExplosion(impactPoint, 1.15, 0xff2b55);
               this.audio.playExplosion(0.9);
             }
-            this.applyPlayerDamage(p.damage, p.position, player, mission);
+            this.applyPlayerDamage(p.damage, impactPoint, player, mission, hitKind);
             hit = true;
           }
         } else if (
@@ -3243,6 +4360,7 @@ export class CombatSystem {
             Math.max(42, cruiser.boundingRadius * 0.72),
           )
         ) {
+          this.vfx.spawnLaserImpact(p.position, 0xff3b5c, false);
           this.vfx.spawnImpactSparks(p.position, 0xff5a6e, 8);
           if (mission.mode !== 'sandbox' && mission.mode !== 'duel') {
             mission.cruiserHull = Math.max(0, mission.cruiserHull - p.damage);
@@ -3275,6 +4393,8 @@ export class CombatSystem {
     mission: MissionState,
   ): void {
     this.announcedThreatIds.delete(p.id);
+    const incomingKind: ShieldHitKind =
+      p.kind === 'enemy_torpedo' ? 'torpedo' : 'laser';
 
     // Pick attacker (or nearest alive enemy) to return fire straight back at them!
     let attacker: EnemyEntity | null = p.ownerEnemyId
@@ -3300,13 +4420,14 @@ export class CombatSystem {
       counterDir.copy(p.velocity).negate().normalize();
     }
 
-    // Swap mesh to a blazing supercharged electric-cyan counter-bolt
+    // Swap mesh to a blazing HDR supercharged electric-cyan counter-bolt
     this.combatRoot.remove(p.mesh);
     const group = new THREE.Group();
-    const outer = new THREE.Mesh(this.counterOuterGeo, this.counterOuterMat);
-    const core = new THREE.Mesh(this.overchargeCoreGeo, this.boltCoreMat);
-    group.add(outer);
-    group.add(core);
+    const bolt = new THREE.Mesh(this.counterBoltGeo, this.counterBoltMat);
+    const tipGlare = new THREE.Mesh(this.heavyTipGlareGeo, this.counterGlareMat);
+    tipGlare.position.set(0, 5.8, 0);
+    group.add(bolt);
+    group.add(tipGlare);
     group.position.copy(p.position);
     group.quaternion.setFromUnitVectors(this.unitY, counterDir);
     this.combatRoot.add(group);
@@ -3320,8 +4441,22 @@ export class CombatSystem {
     p.shieldDamageMult = 1.3;
     p.targetId = attacker ? attacker.id : null;
     p.ownerEnemyId = null;
+    p.ringA = undefined;
+    p.ringB = undefined;
 
     this.vfx.spawnImpactSparks(p.position, 0x4ef8ff, 18);
+
+    // Light up Valkyrie's living shield at the localized parry angle!
+    this.computeLocalizedShieldHit(
+      player.position,
+      player.quaternion,
+      p.position,
+      p.position,
+      this.valkyrieShieldRadii,
+      this.tmpHitSurface,
+      this.tmpHitNormal,
+    );
+    this.currentValkyrie?.triggerShieldHit(this.tmpHitNormal, incomingKind);
 
     // Grant visceral hitstop + shield/boost/sync rewards once per roll burst
     if (this.deflectRewardCooldown <= 0) {
@@ -3415,25 +4550,27 @@ export class CombatSystem {
     mission: MissionState,
   ): void {
     const pos = enemy.position.clone();
+    const attachWorldPos = pos.clone();
     if (enemy.limpetMesh) {
+      enemy.limpetMesh.getWorldPosition(attachWorldPos);
       enemy.rig.group.remove(enemy.limpetMesh);
       enemy.limpetMesh = null;
     }
     enemy.limpetAttached = false;
     enemy.limpetTimer = 0;
 
-    this.vfx.spawnExplosion(pos, 2.15, 0xffaa33);
-    this.vfx.spawnExplosion(pos, 1.45, 0x38f2ff);
+    this.vfx.spawnExplosion(attachWorldPos, 2.15, 0xffaa33);
+    this.vfx.spawnExplosion(attachWorldPos, 1.45, 0x38f2ff);
     this.audio.playExplosion(1.75);
     this.onCameraShake(0.78);
 
     // 115 massive direct damage + nearby splash!
-    this.damageEnemy(enemy, 115, 1.25, player, mission, true);
+    this.damageEnemy(enemy, 115, 1.25, player, mission, true, attachWorldPos, 'missile');
     for (let i = 0; i < this.enemies.length; i++) {
       const other = this.enemies[i];
       if (other === enemy || !other.alive) continue;
       if (other.position.distanceTo(pos) < 38) {
-        this.damageEnemy(other, 62, 1.0, player, mission, true);
+        this.damageEnemy(other, 62, 1.0, player, mission, true, attachWorldPos, 'missile');
       }
     }
   }
@@ -3456,7 +4593,7 @@ export class CombatSystem {
       if (dist <= blastRadius) {
         const falloff =
           dist <= 36 ? 1.0 : 1.0 - ((dist - 36) / (blastRadius - 36)) * 0.35;
-        this.damageEnemy(e, 130 * falloff, 1.15, player, mission, true);
+        this.damageEnemy(e, 130 * falloff, 1.15, player, mission, true, pos, 'missile');
       }
     }
   }
@@ -3468,6 +4605,8 @@ export class CombatSystem {
     player: PlayerState,
     mission: MissionState,
     fromPlayer: boolean,
+    hitPos?: THREE.Vector3,
+    hitKind: ShieldHitKind = 'laser',
   ): void {
     if (!enemy.alive) return;
 
@@ -3478,6 +4617,7 @@ export class CombatSystem {
     let remaining = amount * gridCritMult;
     enemy.shieldRegenDelay = enemy.isAceDuel ? 5.5 : 6.5;
 
+    const impactPos = hitPos ?? enemy.position;
     const prevShield = enemy.shield;
     if (enemy.shield > 0) {
       const effectiveShieldDamage = remaining * Math.max(1, shieldDamageMult);
@@ -3493,6 +4633,35 @@ export class CombatSystem {
     }
 
     const shieldJustBroke = prevShield > 0 && enemy.shield <= 0;
+
+    // Living shield directional impact ripple + weapon-specific shield shatter OR bare hull impact!
+    if (prevShield > 0) {
+      const radii = enemy.isAceDuel ? this.aceShieldRadii : this.raiderShieldRadii;
+      this.computeLocalizedShieldHit(
+        enemy.position,
+        enemy.quaternion,
+        impactPos,
+        player.position,
+        radii,
+        this.tmpHitSurface,
+        this.tmpHitNormal,
+      );
+      enemy.rig.triggerShieldHit(this.tmpHitNormal, hitKind);
+      this.vfx.spawnShieldImpact(
+        this.tmpHitSurface,
+        this.tmpHitNormal,
+        hitKind === 'emp' ? 0x7a5cff : 0xff4538,
+        shieldJustBroke,
+        hitKind,
+      );
+    } else {
+      this.vfx.spawnLaserImpact(
+        impactPos,
+        hitKind === 'emp' ? 0x7a5cff : 0xffa638,
+        false,
+      );
+    }
+
     if (shieldJustBroke) {
       this.vfx.spawnImpactSparks(enemy.position, 0x38e8ff, 18);
       this.onHaptic?.('shieldBreak');
@@ -3623,8 +4792,11 @@ export class CombatSystem {
     hitPos: THREE.Vector3,
     player: PlayerState,
     mission: MissionState,
+    hitKind: ShieldHitKind = 'laser',
+    valkyrie?: ValkyrieRig,
   ): void {
     const hadShield = player.shield > 0;
+    const activeValkyrie = valkyrie ?? this.currentValkyrie;
     let remaining = amount;
 
     player.shieldRegenDelay = 4.2;
@@ -3638,7 +4810,27 @@ export class CombatSystem {
       player.shieldFlash = 1.0;
 
       const broken = hadShield && player.shield <= 0;
-      this.vfx.spawnImpactSparks(hitPos, 0x5beeff, broken ? 18 : 10);
+
+      // Compute true localized impact point & outward normal on Valkyrie's shield ellipsoid!
+      this.computeLocalizedShieldHit(
+        player.position,
+        player.quaternion,
+        hitPos,
+        hitPos,
+        this.valkyrieShieldRadii,
+        this.tmpHitSurface,
+        this.tmpHitNormal,
+      );
+      activeValkyrie?.triggerShieldHit(this.tmpHitNormal, hitKind);
+      this.vfx.spawnShieldImpact(
+        this.tmpHitSurface,
+        this.tmpHitNormal,
+        0x38e8ff,
+        broken,
+        hitKind,
+      );
+
+      this.vfx.spawnImpactSparks(this.tmpHitSurface, 0x5beeff, broken ? 18 : 10);
       this.audio.playShieldHit(broken);
       this.onCameraShake(broken ? 0.62 : 0.26);
 
@@ -3655,6 +4847,7 @@ export class CombatSystem {
     if (remaining > 0) {
       player.hull = Math.max(0, player.hull - remaining);
       player.damageFlash = 1.0;
+      this.vfx.spawnLaserImpact(hitPos, 0xff5a36, false);
       this.vfx.spawnImpactSparks(hitPos, 0xff5a36, 12);
       this.audio.playHullHit();
       this.onCameraShake(0.48);
@@ -3680,13 +4873,19 @@ export class CombatSystem {
       spawnPos.y = Math.max(30, spawnPos.y);
     }
     const group = new THREE.Group();
+
+    // Faceted gleaming emerald-bioluminescent crystal + dual counter-rotating gyroscopic rings
     const crystal = new THREE.Mesh(this.pickupCrystalGeo, this.pickupCrystalMat);
-    const ring = new THREE.Mesh(this.pickupRingGeo, this.pickupRingMat);
-    const glow = new THREE.Mesh(this.pickupGlowGeo, this.pickupGlowMat);
+    crystal.scale.set(0.85, 1.35, 0.85);
+    const ring = new THREE.Mesh(this.pickupRingAGeo, this.pickupRingMat);
+    const ringB = new THREE.Mesh(this.pickupRingBGeo, this.pickupRingMat);
+    ringB.rotation.set(Math.PI * 0.45, 0.4, 0.3);
+    const aura = new THREE.Mesh(this.pickupAuraGeo, this.pickupAuraMat);
 
     group.add(crystal);
     group.add(ring);
-    group.add(glow);
+    group.add(ringB);
+    group.add(aura);
     group.position.copy(spawnPos);
     this.combatRoot.add(group);
 
@@ -3695,6 +4894,7 @@ export class CombatSystem {
       type: 'repair',
       mesh: group,
       ring,
+      ringB,
       position: spawnPos,
       velocity: new THREE.Vector3(
         (Math.random() - 0.5) * 6,
@@ -3727,6 +4927,8 @@ export class CombatSystem {
       p.mesh.rotation.y += dt * 2.4;
       p.ring.rotation.x = time * 2.8 + i;
       p.ring.rotation.z = time * 1.9;
+      p.ringB.rotation.x = -time * 2.2 - i * 0.7;
+      p.ringB.rotation.y = time * 3.1;
       const pulse = 1 + Math.sin(time * 5.2 + i) * 0.12;
       p.mesh.scale.setScalar(pulse);
 
@@ -3994,5 +5196,85 @@ export class CombatSystem {
     const dy = center.y - closestY;
     const dz = center.z - closestZ;
     return dx * dx + dy * dy + dz * dz <= radius * radius;
+  }
+
+  private computeSegmentSphereHitPoint(
+    a: THREE.Vector3,
+    b: THREE.Vector3,
+    center: THREE.Vector3,
+    radius: number,
+    out: THREE.Vector3,
+  ): THREE.Vector3 {
+    const abX = b.x - a.x;
+    const abY = b.y - a.y;
+    const abZ = b.z - a.z;
+    const lenSq = abX * abX + abY * abY + abZ * abZ;
+
+    if (lenSq <= 1e-6) {
+      return out.copy(b);
+    }
+
+    // Solve earliest entry intersection along ray a -> b with sphere(center, radius)
+    const caX = a.x - center.x;
+    const caY = a.y - center.y;
+    const caZ = a.z - center.z;
+    const halfB = caX * abX + caY * abY + caZ * abZ;
+    const c = caX * caX + caY * caY + caZ * caZ - radius * radius;
+    const disc = halfB * halfB - lenSq * c;
+
+    let t: number;
+    if (disc >= 0) {
+      const sqrtDisc = Math.sqrt(disc);
+      const tEntry = (-halfB - sqrtDisc) / lenSq;
+      if (tEntry >= 0 && tEntry <= 1) {
+        t = tEntry;
+      } else {
+        // Already inside sphere at segment start -> use closest point to center
+        t = Math.max(0, Math.min(1, -halfB / lenSq));
+      }
+    } else {
+      t = Math.max(0, Math.min(1, -halfB / lenSq));
+    }
+
+    return out.set(a.x + abX * t, a.y + abY * t, a.z + abZ * t);
+  }
+
+  private computeLocalizedShieldHit(
+    shipCenter: THREE.Vector3,
+    shipQuat: THREE.Quaternion,
+    hitPos: THREE.Vector3,
+    fallbackFromPos: THREE.Vector3,
+    radii: THREE.Vector3,
+    outSurfacePos: THREE.Vector3,
+    outWorldNormal: THREE.Vector3,
+  ): void {
+    // True world-space direction from ship center to exact projectile impact point
+    outWorldNormal.subVectors(hitPos, shipCenter);
+    if (outWorldNormal.lengthSq() < 1e-4) {
+      outWorldNormal.subVectors(fallbackFromPos, shipCenter);
+      if (outWorldNormal.lengthSq() < 1e-4) {
+        outWorldNormal.set(0, 1, 0);
+      }
+    }
+    outWorldNormal.normalize();
+
+    // Transform impact direction into ship-local space and project onto bounding ellipsoid
+    // so the 3D hex-ripple impact disc sits flush on the exact struck wing / nose / flank!
+    this.tmpInvQuat.copy(shipQuat).invert();
+    this.tmpLocalDir.copy(outWorldNormal).applyQuaternion(this.tmpInvQuat);
+
+    const nx = this.tmpLocalDir.x / radii.x;
+    const ny = this.tmpLocalDir.y / radii.y;
+    const nz = this.tmpLocalDir.z / radii.z;
+    const invEllip = 1 / Math.max(1e-4, Math.sqrt(nx * nx + ny * ny + nz * nz));
+
+    outSurfacePos
+      .set(
+        this.tmpLocalDir.x * invEllip,
+        this.tmpLocalDir.y * invEllip,
+        this.tmpLocalDir.z * invEllip,
+      )
+      .applyQuaternion(shipQuat)
+      .add(shipCenter);
   }
 }

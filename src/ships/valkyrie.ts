@@ -2,12 +2,15 @@ import * as THREE from 'three';
 import type { PlayerState } from '../types';
 import { createHullPBRMaps } from './textures';
 
+export type ShieldHitKind = 'laser' | 'missile' | 'emp' | 'torpedo';
+
 export interface ValkyrieRig {
   group: THREE.Group;
   update(dt: number, state: PlayerState, time: number): void;
   getMuzzleWorldPositions(): THREE.Vector3[];
   getOrdnanceWorldPosition(): THREE.Vector3;
   triggerMuzzleFlash(barrelIndex: number): void;
+  triggerShieldHit(worldImpactDir?: THREE.Vector3, kind?: ShieldHitKind): void;
 }
 
 /**
@@ -262,9 +265,10 @@ function octRing(
 }
 
 /**
- * Creates a procedural starburst additive muzzle flash sprite texture.
+ * Creates a crisp ILM-style 128x128 anamorphic plasma muzzle star texture:
+ * tight incandescent core + 4-point razor-spiky star + diagonal micro-glints + horizontal cinema lens flare.
  */
-function createMuzzleFlashTexture(): THREE.CanvasTexture {
+function createMuzzleStarTexture(): THREE.CanvasTexture {
   const size = 128;
   const canvas = document.createElement('canvas');
   canvas.width = size;
@@ -273,29 +277,61 @@ function createMuzzleFlashTexture(): THREE.CanvasTexture {
 
   const cx = size * 0.5;
   const cy = size * 0.5;
+  ctx.clearRect(0, 0, size, size);
+  ctx.globalCompositeOperation = 'lighter';
 
-  const rad = ctx.createRadialGradient(cx, cy, 0, cx, cy, size * 0.48);
-  rad.addColorStop(0.0, 'rgba(255,255,255,1.0)');
-  rad.addColorStop(0.22, 'rgba(175,248,255,0.95)');
-  rad.addColorStop(0.5, 'rgba(42,190,255,0.45)');
-  rad.addColorStop(1.0, 'rgba(0,110,255,0.0)');
-  ctx.fillStyle = rad;
+  // 1. Subtle tight electric-cyan plasma halo (crisp dropoff, no muddy giant blob)
+  const outerGlow = ctx.createRadialGradient(cx, cy, 0, cx, cy, size * 0.34);
+  outerGlow.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+  outerGlow.addColorStop(0.16, 'rgba(180,250,255,0.92)');
+  outerGlow.addColorStop(0.42, 'rgba(35,195,255,0.34)');
+  outerGlow.addColorStop(1.0, 'rgba(0,115,255,0.0)');
+  ctx.fillStyle = outerGlow;
   ctx.fillRect(0, 0, size, size);
 
-  ctx.save();
-  ctx.translate(cx, cy);
-  for (let i = 0; i < 2; i++) {
-    const g = ctx.createLinearGradient(-size * 0.48, 0, size * 0.48, 0);
-    g.addColorStop(0.0, 'rgba(70,220,255,0.0)');
-    g.addColorStop(0.42, 'rgba(190,250,255,0.8)');
-    g.addColorStop(0.5, 'rgba(255,255,255,1.0)');
-    g.addColorStop(0.58, 'rgba(190,250,255,0.8)');
-    g.addColorStop(1.0, 'rgba(70,220,255,0.0)');
-    ctx.fillStyle = g;
-    ctx.fillRect(-size * 0.48, -3.5, size * 0.96, 7);
-    ctx.rotate(Math.PI * 0.5);
-  }
-  ctx.restore();
+  // Helper to draw a razor-tapered diamond star spike
+  const drawSpike = (length: number, halfWidth: number, angleRad: number, colorMid: string, alphaCore = 1.0) => {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(angleRad);
+    const grad = ctx.createLinearGradient(-length, 0, length, 0);
+    grad.addColorStop(0.0, 'rgba(40,210,255,0.0)');
+    grad.addColorStop(0.32, colorMid);
+    grad.addColorStop(0.5, `rgba(255,255,255,${alphaCore})`);
+    grad.addColorStop(0.68, colorMid);
+    grad.addColorStop(1.0, 'rgba(40,210,255,0.0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(-length, 0);
+    ctx.lineTo(0, -halfWidth);
+    ctx.lineTo(length, 0);
+    ctx.lineTo(0, halfWidth);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  };
+
+  // 2. Wide horizontal ILM anamorphic optical flare streak (outer cyan sheath + crisp white core)
+  drawSpike(size * 0.49, 4.8, 0, 'rgba(42,208,255,0.58)', 0.95);
+  drawSpike(size * 0.48, 1.9, 0, 'rgba(195,252,255,0.95)', 1.0);
+
+  // 3. Sharp vertical primary star spike (4-point cross)
+  drawSpike(size * 0.38, 3.6, Math.PI * 0.5, 'rgba(85,228,255,0.52)', 0.92);
+  drawSpike(size * 0.34, 1.5, Math.PI * 0.5, 'rgba(215,252,255,0.92)', 1.0);
+
+  // 4. Crisp diagonal 45°/135° micro-spikes for crystalline star silhouette
+  drawSpike(size * 0.24, 1.9, Math.PI * 0.25, 'rgba(130,238,255,0.55)', 0.85);
+  drawSpike(size * 0.24, 1.9, -Math.PI * 0.25, 'rgba(130,238,255,0.55)', 0.85);
+
+  // 5. Blazing pinpoint white-hot core
+  const core = ctx.createRadialGradient(cx, cy, 0, cx, cy, size * 0.13);
+  core.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+  core.addColorStop(0.45, 'rgba(225,252,255,0.95)');
+  core.addColorStop(1.0, 'rgba(90,225,255,0.0)');
+  ctx.fillStyle = core;
+  ctx.beginPath();
+  ctx.arc(cx, cy, size * 0.13, 0, Math.PI * 2);
+  ctx.fill();
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -408,9 +444,13 @@ function createPlumeShaderMaterial(seed: number): THREE.ShaderMaterial {
 }
 
 /**
- * Custom GLSL ShaderMaterial for the Halo-style hexagonal energy shield ellipsoid.
- * Completely invisible normally (alpha = 0), flashes electric-cyan hex ripples on impact,
- * and softly pulses cyan hex bands while recharging.
+ * Next-gen multi-layered procedural GLSL living energy shield shader for the VX-9 Valkyrie:
+ * - Conformal dual-scale triplanar hexagonal honeycomb + geodesic energy plates + per-cell facet shimmer
+ * - Flowing 3D auroral plasma filaments streaming nose-to-tail with chromatic prism edge iridescence
+ * - Always subtly alive while shield > 0 (clean center for photorealistic hull, shimmering grazing rim)
+ * - Living state transitions: healthy harmonic pulse, strained amber-cyan fissures (<45%),
+ *   emerald-cyan sweeping row-by-row recharge wave, and 4-slot simultaneous localized weapon-typed impacts
+ *   (laser, missile with vertex buckling, EMP lightning spiderweb + cell dropouts, torpedo chromatic splash)
  */
 function createHexShieldMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -418,21 +458,74 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
     depthWrite: false,
     blending: THREE.AdditiveBlending,
     side: THREE.FrontSide,
+    toneMapped: false,
     uniforms: {
       uTime: { value: 0 },
       uFlash: { value: 0 },
       uRecharge: { value: 0 },
+      uHealth: { value: 1.0 },
+      uShieldScale: { value: new THREE.Vector3(6.95, 2.25, 6.45) },
+      uHitDirs: {
+        value: [
+          new THREE.Vector3(0, 0.15, -1).normalize(),
+          new THREE.Vector3(0, 0.15, -1).normalize(),
+          new THREE.Vector3(0, 0.15, -1).normalize(),
+          new THREE.Vector3(0, 0.15, -1).normalize(),
+        ],
+      },
+      uHitAges: { value: [1.0, 1.0, 1.0, 1.0] },
+      uHitKinds: { value: [0.0, 0.0, 0.0, 0.0] },
     },
     vertexShader: /* glsl */ `
+      uniform vec3 uShieldScale;
+      uniform vec3 uHitDirs[4];
+      uniform float uHitAges[4];
+      uniform float uHitKinds[4];
+
       varying vec3 vUnitPos;
-      varying vec3 vLocalNormal;
+      varying vec3 vScaledPos;
+      varying vec3 vEllipsoidNormal;
       varying vec3 vViewNormal;
       varying vec3 vViewDir;
+      varying float vBuckle;
+
+      float sq(float x) { return x * x; }
 
       void main() {
+        vec3 pos = position;
+        vec3 scaledBase = position * uShieldScale;
+        vec3 hitSample = normalize(scaledBase);
+
+        // Concussive radial shield buckling for heavy ordnance (missile & torpedo)
+        float totalDisp = 0.0;
+        for (int i = 0; i < 4; i++) {
+          float age = uHitAges[i];
+          if (age > 0.0 && age < 1.0) {
+            float kind = uHitKinds[i];
+            float ang = acos(clamp(dot(hitSample, uHitDirs[i]), -1.0, 1.0));
+            if (kind > 0.5 && kind < 1.5) {
+              // Missile: heavy concussive inward dent + rolling shock-crest
+              float env = 1.0 - age;
+              float dent = -0.145 * exp(-ang * 3.1) * sin(clamp(age * 1.4, 0.0, 1.0) * 3.14159265) * env;
+              float crest = 0.068 * exp(-sq((ang - age * 1.45) * 5.2)) * env;
+              totalDisp += dent + crest;
+            } else if (kind > 2.5) {
+              // Torpedo: crisp thermal punch dimple + shock ripple
+              float env = 1.0 - age;
+              float dent = -0.095 * exp(-ang * 4.2) * env * env;
+              float crest = 0.048 * exp(-sq((ang - age * 1.05) * 6.5)) * env;
+              totalDisp += dent + crest;
+            }
+          }
+        }
+
+        pos += normalize(normal) * totalDisp;
+        vBuckle = clamp(abs(totalDisp) * 9.0, 0.0, 1.0);
         vUnitPos = position;
-        vLocalNormal = normalize(normal);
-        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vScaledPos = pos * uShieldScale;
+        vEllipsoidNormal = normalize(position / uShieldScale);
+
+        vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
         vViewNormal = normalize(normalMatrix * normal);
         vViewDir = normalize(-mvPos.xyz);
         gl_Position = projectionMatrix * mvPos;
@@ -440,61 +533,268 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
     `,
     fragmentShader: /* glsl */ `
       varying vec3 vUnitPos;
-      varying vec3 vLocalNormal;
+      varying vec3 vScaledPos;
+      varying vec3 vEllipsoidNormal;
       varying vec3 vViewNormal;
       varying vec3 vViewDir;
+      varying float vBuckle;
+
       uniform float uTime;
       uniform float uFlash;
       uniform float uRecharge;
+      uniform float uHealth;
+      uniform vec3 uHitDirs[4];
+      uniform float uHitAges[4];
+      uniform float uHitKinds[4];
 
-      float hexEdge(vec2 p) {
+      float sq(float x) { return x * x; }
+
+      // Exact hex grid returning vec3(edgeDist 0..0.5, stableCellHash 0..1, radialCenterDist)
+      vec3 hexCell(vec2 p) {
         vec2 r = vec2(1.0, 1.7320508);
         vec2 h = r * 0.5;
         vec2 a = mod(p, r) - h;
         vec2 b = mod(p - h, r) - h;
         vec2 gv = dot(a, a) < dot(b, b) ? a : b;
+        vec2 id = p - gv;
         vec2 q = abs(gv);
-        float d = max(dot(q, normalize(vec2(1.0, 1.7320508))), q.x);
-        return smoothstep(0.41, 0.495, d);
+        float d = max(dot(q, vec2(0.5, 0.8660254)), q.x);
+        vec2 key = floor(id * vec2(2.0, 1.1547005) + 0.5);
+        float hash = fract(sin(dot(key, vec2(127.1, 311.7))) * 43758.5453);
+        return vec3(d, hash, length(gv));
       }
 
-      float triplanarHex(vec3 p, vec3 n, float scale) {
-        vec3 w = pow(abs(n), vec3(4.0));
+      // Uniform ship-space triplanar hex projection (eliminates polar pinching & ellipsoid stretch)
+      vec3 triplanarHex(vec3 p, vec3 n, float scale) {
+        vec3 w = pow(max(abs(n), vec3(0.0001)), vec3(5.0));
         w /= max(w.x + w.y + w.z, 0.0001);
-        float hx = hexEdge(p.yz * scale);
-        float hy = hexEdge(p.xz * scale);
-        float hz = hexEdge(p.xy * scale);
+        vec3 hx = hexCell(p.yz * scale);
+        vec3 hy = hexCell(p.xz * scale);
+        vec3 hz = hexCell(p.xy * scale);
         return hx * w.x + hy * w.y + hz * w.z;
       }
 
-      void main() {
-        if (uFlash <= 0.002 && uRecharge <= 0.002) {
-          gl_FragColor = vec4(0.0);
-          discard;
-        }
+      // Flowing 3D auroral plasma filaments streaming gracefully nose (-Z) to tail (+Z)
+      float auroraFlow(vec3 p, float t) {
+        vec3 q = p * vec3(0.46, 0.88, 0.36);
+        q.z -= t * 1.1;
+        float f1 = sin(q.z * 2.15 + sin(q.x * 1.85 + t * 0.72) * 1.3 + cos(q.y * 2.2 - t * 0.55));
+        float f2 = sin(q.x * 2.95 - q.z * 1.65 + t * 1.25 + cos(q.y * 3.1 + q.z * 1.2));
+        float f3 = cos((q.x - q.y) * 2.4 + q.z * 2.75 - t * 1.65);
+        float ribbon = 1.0 - abs(f1 * 0.62 + f2 * 0.38);
+        return pow(clamp(ribbon, 0.0001, 1.0), 3.1) * (0.62 + 0.38 * (0.5 + 0.5 * f3));
+      }
 
+      // High-contrast electric fissure / lightning vein ridge noise
+      float lightningVein(vec3 p, float t) {
+        vec3 q = p * 1.35;
+        float v1 = sin(q.x * 4.3 + cos(q.z * 3.7 - t * 11.0) * 1.8 + sin(q.y * 5.1 + t * 8.5));
+        float v2 = cos(q.z * 5.2 - sin(q.x * 4.8 + t * 9.5) * 1.6 + q.y * 3.9);
+        float ridge1 = pow(clamp(1.0 - abs(v1), 0.0001, 1.0), 7.0);
+        float ridge2 = pow(clamp(1.0 - abs(v2), 0.0001, 1.0), 8.0);
+        return clamp(ridge1 + ridge2 * 0.85, 0.0, 1.0);
+      }
+
+      void main() {
         vec3 N = normalize(vViewNormal);
         vec3 V = normalize(vViewDir);
-        float fresnel = pow(1.0 - clamp(abs(dot(N, V)), 0.0, 1.0), 2.2);
+        float ndotv = clamp(abs(dot(N, V)), 0.0, 1.0);
+        float oneMinusNdotV = max(1.0 - ndotv, 0.0001);
+        float rim = pow(oneMinusNdotV, 2.8);
+        float extremeRim = pow(oneMinusNdotV, 5.0);
+        float softRim = pow(oneMinusNdotV, 1.6);
 
-        float hex = triplanarHex(vUnitPos, vLocalNormal, 11.5);
+        vec3 ellN = normalize(vEllipsoidNormal);
+        vec3 fineHex = triplanarHex(vScaledPos, ellN, 2.35);
+        vec3 macroHex = triplanarHex(vScaledPos, ellN, 0.66);
 
-        float rippleWave = 0.5 + 0.5 * sin(length(vUnitPos.xy) * 10.0 - vUnitPos.z * 7.5 - uTime * 20.0);
-        float rippleBand = pow(rippleWave, 2.2);
-        float flashEnergy = uFlash * (0.28 + 0.72 * rippleBand) * (0.35 + hex * 1.25 + fresnel * 1.15);
+        float fineBorder = smoothstep(0.415, 0.492, fineHex.x);
+        float fineHairline = smoothstep(0.466, 0.498, fineHex.x);
+        float fineHash = fineHex.y;
+        float macroBorder = smoothstep(0.448, 0.496, macroHex.x);
+        float macroHash = macroHex.y;
 
-        float scan = 0.5 + 0.5 * sin(vUnitPos.z * 5.2 + uTime * 4.8);
-        float pulse = 0.55 + 0.45 * sin(uTime * 3.4);
-        float rechargeEnergy = uRecharge * (0.14 + 0.24 * scan) * pulse * (0.22 + hex * 0.95 + fresnel * 0.85);
+        // Per-cell iridescent crystal facet glint reacting to ship banking & view angle
+        float cellFacet = (0.5 + 0.5 * sin(uTime * 1.55 + fineHash * 6.28318 + ndotv * 4.8)) * (1.0 - fineBorder);
+        float plateSheen = (0.5 + 0.5 * cos(uTime * 0.95 + macroHash * 6.28318 - vUnitPos.z * 3.2)) * (1.0 - macroBorder);
 
-        float alpha = clamp(flashEnergy + rechargeEnergy, 0.0, 0.92);
-        if (alpha <= 0.003) discard;
+        // Animated auroral plasma currents streaming nose-to-tail
+        float aurora = auroraFlow(vScaledPos, uTime);
 
-        vec3 deepCyan = vec3(0.08, 0.68, 1.0);
-        vec3 hotCyan = vec3(0.68, 0.98, 1.0);
-        vec3 col = mix(deepCyan, hotCyan, clamp(hex * 0.65 + fresnel * 0.45 + uFlash * 0.4, 0.0, 1.0));
+        // Chromatic prism palette: sapphire -> electric cyan -> ice-white -> Culture-Mind grazing violet
+        vec3 deepSapphire = vec3(0.05, 0.34, 0.98);
+        vec3 electricCyan = vec3(0.14, 0.86, 1.0);
+        vec3 iceWhite = vec3(0.86, 0.98, 1.0);
+        vec3 prismViolet = vec3(0.52, 0.28, 1.0);
 
-        gl_FragColor = vec4(col * (1.0 + uFlash * 0.85), alpha);
+        vec3 prismColor = mix(deepSapphire, electricCyan, clamp(0.35 + aurora * 0.65 + fineBorder * 0.45, 0.0, 1.0));
+        prismColor = mix(prismColor, iceWhite, clamp(fineHairline * 0.55 + extremeRim * 0.45, 0.0, 1.0));
+        prismColor = mix(prismColor, prismViolet, extremeRim * (0.34 + 0.28 * sin(vScaledPos.z * 0.65 - uTime * 1.4 + macroHash * 6.28)));
+
+        // =====================================================================
+        // 1. LIVING BASE SHIELD (ALWAYS SUBTLY ALIVE WHILE uHealth > 0.01)
+        // =====================================================================
+        float aliveMask = smoothstep(0.005, 0.04, uHealth);
+        float strain = smoothstep(0.45, 0.04, uHealth) * aliveMask;
+
+        // Periodic serene harmonic pulse sweeping nose (-Z) to tail (+Z) every ~4.0s
+        float sweepPhase = fract(uTime * 0.25);
+        float sweepZ = mix(-1.45, 1.45, sweepPhase);
+        float harmonicSweep = exp(-sq((vUnitPos.z - sweepZ) * 4.8)) * smoothstep(0.0, 0.12, sweepPhase) * smoothstep(1.0, 0.82, sweepPhase);
+
+        // Soft outer feathering prevents a harsh plastic bubble outline while keeping the energy membrane alive
+        float edgeFeather = smoothstep(0.0, 0.22, ndotv);
+        float centerGossamer = 0.015 * (0.35 + fineBorder * 0.85 + aurora * 0.95 + cellFacet * 0.35);
+        float rimShell = rim * edgeFeather * (0.12 + fineBorder * 0.32 + macroBorder * 0.18 + aurora * 0.28 + plateSheen * 0.10);
+        float sweepBoost = harmonicSweep * edgeFeather * (0.045 + rim * 0.34 + fineBorder * 0.30 + aurora * 0.20);
+
+        // Strained/low-health flicker & erratic amber-cyan energy fissures
+        vec3 strainCol = vec3(0.0);
+        float strainDropout = 1.0;
+        if (strain > 0.005) {
+          float tensePulse = 0.68 + 0.32 * sin(uTime * (8.5 + strain * 10.0) + vUnitPos.z * 4.5);
+          float crackle = lightningVein(vScaledPos * 0.85, uTime * (1.2 + strain * 1.1));
+          float cellFlicker = fract(fineHash * 9.7 + floor(uTime * 13.0) * 0.41);
+          float fracturedCell = step(0.80 - strain * 0.28, cellFlicker) * (0.25 + 0.75 * fineBorder);
+          float deadCell = step(0.86 - strain * 0.24, fract(fineHash * 15.3 + floor(uTime * 9.0) * 0.29));
+          strainDropout = mix(1.0, 0.22, deadCell * strain);
+
+          vec3 amberFissure = mix(vec3(1.0, 0.48, 0.08), vec3(1.0, 0.90, 0.48), crackle);
+          vec3 stressCyan = vec3(0.35, 0.92, 1.0);
+          float fissureMask = crackle * (0.35 + rim * 0.95 + fineBorder * 0.85) * strain * tensePulse;
+          strainCol += amberFissure * fissureMask * 1.55;
+          strainCol += mix(amberFissure, stressCyan, cellFlicker) * fracturedCell * strain * (0.35 + rim * 0.9) * 1.35;
+          prismColor = mix(prismColor, vec3(0.95, 0.52, 0.22), strain * 0.32 * (0.5 + 0.5 * sin(uTime * 14.0)));
+        }
+
+        vec3 totalHdr = prismColor * (centerGossamer + rimShell + sweepBoost) * aliveMask * strainDropout;
+        totalHdr += strainCol;
+
+        // =====================================================================
+        // 2. DRAMATIC RECHARGE RESTORATION WAVE (NOSE-TO-TAIL EMERALD-CYAN)
+        // =====================================================================
+        if (uRecharge > 0.005) {
+          float recPhase = fract(uTime * 0.92);
+          float recZ = mix(-1.25, 1.25, recPhase);
+          // Per-cell stagger makes individual hex rows snap online sequentially!
+          float cellZ = vUnitPos.z + (fineHash - 0.5) * 0.14;
+          float waveFront = exp(-sq((cellZ - recZ) * 6.8));
+          float wake = smoothstep(recZ + 0.12, recZ - 0.65, cellZ) * smoothstep(recZ - 0.95, recZ - 0.18, cellZ);
+          float cellIgnite = smoothstep(0.18, 0.85, fineHash) * wake * (0.28 + 0.72 * fineBorder);
+
+          vec3 emerald = vec3(0.12, 1.0, 0.74);
+          vec3 brightCyan = vec3(0.68, 1.0, 1.0);
+          vec3 recCol = mix(emerald, brightCyan, clamp(fineBorder * 0.65 + waveFront * 0.55, 0.0, 1.0));
+
+          float frontIntensity = waveFront * (0.42 + fineBorder * 1.45 + rim * 0.85);
+          float wakeIntensity = (wake * (0.12 + fineBorder * 0.52 + rim * 0.38) + cellIgnite * 0.55);
+          totalHdr += recCol * (frontIntensity * 1.45 + wakeIntensity * 0.85) * uRecharge;
+        }
+
+        // =====================================================================
+        // 3. 4-SLOT SIMULTANEOUS LOCALIZED WEAPON-TYPED IMPACTS
+        // =====================================================================
+        vec3 hitSample = normalize(vScaledPos);
+        float empAmbientAtten = 1.0;
+
+        for (int i = 0; i < 4; i++) {
+          float age = uHitAges[i];
+          if (age > 0.0 && age < 1.0) {
+            float kind = uHitKinds[i];
+            vec3 hDir = uHitDirs[i];
+            float ang = acos(clamp(dot(hitSample, hDir), -1.0, 1.0));
+            float fade = 1.0 - smoothstep(0.52, 1.0, age);
+
+            if (kind < 0.5) {
+              // --- LASER (0.0): Tight surgical pinpoint hex ignition + crisp thin HDR cyan-white ring ---
+              float radius = age * 0.58;
+              float ring = exp(-sq((ang - radius) * 18.0)) * (1.0 - age);
+              float pinpoint = exp(-ang * 9.5) * (1.0 - smoothstep(0.0, 0.55, age));
+              float struckCells = (0.35 + 1.15 * fineBorder + 0.55 * fineHairline + 0.35 * fineHash) * (pinpoint * 1.5 + ring * 1.35);
+
+              vec3 laserCore = mix(vec3(0.24, 0.92, 1.0), vec3(0.95, 1.0, 1.0), clamp(pinpoint + fineHairline * 0.7, 0.0, 1.0));
+              totalHdr += laserCore * struckCells * 2.25;
+            } else if (kind < 1.5) {
+              // --- MISSILE (1.0): Massive concussive shock-dome + molten white-gold/amber honeycomb strain ---
+              float radius = age * 1.45;
+              float ring1 = exp(-sq((ang - radius) * 6.5)) * fade;
+              float ring2 = exp(-sq((ang - max(0.0, radius - 0.36)) * 9.5)) * fade * 0.62;
+              float dome = smoothstep(radius + 0.14, max(0.0, radius - 0.42), ang) * exp(-ang * 1.35) * fade;
+              float cellBurst = (0.32 + 1.25 * fineBorder + 0.45 * macroBorder + 0.45 * smoothstep(0.25, 0.9, fineHash));
+
+              vec3 moltenAmber = vec3(1.0, 0.46, 0.08);
+              vec3 hotGold = vec3(1.0, 0.88, 0.46);
+              vec3 whiteHot = vec3(1.0, 0.98, 0.90);
+              vec3 missileCol = mix(moltenAmber, hotGold, clamp(ring1 * 0.7 + fineBorder * 0.5 + vBuckle * 0.5, 0.0, 1.0));
+              missileCol = mix(missileCol, whiteHot, clamp(ring1 * fineBorder + dome * 0.45, 0.0, 1.0));
+
+              totalHdr += missileCol * ((ring1 * 1.65 + ring2 * 0.95 + dome * 0.75) * cellBurst + vBuckle * 0.45) * 1.95;
+            } else if (kind < 2.5) {
+              // --- EMP (2.0): Jagged electric-violet/hyper-cyan lightning spiderweb + hex static dropouts ---
+              float radius = age * 1.85;
+              float zone = smoothstep(radius + 0.22, max(0.0, radius - 0.35), ang) * fade;
+              float surgeFront = exp(-sq((ang - radius) * 8.0)) * fade;
+
+              // Branching jagged spiderweb arcs radiating from exact hit point
+              vec3 rel = hitSample - hDir;
+              float spokeA = sin(ang * 20.0 + rel.x * 21.0 - rel.y * 17.0 - uTime * 36.0);
+              float spokeB = cos(rel.y * 25.0 + rel.z * 23.0 - ang * 14.0 + uTime * 31.0);
+              float branch = pow(clamp(1.0 - abs(spokeA * 0.55 + spokeB * 0.45), 0.0001, 1.0), 6.5);
+              float microArc = lightningVein(vScaledPos * 1.2 + hDir * 3.0, uTime * 2.2);
+              float spiderweb = clamp(branch * 1.25 + microArc * 0.85, 0.0, 1.4) * (zone + surgeFront);
+
+              // Flickering hexagonal cell dropouts / static glitch
+              float glitch = fract(fineHash * 17.3 + floor(uTime * 26.0) * 0.37);
+              float dropout = step(0.58, glitch) * zone;
+              empAmbientAtten *= mix(1.0, 0.14, dropout);
+              float shortedHex = step(0.76, glitch) * zone * (0.35 + fineBorder * 1.15);
+
+              vec3 empViolet = vec3(0.68, 0.20, 1.0);
+              vec3 hyperCyan = vec3(0.18, 0.96, 1.0);
+              vec3 arcWhite = vec3(0.94, 0.86, 1.0);
+              vec3 empCol = mix(empViolet, hyperCyan, clamp(microArc + 0.45 * sin(uTime * 28.0 + fineHash * 6.28), 0.0, 1.0));
+              empCol = mix(empCol, arcWhite, clamp(spiderweb * 0.65, 0.0, 1.0));
+
+              totalHdr += empCol * (spiderweb * 1.85 + surgeFront * (0.4 + fineBorder * 1.1) + shortedHex * 1.15) * 1.65;
+            } else {
+              // --- TORPEDO (3.0): Intense plasma-magenta / crimson thermal splash + swirling chromatic aberration halo ---
+              float radius = age * 1.08;
+              float swirl = 0.5 + 0.5 * sin(ang * 12.0 - uTime * 17.0 + (vScaledPos.x + vScaledPos.y) * 2.2 + vScaledPos.z * 1.8);
+              float splash = exp(-ang * 2.35) * fade * (0.55 + 0.45 * swirl);
+
+              // Chromatic RGB split concentric aberration rings
+              float ringR = exp(-sq((ang - (radius + 0.065)) * 10.5)) * fade;
+              float ringG = exp(-sq((ang - radius) * 11.5)) * fade;
+              float ringB = exp(-sq((ang - max(0.0, radius - 0.065)) * 10.5)) * fade;
+              vec3 chromaRing = vec3(ringR * 1.35 + ringG * 0.65, ringG * 0.48 + ringB * 0.25, ringB * 1.35 + ringG * 0.72);
+
+              vec3 plasmaMagenta = vec3(1.0, 0.14, 0.58);
+              vec3 hotCrimson = vec3(1.0, 0.28, 0.18);
+              vec3 torpWhite = vec3(1.0, 0.86, 0.96);
+              vec3 splashCol = mix(plasmaMagenta, hotCrimson, swirl * 0.65);
+              splashCol = mix(splashCol, torpWhite, clamp(splash * fineBorder * 1.15, 0.0, 1.0));
+
+              float hexMod = 0.35 + fineBorder * 1.2 + macroBorder * 0.45;
+              totalHdr += (splashCol * splash * hexMod * 2.15 + chromaRing * (0.55 + fineBorder * 1.35) * 2.35);
+            }
+          }
+        }
+
+        // Apply EMP cell dropouts to ambient base while letting EMP arcs blaze above
+        totalHdr *= mix(1.0, empAmbientAtten, 0.55);
+
+        // General impact flash resonance across the entire conformal shell (ties into state.shieldFlash)
+        if (uFlash > 0.005) {
+          float cascade = 0.55 + 0.45 * sin(vScaledPos.z * 1.45 - uTime * 22.0 + length(vScaledPos.xy) * 1.1);
+          float flashTerm = uFlash * cascade * (0.18 + fineBorder * 0.95 + softRim * 0.75);
+          totalHdr += mix(electricCyan, iceWhite, clamp(fineBorder * 0.65 + uFlash * 0.45, 0.0, 1.0)) * flashTerm * 1.15;
+        }
+
+        float lum = max(totalHdr.r, max(totalHdr.g, totalHdr.b));
+        if (lum < 0.003) discard;
+
+        // Output linear HDR directly (AdditiveBlending SRC_ALPHA=1 adds exact HDR radiance to bloom buffer)
+        gl_FragColor = vec4(totalHdr, 1.0);
       }
     `,
   });
@@ -1139,7 +1439,7 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   // =========================================================================
   // 7. FOUR ARTICULATED SPLIT-DELTA S-FOIL WINGS + INBOARD WEAPON/HYDRAULIC BAYS
   // =========================================================================
-  const flashTex = createMuzzleFlashTexture();
+  const flashTex = createMuzzleStarTexture();
 
   interface WingUnit {
     pivot: THREE.Group;
@@ -1397,19 +1697,21 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     muzzleMarker.position.set(side * 5.28, 0, -2.46);
     pivot.add(muzzleMarker);
 
-    // Additive muzzle flash sprite
+    // Additive HDR ILM anamorphic muzzle star sprite
     const flashMat = new THREE.SpriteMaterial({
       map: flashTex,
-      color: 0x8ef5ff,
+      color: new THREE.Color(1.5, 2.55, 3.2),
       transparent: true,
       opacity: 0,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
+      toneMapped: false,
     });
     const flashSprite = new THREE.Sprite(flashMat);
     flashSprite.position.copy(muzzleMarker.position);
     flashSprite.scale.set(0.01, 0.01, 1);
     flashSprite.visible = false;
+    flashSprite.renderOrder = 7;
     pivot.add(flashSprite);
 
     wings.push({
@@ -1552,15 +1854,20 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   engineLight.position.set(0, 0, 6.4);
   group.add(engineLight);
 
+  // Pooled shared cyan muzzle flash PointLight casting subtle plasma glint onto firing wingtips
+  const muzzleLight = new THREE.PointLight(0x4be8ff, 0, 11, 2);
+  muzzleLight.position.set(0, 0, -1.0);
+  group.add(muzzleLight);
+
   // =========================================================================
-  // 9. HALO-STYLE HEXAGONAL ENERGY SHIELD SHELL
+  // 9. LIVING CONFORMAL MULTI-LAYERED HEXAGONAL ENERGY SHIELD SHELL
   // =========================================================================
-  const shieldGeo = new THREE.SphereGeometry(1, 36, 24);
+  const shieldGeo = new THREE.SphereGeometry(1, 48, 32);
   const shieldMat = createHexShieldMaterial();
   const shieldMesh = new THREE.Mesh(shieldGeo, shieldMat);
-  shieldMesh.scale.set(7.35, 2.55, 6.95);
+  shieldMesh.scale.set(7.85, 2.52, 7.15);
   shieldMesh.position.set(0, 0.04, 0.05);
-  shieldMesh.visible = false;
+  shieldMesh.visible = true;
   shieldMesh.renderOrder = 6;
   shieldMesh.name = 'Energy_Shield';
   group.add(shieldMesh);
@@ -1577,6 +1884,51 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   let smoothThrottle = 0.7;
   let smoothBoost = 0.0;
   let rechargeAlpha = 0.0;
+  let muzzleLightTimer = 0.0;
+
+  // 4-slot simultaneous localized weapon-typed impact ring buffer
+  const SHIELD_HIT_SLOTS = 4;
+  const hitDurations = [0.42, 0.42, 0.42, 0.42];
+  let hitCursor = 0;
+  let lastFlashVal = 0.0;
+  const invQuat = new THREE.Quaternion();
+  const tmpHitDir = new THREE.Vector3();
+
+  function resolveHitKind(kind: ShieldHitKind): { code: number; duration: number } {
+    switch (kind) {
+      case 'missile':
+        return { code: 1.0, duration: 0.85 };
+      case 'emp':
+        return { code: 2.0, duration: 0.95 };
+      case 'torpedo':
+        return { code: 3.0, duration: 0.65 };
+      case 'laser':
+      default:
+        return { code: 0.0, duration: 0.42 };
+    }
+  }
+
+  function triggerShieldHit(worldImpactDir?: THREE.Vector3, kind: ShieldHitKind = 'laser'): void {
+    if (worldImpactDir && worldImpactDir.lengthSq() > 1e-6) {
+      invQuat.copy(group.quaternion).invert();
+      tmpHitDir.copy(worldImpactDir).normalize().applyQuaternion(invQuat).normalize();
+    } else {
+      const ang = (Math.random() - 0.5) * 1.9;
+      tmpHitDir.set(Math.sin(ang), 0.12 + (Math.random() - 0.5) * 0.48, -Math.cos(ang)).normalize();
+    }
+
+    const cfg = resolveHitKind(kind);
+    const dirs = shieldMat.uniforms.uHitDirs.value as THREE.Vector3[];
+    const ages = shieldMat.uniforms.uHitAges.value as number[];
+    const kinds = shieldMat.uniforms.uHitKinds.value as number[];
+
+    dirs[hitCursor].copy(tmpHitDir);
+    ages[hitCursor] = 0.001;
+    kinds[hitCursor] = cfg.code;
+    hitDurations[hitCursor] = cfg.duration;
+    hitCursor = (hitCursor + 1) % SHIELD_HIT_SLOTS;
+    shieldMesh.visible = true;
+  }
 
   function update(dt: number, state: PlayerState, time: number): void {
     const safeDt = Math.min(Math.max(dt, 0), 0.1);
@@ -1595,13 +1947,13 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
       w.pivot.rotation.z = w.side * w.vert * currentDihedral;
 
       if (w.flashTimer > 0) {
-        w.flashTimer = Math.max(0, w.flashTimer - safeDt * 13.5);
+        w.flashTimer = Math.max(0, w.flashTimer - safeDt * 12.5);
         const f = w.flashTimer;
         if (f > 0.002) {
           w.flashSprite.visible = true;
-          const s = 0.55 + f * 1.25;
-          w.flashSprite.scale.set(s, s, 1);
-          w.flashSprite.material.opacity = Math.min(1, f * 1.4);
+          const s = 0.62 + f * 1.48;
+          w.flashSprite.scale.set(s * 1.55, s * 0.98, 1);
+          w.flashSprite.material.opacity = Math.min(1, f * 1.38);
           w.barrelMesh.position.z = 0.42 + f * 0.24;
         } else {
           w.flashSprite.visible = false;
@@ -1609,6 +1961,11 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
           w.barrelMesh.position.z = 0.42;
         }
       }
+    }
+
+    if (muzzleLightTimer > 0) {
+      muzzleLightTimer = Math.max(0, muzzleLightTimer - safeDt * 11.5);
+      muzzleLight.intensity = muzzleLightTimer * muzzleLightTimer * 5.8;
     }
 
     // 2. Translucent Mach shock-diamond plumes & controlled jewel-like cyan turbine cores
@@ -1646,15 +2003,39 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     amberGlowMat.emissiveIntensity = 1.05 + 0.14 * Math.sin(time * 3.2);
     statusCyanMat.emissiveIntensity = 1.15 + 0.3 * Math.sin(time * 5.0);
 
-    // 5. Halo-style hexagonal energy shield shell (invisible unless hit or recharging)
+    // 5. Living conformal hexagonal energy shield shell (always alive while shield > 0, offline when broken)
     const targetRecharge = state.shieldRecharging ? 1.0 : 0.0;
     rechargeAlpha += (targetRecharge - rechargeAlpha) * (1 - Math.exp(-5.5 * safeDt));
     const flashVal = THREE.MathUtils.clamp(state.shieldFlash, 0, 1);
+    const healthRatio = state.maxShield > 0 ? THREE.MathUtils.clamp(state.shield / state.maxShield, 0, 1) : 0;
 
-    shieldMat.uniforms.uTime.value = time;
-    shieldMat.uniforms.uFlash.value = flashVal;
-    shieldMat.uniforms.uRecharge.value = rechargeAlpha;
-    shieldMesh.visible = flashVal > 0.004 || rechargeAlpha > 0.004;
+    const ages = shieldMat.uniforms.uHitAges.value as number[];
+    let hasFreshHit = false;
+    for (let i = 0; i < SHIELD_HIT_SLOTS; i++) {
+      if (ages[i] < 0.08) hasFreshHit = true;
+    }
+    if (flashVal > lastFlashVal + 0.22 && !hasFreshHit) {
+      triggerShieldHit(undefined, 'laser');
+    }
+    lastFlashVal = flashVal;
+
+    let anyHitActive = false;
+    for (let i = 0; i < SHIELD_HIT_SLOTS; i++) {
+      if (ages[i] < 1.0) {
+        ages[i] = Math.min(1.0, ages[i] + safeDt / hitDurations[i]);
+        if (ages[i] < 1.0) anyHitActive = true;
+      }
+    }
+
+    const shieldVisible =
+      healthRatio > 0.005 || flashVal > 0.005 || rechargeAlpha > 0.005 || anyHitActive;
+    shieldMesh.visible = shieldVisible;
+    if (shieldVisible) {
+      shieldMat.uniforms.uTime.value = time;
+      shieldMat.uniforms.uFlash.value = flashVal;
+      shieldMat.uniforms.uRecharge.value = rechargeAlpha;
+      shieldMat.uniforms.uHealth.value = healthRatio;
+    }
   }
 
   function getMuzzleWorldPositions(): THREE.Vector3[] {
@@ -1678,10 +2059,22 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     const w = wings[idx];
     w.flashTimer = 1.0;
     w.flashSprite.visible = true;
-    w.flashSprite.material.rotation = Math.random() * Math.PI * 2;
+    // Subtle organic jitter keeps the horizontal ILM anamorphic flare authentically aligned
+    w.flashSprite.material.rotation = (Math.random() - 0.5) * 0.30;
     w.flashSprite.material.opacity = 1.0;
-    w.flashSprite.scale.set(1.8, 1.8, 1);
+    w.flashSprite.scale.set(3.25, 2.05, 1);
     w.barrelMesh.position.z = 0.66;
+
+    // Position pooled cyan PointLight right beside the firing wingtip cannon muzzle
+    const rotZ = w.pivot.rotation.z;
+    const mx = w.muzzleMarker.position.x;
+    muzzleLight.position.set(
+      w.pivot.position.x + mx * Math.cos(rotZ),
+      w.pivot.position.y + mx * Math.sin(rotZ),
+      w.pivot.position.z + w.muzzleMarker.position.z + 0.75,
+    );
+    muzzleLightTimer = 1.0;
+    muzzleLight.intensity = 5.8;
   }
 
   // Initialize wing stance cleanly at combat X-stance on creation
@@ -1695,5 +2088,6 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     getMuzzleWorldPositions,
     getOrdnanceWorldPosition,
     triggerMuzzleFlash,
+    triggerShieldHit,
   };
 }
