@@ -3,7 +3,7 @@ import * as THREE from 'three';
 export type FlightPresetId = 'starfox' | 'rogue' | 'ace' | 'heavy';
 export type SpecialWeaponType = 'limpet' | 'emp' | 'bomb';
 export type ArenaBiome = 'orbital' | 'planetary';
-export type GameMode = 'mission1' | 'sandbox';
+export type GameMode = 'duel' | 'mission1' | 'sandbox';
 export type MissionPhase = 'title' | 'active' | 'victory' | 'defeat';
 export type ManeuverType = 'none' | 'loop' | 'roll_left' | 'roll_right';
 export type GraphicsQuality = 'high' | 'ultra' | 'performance';
@@ -14,6 +14,7 @@ export interface MechanicsToggles {
   perfectDeflect: boolean;
   gridTime: boolean;
   driftFlip: boolean;
+  fpsSpecials: boolean;
 }
 
 export interface FlightTuning {
@@ -162,6 +163,12 @@ export interface PickupSnapshot {
   id: string;
   position: THREE.Vector3;
   type: 'repair';
+}
+
+export interface MissileSnapshot {
+  id: string;
+  position: THREE.Vector3;
+  targetId: string | null;
 }
 
 export interface MissionState {

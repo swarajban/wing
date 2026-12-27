@@ -79,10 +79,11 @@ interface EmpBeamEffect {
 }
 
 const MAX_FLASHES = 24;
-const MAX_FIREBALLS = 40;
+const MAX_FIREBALLS = 48;
 const MAX_SHOCKWAVES = 24;
 const MAX_TRAILS = 150;
-const MAX_SPARKS = 280;
+const MAX_SMOKE_TRAILS = 240;
+const MAX_SPARKS = 360;
 const MAX_DEFLECT_RINGS = 8;
 const MAX_EMP_BEAMS = 6;
 const EMP_ARC_SEGMENTS = 14;
@@ -96,11 +97,13 @@ export class VFXSystem {
   private readonly beamOuterGeo = new THREE.CylinderGeometry(0.62, 0.62, 1, 8, 1, true);
   private readonly sparkGeo = new THREE.BoxGeometry(1, 1, 1);
   private readonly puffTexture: THREE.Texture;
+  private readonly smokeTexture: THREE.Texture;
 
   private readonly flashes: FlashParticle[] = [];
   private readonly fireballs: FireballParticle[] = [];
   private readonly shockwaves: ShockwaveParticle[] = [];
   private readonly trails: TrailSprite[] = [];
+  private readonly smokeTrails: TrailSprite[] = [];
   private readonly deflectRings: DeflectRingParticle[] = [];
   private readonly empBeams: EmpBeamEffect[] = [];
 
@@ -108,6 +111,7 @@ export class VFXSystem {
   private readonly sparks: SparkInstance[] = [];
   private sparkCursor = 0;
   private trailCursor = 0;
+  private smokeTrailCursor = 0;
 
   // Scratch math objects to avoid per-frame allocations
   private readonly tmpPos = new THREE.Vector3();
@@ -125,6 +129,7 @@ export class VFXSystem {
     scene.add(this.root);
 
     this.puffTexture = this.createRadialGlowTexture();
+    this.smokeTexture = this.createSmokePuffTexture();
 
     // Pool flash spheres
     for (let i = 0; i < MAX_FLASHES; i++) {
@@ -199,11 +204,11 @@ export class VFXSystem {
       });
     }
 
-    // Pool missile trail sprites
+    // Pool additive glow trail sprites (explosions & rocket engine cores)
     for (let i = 0; i < MAX_TRAILS; i++) {
       const material = new THREE.SpriteMaterial({
         map: this.puffTexture,
-        color: 0x8beeff,
+        color: 0xffb35c,
         transparent: true,
         opacity: 0,
         blending: THREE.AdditiveBlending,
@@ -222,6 +227,33 @@ export class VFXSystem {
         startScale: 2,
         endScale: 6,
         baseOpacity: 0.65,
+        velocity: new THREE.Vector3(),
+      });
+    }
+
+    // Pool high-contrast billowing smoke trail sprites (pops against both space & sunlit ocean!)
+    for (let i = 0; i < MAX_SMOKE_TRAILS; i++) {
+      const material = new THREE.SpriteMaterial({
+        map: this.smokeTexture,
+        color: 0xfff0d8,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.NormalBlending,
+        depthWrite: false,
+      });
+      const sprite = new THREE.Sprite(material);
+      sprite.visible = false;
+      sprite.frustumCulled = false;
+      this.root.add(sprite);
+      this.smokeTrails.push({
+        sprite,
+        material,
+        active: false,
+        age: 0,
+        lifetime: 0.95,
+        startScale: 2.2,
+        endScale: 7.5,
+        baseOpacity: 0.85,
         velocity: new THREE.Vector3(),
       });
     }
@@ -459,23 +491,37 @@ export class VFXSystem {
     }
   }
 
-  public spawnMissileTrail(pos: THREE.Vector3, color = 0x7ce8ff): void {
-    // Subtle random jitter for fluffy continuous exhaust ribbon
+  public spawnMissileTrail(pos: THREE.Vector3, color = 0xfff0d6): void {
+    // Rich billowing smoke cloud (pops vividly against BOTH deep space & bright sunlit ocean!)
     this.tmpPos.set(
-      pos.x + (Math.random() - 0.5) * 0.5,
-      pos.y + (Math.random() - 0.5) * 0.5,
-      pos.z + (Math.random() - 0.5) * 0.5,
+      pos.x + (Math.random() - 0.5) * 0.7,
+      pos.y + (Math.random() - 0.5) * 0.7,
+      pos.z + (Math.random() - 0.5) * 0.7,
     );
-    this.activateTrail(
+    this.activateSmokeTrail(
       this.tmpPos,
       color,
-      1.55 + Math.random() * 0.65,
-      5.4 + Math.random() * 1.8,
-      0.42 + Math.random() * 0.18,
-      0.62,
-      (Math.random() - 0.5) * 3,
-      (Math.random() - 0.5) * 3,
-      (Math.random() - 0.5) * 3,
+      2.2 + Math.random() * 0.55,
+      7.5 + Math.random() * 1.4,
+      0.88 + Math.random() * 0.16,
+      0.86,
+      (Math.random() - 0.5) * 4.5,
+      (Math.random() - 0.5) * 4.5,
+      (Math.random() - 0.5) * 4.5,
+    );
+
+    // Hot luminous rocket-core glow puff right along the exhaust spine
+    const coreColor = color === 0xfff0d6 || color === 0xffe6b8 ? 0xff8c24 : color;
+    this.activateTrail(
+      pos,
+      coreColor,
+      2.05 + Math.random() * 0.4,
+      4.8 + Math.random() * 1.1,
+      0.26 + Math.random() * 0.08,
+      0.78,
+      (Math.random() - 0.5) * 2.5,
+      (Math.random() - 0.5) * 2.5,
+      (Math.random() - 0.5) * 2.5,
     );
   }
 
@@ -686,7 +732,7 @@ export class VFXSystem {
       this.jitterEmpArc(b, fade);
     }
 
-    // Update missile trail sprites
+    // Update additive glow trail sprites
     for (let i = 0; i < this.trails.length; i++) {
       const tr = this.trails[i];
       if (!tr.active) continue;
@@ -701,6 +747,25 @@ export class VFXSystem {
       const s = tr.startScale + (tr.endScale - tr.startScale) * t;
       tr.sprite.scale.set(s, s, 1);
       tr.material.opacity = tr.baseOpacity * (1 - t) * (1 - t);
+    }
+
+    // Update billowing high-contrast smoke trail sprites
+    for (let i = 0; i < this.smokeTrails.length; i++) {
+      const tr = this.smokeTrails[i];
+      if (!tr.active) continue;
+      tr.age += step;
+      const t = tr.age / tr.lifetime;
+      if (t >= 1) {
+        tr.active = false;
+        tr.sprite.visible = false;
+        continue;
+      }
+      tr.sprite.position.addScaledVector(tr.velocity, step);
+      const easeOut = 1 - Math.pow(1 - t, 1.8);
+      const s = tr.startScale + (tr.endScale - tr.startScale) * easeOut;
+      tr.sprite.scale.set(s, s, 1);
+      // Stay bold early, then dissipate smoothly into the sky
+      tr.material.opacity = tr.baseOpacity * Math.pow(1 - t, 1.45);
     }
 
     // Update instanced sparks
@@ -773,6 +838,10 @@ export class VFXSystem {
       b.group.visible = false;
     }
     for (const tr of this.trails) {
+      tr.active = false;
+      tr.sprite.visible = false;
+    }
+    for (const tr of this.smokeTrails) {
       tr.active = false;
       tr.sprite.visible = false;
     }
@@ -926,6 +995,34 @@ export class VFXSystem {
     slot.sprite.visible = true;
   }
 
+  private activateSmokeTrail(
+    pos: THREE.Vector3,
+    color: number,
+    startScale: number,
+    endScale: number,
+    lifetime: number,
+    baseOpacity: number,
+    vx: number,
+    vy: number,
+    vz: number,
+  ): void {
+    const slot = this.smokeTrails[this.smokeTrailCursor];
+    this.smokeTrailCursor = (this.smokeTrailCursor + 1) % MAX_SMOKE_TRAILS;
+
+    slot.active = true;
+    slot.age = 0;
+    slot.lifetime = lifetime;
+    slot.startScale = startScale;
+    slot.endScale = endScale;
+    slot.baseOpacity = baseOpacity;
+    slot.velocity.set(vx, vy, vz);
+    slot.sprite.position.copy(pos);
+    slot.sprite.scale.set(startScale, startScale, 1);
+    slot.material.color.setHex(color);
+    slot.material.opacity = baseOpacity;
+    slot.sprite.visible = true;
+  }
+
   private activateSpark(
     pos: THREE.Vector3,
     vx: number,
@@ -978,6 +1075,28 @@ export class VFXSystem {
       grad.addColorStop(0.28, 'rgba(235, 250, 255, 0.78)');
       grad.addColorStop(0.62, 'rgba(180, 225, 255, 0.28)');
       grad.addColorStop(1.0, 'rgba(120, 190, 255, 0.0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, size, size);
+    }
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.needsUpdate = true;
+    return texture;
+  }
+
+  private createSmokePuffTexture(): THREE.Texture {
+    const size = 64;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      const half = size * 0.5;
+      // Billowing dense rocket smoke puff: opaque warm core with soft feathered edges
+      const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
+      grad.addColorStop(0.0, 'rgba(255, 255, 255, 0.96)');
+      grad.addColorStop(0.35, 'rgba(255, 248, 238, 0.86)');
+      grad.addColorStop(0.68, 'rgba(240, 232, 220, 0.44)');
+      grad.addColorStop(1.0, 'rgba(220, 214, 205, 0.0)');
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, size, size);
     }

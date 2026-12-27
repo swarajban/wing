@@ -1,11 +1,12 @@
 import type { FlightPresetId, FlightTuning, MechanicsToggles } from '../types';
 
 export const DEFAULT_MECHANICS: MechanicsToggles = {
-  activeVent: true,
+  activeVent: false,
   swarmPaint: true,
-  perfectDeflect: true,
-  gridTime: true,
-  driftFlip: true,
+  perfectDeflect: false,
+  gridTime: false,
+  driftFlip: false,
+  fpsSpecials: false,
 };
 
 type PresetFields = Omit<

@@ -30,6 +30,7 @@ export class SoundEngine {
   // Lightweight rate-limiters to keep overlapping combat audio crisp
   private lastEnemyLaserAt = 0;
   private lastExplosionAt = 0;
+  private lastMissileImpactAt = 0;
   private lastHitConfirmAt = 0;
   private lastManeuverAt = 0;
   private lastThreatWarningAt = 0;
@@ -225,44 +226,159 @@ export class SoundEngine {
     osc2.stop(now + 0.2);
   }
 
-  public playMissileLaunch(): void {
+  public playMissileLaunch(salvoIndex = 0): void {
     const ready = this.ensureReady();
     if (!ready) return;
     const { ctx, dest, now } = ready;
 
-    // Sharp ignition pop
+    const idx = Math.max(0, Math.min(8, salvoIndex));
+    const pitchMult = 1 + idx * 0.065;
+
+    // 1. Crisp metallic pylon release "clack"
+    const clack = ctx.createOscillator();
+    const clackGain = ctx.createGain();
+    clack.type = 'square';
+    clack.frequency.setValueAtTime(1180 * pitchMult, now);
+    clack.frequency.exponentialRampToValueAtTime(360 * pitchMult, now + 0.032);
+    const clackBp = ctx.createBiquadFilter();
+    clackBp.type = 'bandpass';
+    clackBp.frequency.value = 1650 * pitchMult;
+    clackBp.Q.value = 2.4;
+    clackGain.gain.setValueAtTime(0.001, now);
+    clackGain.gain.linearRampToValueAtTime(0.22, now + 0.003);
+    clackGain.gain.exponentialRampToValueAtTime(0.001, now + 0.042);
+    clack.connect(clackBp);
+    clackBp.connect(clackGain);
+    clackGain.connect(dest);
+    clack.start(now);
+    clack.stop(now + 0.048);
+
+    // 2. Solid-rocket motor ignition thump
     const pop = ctx.createOscillator();
     const popGain = ctx.createGain();
     pop.type = 'sine';
-    pop.frequency.setValueAtTime(260, now);
-    pop.frequency.exponentialRampToValueAtTime(52, now + 0.095);
-    popGain.gain.setValueAtTime(0.28, now);
-    popGain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+    pop.frequency.setValueAtTime(295 * pitchMult, now + 0.014);
+    pop.frequency.exponentialRampToValueAtTime(54, now + 0.13);
+    popGain.gain.setValueAtTime(0.001, now + 0.014);
+    popGain.gain.linearRampToValueAtTime(0.32, now + 0.024);
+    popGain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
     pop.connect(popGain);
     popGain.connect(dest);
-    pop.start(now);
-    pop.stop(now + 0.12);
+    pop.start(now + 0.014);
+    pop.stop(now + 0.16);
 
-    // Bandpass noise thruster whoosh
+    // 3. Roaring filtered solid-rocket ignition whoosh ("FWOOOSH!")
     if (this.noiseBuffer) {
       const noise = ctx.createBufferSource();
       noise.buffer = this.noiseBuffer;
+
       const filter = ctx.createBiquadFilter();
       filter.type = 'bandpass';
-      filter.frequency.setValueAtTime(2100, now);
-      filter.frequency.exponentialRampToValueAtTime(420, now + 0.5);
-      filter.Q.value = 1.6;
+      filter.frequency.setValueAtTime(2400 * pitchMult, now + 0.012);
+      filter.frequency.exponentialRampToValueAtTime(520 * pitchMult, now + 0.62);
+      filter.Q.value = 1.25;
 
       const gain = ctx.createGain();
-      gain.gain.setValueAtTime(0.001, now);
-      gain.gain.linearRampToValueAtTime(0.26, now + 0.035);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.54);
+      gain.gain.setValueAtTime(0.001, now + 0.012);
+      gain.gain.linearRampToValueAtTime(0.34, now + 0.048);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.66);
 
       noise.connect(filter);
       filter.connect(gain);
       gain.connect(dest);
-      noise.start(now);
-      noise.stop(now + 0.56);
+      noise.start(now + 0.012, Math.random() * 0.5);
+      noise.stop(now + 0.68);
+
+      // High-energy fizzle tail for unmistakable rocket burn
+      const hiss = ctx.createBufferSource();
+      hiss.buffer = this.noiseBuffer;
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.setValueAtTime(1900 * pitchMult, now + 0.018);
+      const hissGain = ctx.createGain();
+      hissGain.gain.setValueAtTime(0.001, now + 0.018);
+      hissGain.gain.linearRampToValueAtTime(0.14, now + 0.042);
+      hissGain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+      hiss.connect(hp);
+      hp.connect(hissGain);
+      hissGain.connect(dest);
+      hiss.start(now + 0.018, Math.random() * 0.7);
+      hiss.stop(now + 0.45);
+    }
+  }
+
+  public playMissileImpact(): void {
+    const ready = this.ensureReady();
+    if (!ready) return;
+    const { ctx, dest, now } = ready;
+
+    if (now - this.lastMissileImpactAt < 0.032) return;
+    this.lastMissileImpactAt = now;
+
+    // 1. Chest-thumping sub-bass warhead detonation boom
+    const sub = ctx.createOscillator();
+    const subGain = ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(148, now);
+    sub.frequency.exponentialRampToValueAtTime(26, now + 0.58);
+    subGain.gain.setValueAtTime(0.001, now);
+    subGain.gain.linearRampToValueAtTime(0.5, now + 0.008);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.64);
+    sub.connect(subGain);
+    subGain.connect(dest);
+    sub.start(now);
+    sub.stop(now + 0.68);
+
+    // 2. High-energy warhead crack / mid punch
+    const punch = ctx.createOscillator();
+    const punchGain = ctx.createGain();
+    punch.type = 'triangle';
+    punch.frequency.setValueAtTime(420, now);
+    punch.frequency.exponentialRampToValueAtTime(52, now + 0.22);
+    punchGain.gain.setValueAtTime(0.001, now);
+    punchGain.gain.linearRampToValueAtTime(0.32, now + 0.005);
+    punchGain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+    punch.connect(punchGain);
+    punchGain.connect(dest);
+    punch.start(now);
+    punch.stop(now + 0.28);
+
+    // 3. Sharp concussive crack + fiery detonation roar
+    if (this.noiseBuffer) {
+      // Initial supersonic snap crack
+      const crack = ctx.createBufferSource();
+      crack.buffer = this.noiseBuffer;
+      const crackBp = ctx.createBiquadFilter();
+      crackBp.type = 'bandpass';
+      crackBp.frequency.setValueAtTime(2850, now);
+      crackBp.frequency.exponentialRampToValueAtTime(780, now + 0.14);
+      crackBp.Q.value = 1.5;
+      const crackGain = ctx.createGain();
+      crackGain.gain.setValueAtTime(0.001, now);
+      crackGain.gain.linearRampToValueAtTime(0.36, now + 0.004);
+      crackGain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+      crack.connect(crackBp);
+      crackBp.connect(crackGain);
+      crackGain.connect(dest);
+      crack.start(now, Math.random() * 0.5);
+      crack.stop(now + 0.18);
+
+      // Deep fiery shockwave roar
+      const roar = ctx.createBufferSource();
+      roar.buffer = this.noiseBuffer;
+      const roarLp = ctx.createBiquadFilter();
+      roarLp.type = 'lowpass';
+      roarLp.frequency.setValueAtTime(1950, now);
+      roarLp.frequency.exponentialRampToValueAtTime(135, now + 0.72);
+      const roarGain = ctx.createGain();
+      roarGain.gain.setValueAtTime(0.001, now);
+      roarGain.gain.linearRampToValueAtTime(0.38, now + 0.014);
+      roarGain.gain.exponentialRampToValueAtTime(0.001, now + 0.76);
+      roar.connect(roarLp);
+      roarLp.connect(roarGain);
+      roarGain.connect(dest);
+      roar.start(now, Math.random() * 0.6);
+      roar.stop(now + 0.8);
     }
   }
 

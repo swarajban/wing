@@ -5,6 +5,8 @@ import type {
   EnemySnapshot,
   GameMode,
   IncomingThreat,
+  MechanicsToggles,
+  MissileSnapshot,
   MissionPhase,
   MissionState,
   PickupSnapshot,
@@ -85,13 +87,24 @@ export class TacticalHUD {
   private readonly radarCanvas: HTMLCanvasElement;
   private readonly radarCtx: CanvasRenderingContext2D;
 
-  // Top-center mission strip
+  // Top-center mission strip & Ace Rival Boss Bar
+  private readonly missionStrip: HTMLElement;
   private readonly cruiserBlock: HTMLElement;
   private readonly cruiserFill: HTMLElement;
   private readonly cruiserPct: HTMLElement;
   private readonly hostilesBlock: HTMLElement;
   private readonly hostilesPips: HTMLElement;
   private readonly hostilesCount: HTMLElement;
+  private readonly bossBlock: HTMLElement;
+  private readonly bossNameEl: HTMLElement;
+  private readonly bossShieldPctEl: HTMLElement;
+  private readonly bossHullPctEl: HTMLElement;
+  private readonly bossShieldTrack: HTMLElement;
+  private readonly bossShieldTrail: HTMLElement;
+  private readonly bossShieldFill: HTMLElement;
+  private readonly bossHullTrack: HTMLElement;
+  private readonly bossHullTrail: HTMLElement;
+  private readonly bossHullFill: HTMLElement;
   private readonly sandboxBanner: HTMLElement;
   private readonly waveBadge: HTMLElement;
   private readonly scoreReadout: HTMLElement;
@@ -116,6 +129,7 @@ export class TacticalHUD {
   private readonly hullRow: HTMLElement;
   private readonly hullFill: HTMLElement;
   private readonly hullValue: HTMLElement;
+  private readonly dualMicroBars: HTMLElement;
   private readonly boostFill: HTMLElement;
   private readonly mindBarFill: HTMLElement;
   private readonly mindBarRow: HTMLElement;
@@ -128,7 +142,9 @@ export class TacticalHUD {
   private readonly driftPillEl: HTMLElement;
 
   // Dynamic touch button sub-elements
+  private readonly weaponPillEl: HTMLElement;
   private readonly fireLabelEl: HTMLElement;
+  private readonly driftBtnLabelEl: HTMLElement;
   private readonly missileAmmoEl: HTMLElement;
   private readonly missileHintEl: HTMLElement;
   private readonly missilePaintBadgeEl: HTMLElement;
@@ -148,10 +164,22 @@ export class TacticalHUD {
   private readonly debriefSub: HTMLElement;
   private readonly debriefKills: HTMLElement;
   private readonly debriefTime: HTMLElement;
+  private readonly debriefCruiserLabel: HTMLElement;
   private readonly debriefCruiser: HTMLElement;
   private readonly debriefScore: HTMLElement;
   private readonly debriefNextBtn: HTMLButtonElement;
   private readonly debriefRestartBtn: HTMLButtonElement;
+  private readonly debriefAltBtn: HTMLButtonElement;
+
+  // Active mechanics toggles (controls clutter-free HUD & button visibility)
+  private mechanics: MechanicsToggles = {
+    activeVent: false,
+    swarmPaint: true,
+    perfectDeflect: false,
+    gridTime: false,
+    driftFlip: false,
+    fpsSpecials: false,
+  };
 
   // Cached render state to minimize redundant DOM writes
   private overlayW = 0;
@@ -161,6 +189,7 @@ export class TacticalHUD {
   private radarDpr = 1;
   private lastPhase: MissionPhase | null = null;
   private lastMode: GameMode | null = null;
+  private lastDebriefMode: GameMode = 'duel';
   private lastArena: ArenaBiome | null = null;
   private lastEnemiesTotal = -1;
   private lastEnemiesDestroyed = -1;
@@ -181,6 +210,20 @@ export class TacticalHUD {
   private maxCalloutSeen = 1.6;
   private lastCalloutText = '';
   private titleExplicitlyVisible = true;
+
+  // Ace Rival Boss Bar damage-chunk feedback tracking
+  private lastBossId: string | null = null;
+  private lastBossWave = -1;
+  private lastBossName = 'VFP UNSOLICITED ADVICE // ACE';
+  private lastBossShield = -1;
+  private lastBossHull = -1;
+  private bossShieldHitTimer = 0;
+  private bossHullHitTimer = 0;
+  private bossStripFlashTimer = 0;
+
+  // In-flight missile launch flash tracking
+  private lastMissileCount = 0;
+  private missileLaunchFlashTimer = 0;
 
   constructor(root: HTMLElement, callbacks: HUDCallbacks) {
     this.root = root;
@@ -208,13 +251,24 @@ export class TacticalHUD {
     }
     this.radarCtx = rCtx;
 
-    // Mission strip
+    // Mission strip & Ace Rival Boss Bar
+    this.missionStrip = this.q<HTMLElement>('.hud-mission-strip');
     this.cruiserBlock = this.q<HTMLElement>('.hud-cruiser-block');
     this.cruiserFill = this.q<HTMLElement>('.hud-cruiser-fill');
     this.cruiserPct = this.q<HTMLElement>('.hud-cruiser-pct');
     this.hostilesBlock = this.q<HTMLElement>('.hud-hostiles-block');
     this.hostilesPips = this.q<HTMLElement>('.hud-hostiles-pips');
     this.hostilesCount = this.q<HTMLElement>('.hud-hostiles-count');
+    this.bossBlock = this.q<HTMLElement>('.hud-boss-block');
+    this.bossNameEl = this.q<HTMLElement>('.hud-boss-name');
+    this.bossShieldPctEl = this.q<HTMLElement>('.hud-boss-shd-pct');
+    this.bossHullPctEl = this.q<HTMLElement>('.hud-boss-hull-pct');
+    this.bossShieldTrack = this.q<HTMLElement>('.hud-boss-shield-track');
+    this.bossShieldTrail = this.q<HTMLElement>('.hud-boss-shield-trail');
+    this.bossShieldFill = this.q<HTMLElement>('.hud-boss-shield-fill');
+    this.bossHullTrack = this.q<HTMLElement>('.hud-boss-hull-track');
+    this.bossHullTrail = this.q<HTMLElement>('.hud-boss-hull-trail');
+    this.bossHullFill = this.q<HTMLElement>('.hud-boss-hull-fill');
     this.sandboxBanner = this.q<HTMLElement>('.hud-sandbox-banner');
     this.waveBadge = this.q<HTMLElement>('.hud-wave-badge');
     this.scoreReadout = this.q<HTMLElement>('.hud-score-readout');
@@ -240,6 +294,7 @@ export class TacticalHUD {
     this.hullRow = this.q<HTMLElement>('.hud-hull-row');
     this.hullFill = this.q<HTMLElement>('.hud-hull-fill');
     this.hullValue = this.q<HTMLElement>('.hud-hull-value');
+    this.dualMicroBars = this.q<HTMLElement>('.hud-dual-micro-bars');
     this.boostFill = this.q<HTMLElement>('.hud-boost-fill');
     this.mindBarRow = this.q<HTMLElement>('.hud-mind-micro-track');
     this.mindBarFill = this.q<HTMLElement>('.hud-mind-micro-fill');
@@ -269,7 +324,9 @@ export class TacticalHUD {
       specialBombBtn: this.q<HTMLElement>('[data-touch="special-bomb"]'),
     };
 
+    this.weaponPillEl = this.q<HTMLElement>('.touch-weapon-pill');
     this.fireLabelEl = this.q<HTMLElement>('.touch-fire-label');
+    this.driftBtnLabelEl = this.q<HTMLElement>('.touch-drift-label');
     this.missileAmmoEl = this.q<HTMLElement>('.touch-msl-ammo');
     this.missileHintEl = this.q<HTMLElement>('.touch-msl-hint');
     this.missilePaintBadgeEl = this.q<HTMLElement>('.touch-msl-paint-badge');
@@ -289,10 +346,12 @@ export class TacticalHUD {
     this.debriefSub = this.q<HTMLElement>('.hud-debrief-sub');
     this.debriefKills = this.q<HTMLElement>('[data-stat="kills"]');
     this.debriefTime = this.q<HTMLElement>('[data-stat="time"]');
+    this.debriefCruiserLabel = this.q<HTMLElement>('[data-stat-label="cruiser"]');
     this.debriefCruiser = this.q<HTMLElement>('[data-stat="cruiser"]');
     this.debriefScore = this.q<HTMLElement>('[data-stat="score"]');
     this.debriefNextBtn = this.q<HTMLButtonElement>('[data-action="next-wave"]');
     this.debriefRestartBtn = this.q<HTMLButtonElement>('[data-action="restart"]');
+    this.debriefAltBtn = this.q<HTMLButtonElement>('[data-action="debrief-sandbox"]');
 
     // Title arena selector
     const arenas: ArenaBiome[] = ['orbital', 'planetary'];
@@ -306,14 +365,18 @@ export class TacticalHUD {
     }
 
     // Wire UI actions
+    this.q<HTMLButtonElement>('[data-action="start-duel"]').addEventListener('click', () => {
+      this.callbacks.onStartMission('duel', this.selectedArena);
+    });
     this.q<HTMLButtonElement>('[data-action="start-mission1"]').addEventListener('click', () => {
       this.callbacks.onStartMission('mission1', this.selectedArena);
     });
     this.q<HTMLButtonElement>('[data-action="start-sandbox"]').addEventListener('click', () => {
       this.callbacks.onStartMission('sandbox', this.selectedArena);
     });
-    this.q<HTMLButtonElement>('[data-action="debrief-sandbox"]').addEventListener('click', () => {
-      this.callbacks.onStartMission('sandbox', this.selectedArena);
+    this.debriefAltBtn.addEventListener('click', () => {
+      const targetMode: GameMode = this.lastDebriefMode === 'duel' ? 'mission1' : 'sandbox';
+      this.callbacks.onStartMission(targetMode, this.selectedArena);
     });
     this.debriefNextBtn.addEventListener('click', () => {
       this.callbacks.onNextWave();
@@ -334,12 +397,37 @@ export class TacticalHUD {
     });
 
     this.setSelectedArena('orbital');
+    this.applyMechanicsVisibility();
     this.resizeCanvases();
     this.showTitle(true);
   }
 
   public getTouchElements(): TouchControlElements {
     return this.touchElements;
+  }
+
+  public setMechanics(mechanics: MechanicsToggles): void {
+    this.mechanics = { ...mechanics };
+    this.applyMechanicsVisibility();
+  }
+
+  private applyMechanicsVisibility(): void {
+    const m = this.mechanics;
+    this.weaponPillEl.classList.toggle('is-hidden', !m.fpsSpecials);
+    this.touchElements.specialBtn.classList.toggle('is-hidden', !m.fpsSpecials);
+
+    this.touchElements.gridBtn.classList.toggle('is-hidden', !m.gridTime);
+    this.mindBarRow.classList.toggle('is-hidden', !m.gridTime);
+    this.dualMicroBars.classList.toggle('is-single', !m.gridTime);
+
+    this.driftBtnLabelEl.textContent = m.driftFlip ? 'DRF' : 'BRK';
+    if (!m.driftFlip) {
+      this.touchElements.driftBtn.classList.remove('is-drifting');
+      this.driftPillEl.classList.remove('is-visible');
+    }
+    if (!m.perfectDeflect) {
+      this.touchElements.rollBtn.classList.remove('is-threat-alert');
+    }
   }
 
   public showTitle(show: boolean): void {
@@ -376,11 +464,20 @@ export class TacticalHUD {
     enemies: EnemySnapshot[],
     pickups: PickupSnapshot[],
     threats: IncomingThreat[],
+    missiles: MissileSnapshot[],
     camera: THREE.PerspectiveCamera,
     aimLeadWorld: THREE.Vector3 | null,
     input: ControlInput,
   ): void {
-    this.animClock += 0.0167;
+    const dt = 0.0167;
+    this.animClock += dt;
+    if (this.bossShieldHitTimer > 0) this.bossShieldHitTimer = Math.max(0, this.bossShieldHitTimer - dt);
+    if (this.bossHullHitTimer > 0) this.bossHullHitTimer = Math.max(0, this.bossHullHitTimer - dt);
+    if (this.bossStripFlashTimer > 0) this.bossStripFlashTimer = Math.max(0, this.bossStripFlashTimer - dt);
+    if (this.missileLaunchFlashTimer > 0) {
+      this.missileLaunchFlashTimer = Math.max(0, this.missileLaunchFlashTimer - dt);
+    }
+
     this.resizeCanvases();
 
     // Sync selected arena if switched externally (e.g. from Tuning Lab)
@@ -445,14 +542,14 @@ export class TacticalHUD {
     }
 
     // Update DOM telemetry, alerts & touch controls
-    this.updateMissionStrip(mission);
+    this.updateMissionStrip(mission, enemies);
     this.updateCommsAndWarnings(player, mission);
     this.updateBottomTelemetry(player, mission);
-    this.updateTouchButtonStates(player, input);
+    this.updateTouchButtonStates(player, missiles, input);
 
     // Draw 3D radar & screen-space avionics
     this.drawRadar(player, mission, enemies, pickups);
-    this.drawOverlayAvionics(player, mission, enemies, pickups, threats, camera, aimLeadWorld, input);
+    this.drawOverlayAvionics(player, mission, enemies, pickups, threats, missiles, camera, aimLeadWorld, input);
   }
 
   private q<T extends HTMLElement>(selector: string): T {
@@ -486,6 +583,8 @@ export class TacticalHUD {
 
   private populateDebrief(mission: MissionState): void {
     const isVictory = mission.phase === 'victory';
+    const isDuel = mission.mode === 'duel';
+    this.lastDebriefMode = mission.mode;
     this.debriefCard.classList.toggle('is-victory', isVictory);
     this.debriefCard.classList.toggle('is-defeat', !isVictory);
 
@@ -496,31 +595,62 @@ export class TacticalHUD {
 
     const sectorLabel = mission.arena === 'planetary' ? 'CANYON PERIMETER' : 'ORBITAL PERIMETER';
 
-    if (isVictory) {
-      this.debriefBadge.textContent = `WAVE ${mission.waveNumber} CLEARED // ${sectorLabel} SECURE`;
-      this.debriefTitle.textContent = 'INTERCEPT COMPLETE';
-      this.debriefSub.textContent =
-        'GSV Reasonable Force intact. All hostile raiders neutralized — rather tidily, if the Mind does say so.';
-      this.debriefNextBtn.style.display = 'inline-flex';
-      this.debriefRestartBtn.classList.remove('hud-btn-primary');
-      this.debriefRestartBtn.classList.add('hud-btn-secondary');
+    if (isDuel) {
+      if (isVictory) {
+        this.debriefBadge.textContent = `DUEL W${mission.waveNumber} CLEARED // ${sectorLabel}`;
+        this.debriefTitle.textContent = 'ACE RIVAL NEUTRALIZED';
+        this.debriefSub.textContent =
+          'Hostile Ace eliminated in 1-on-1 combat — crisp missile guidance, if the Mind does say so.';
+        this.debriefNextBtn.textContent = 'NEXT ACE RIVAL';
+        this.debriefNextBtn.style.display = 'inline-flex';
+        this.debriefRestartBtn.textContent = 'REMATCH';
+        this.debriefRestartBtn.classList.remove('hud-btn-primary');
+        this.debriefRestartBtn.classList.add('hud-btn-secondary');
+      } else {
+        this.debriefBadge.textContent = `DUEL W${mission.waveNumber} LOST // MIND LINK SEVERED`;
+        this.debriefTitle.textContent = 'DEFEATED BY ACE RIVAL';
+        this.debriefSub.textContent =
+          'ROU Subtlety Optional airframe lost in 1v1 combat. Re-deploying backup Mind-state for rematch.';
+        this.debriefNextBtn.style.display = 'none';
+        this.debriefRestartBtn.textContent = 'REMATCH';
+        this.debriefRestartBtn.classList.remove('hud-btn-secondary');
+        this.debriefRestartBtn.classList.add('hud-btn-primary');
+      }
+      this.debriefAltBtn.textContent = 'MISSION 1';
+      this.debriefCruiserLabel.textContent = 'DUEL WAVE';
+      this.debriefCruiser.textContent = `W${mission.waveNumber}`;
     } else {
-      const cruiserLost = mission.cruiserHull <= 0;
-      this.debriefBadge.textContent = cruiserLost
-        ? 'CRITICAL LOSS // GSV REASONABLE FORCE LOST'
-        : 'MIND LINK SEVERED // ROU SUBTLETY OPTIONAL DOWN';
-      this.debriefTitle.textContent = 'MISSION FAILED';
-      this.debriefSub.textContent = cruiserLost
-        ? 'GSV Reasonable Force suffered catastrophic hull breach. Regroup and launch intercept.'
-        : 'ROU Subtlety Optional airframe lost in combat. Re-deploying backup Mind-state.';
-      this.debriefNextBtn.style.display = 'none';
-      this.debriefRestartBtn.classList.remove('hud-btn-secondary');
-      this.debriefRestartBtn.classList.add('hud-btn-primary');
+      if (isVictory) {
+        this.debriefBadge.textContent = `WAVE ${mission.waveNumber} CLEARED // ${sectorLabel} SECURE`;
+        this.debriefTitle.textContent = 'INTERCEPT COMPLETE';
+        this.debriefSub.textContent =
+          'GSV Reasonable Force intact. All hostile raiders neutralized — rather tidily, if the Mind does say so.';
+        this.debriefNextBtn.textContent = 'NEXT WAVE';
+        this.debriefNextBtn.style.display = 'inline-flex';
+        this.debriefRestartBtn.textContent = 'REPLAY MISSION';
+        this.debriefRestartBtn.classList.remove('hud-btn-primary');
+        this.debriefRestartBtn.classList.add('hud-btn-secondary');
+      } else {
+        const cruiserLost = mission.cruiserHull <= 0;
+        this.debriefBadge.textContent = cruiserLost
+          ? 'CRITICAL LOSS // GSV REASONABLE FORCE LOST'
+          : 'MIND LINK SEVERED // ROU SUBTLETY OPTIONAL DOWN';
+        this.debriefTitle.textContent = 'MISSION FAILED';
+        this.debriefSub.textContent = cruiserLost
+          ? 'GSV Reasonable Force suffered catastrophic hull breach. Regroup and launch intercept.'
+          : 'ROU Subtlety Optional airframe lost in combat. Re-deploying backup Mind-state.';
+        this.debriefNextBtn.style.display = 'none';
+        this.debriefRestartBtn.textContent = 'REPLAY MISSION';
+        this.debriefRestartBtn.classList.remove('hud-btn-secondary');
+        this.debriefRestartBtn.classList.add('hud-btn-primary');
+      }
+      this.debriefAltBtn.textContent = 'FLIGHT SANDBOX';
+      this.debriefCruiserLabel.textContent = 'GSV HULL';
+      this.debriefCruiser.textContent = `${cruiserPct}%`;
     }
 
     this.debriefKills.textContent = String(mission.kills);
     this.debriefTime.textContent = formatTime(mission.elapsedSeconds);
-    this.debriefCruiser.textContent = `${cruiserPct}%`;
     this.debriefScore.textContent = mission.score.toLocaleString('en-US');
   }
 
@@ -550,18 +680,111 @@ export class TacticalHUD {
     this.vignetteEl.classList.toggle('is-grid-time', player.gridTimeActive);
   }
 
-  private updateMissionStrip(mission: MissionState): void {
+  private updateMissionStrip(mission: MissionState, enemies: EnemySnapshot[]): void {
     if (mission.mode !== this.lastMode) {
       this.lastMode = mission.mode;
+      const isDuel = mission.mode === 'duel';
       const isSandbox = mission.mode === 'sandbox';
-      this.cruiserBlock.style.display = isSandbox ? 'none' : 'flex';
-      this.hostilesBlock.style.display = isSandbox ? 'none' : 'flex';
+      const isMission1 = mission.mode === 'mission1';
+      this.missionStrip.classList.toggle('is-duel', isDuel);
+      this.cruiserBlock.style.display = isMission1 ? 'flex' : 'none';
+      this.hostilesBlock.style.display = isMission1 ? 'flex' : 'none';
+      this.bossBlock.style.display = isDuel ? 'flex' : 'none';
       this.sandboxBanner.style.display = isSandbox ? 'flex' : 'none';
+      if (!isDuel) {
+        this.missionStrip.classList.remove('is-boss-hit');
+        this.lastBossId = null;
+        this.lastBossShield = -1;
+        this.lastBossHull = -1;
+      }
     }
 
     this.waveBadge.textContent =
-      mission.mode === 'sandbox' ? 'SANDBOX' : `W${mission.waveNumber}`;
+      mission.mode === 'sandbox'
+        ? 'SANDBOX'
+        : mission.mode === 'duel'
+          ? `DUEL W${mission.waveNumber}`
+          : `W${mission.waveNumber}`;
     this.scoreReadout.textContent = mission.score.toLocaleString('en-US').padStart(5, '0');
+
+    if (mission.mode === 'duel') {
+      const rival = enemies.find((e) => e.alive) ?? enemies[0] ?? null;
+      if (rival) {
+        const rawName = rival.name.trim().toUpperCase();
+        const displayName = rawName.length > 0
+          ? rawName.includes('ACE')
+            ? rawName
+            : `${rawName} // ACE`
+          : 'VFP UNSOLICITED ADVICE // ACE';
+        if (displayName !== this.lastBossName) {
+          this.lastBossName = displayName;
+          this.bossNameEl.textContent = displayName;
+        }
+
+        const isNewRival = rival.id !== this.lastBossId || mission.waveNumber !== this.lastBossWave;
+        if (isNewRival) {
+          this.lastBossId = rival.id;
+          this.lastBossWave = mission.waveNumber;
+          this.lastBossShield = rival.shield;
+          this.lastBossHull = rival.hp;
+          this.bossShieldHitTimer = 0;
+          this.bossHullHitTimer = 0;
+          this.bossStripFlashTimer = 0;
+        } else {
+          const shieldDrop = this.lastBossShield - rival.shield;
+          const hullDrop = this.lastBossHull - rival.hp;
+          const sharpShieldDrop =
+            rival.maxShield > 0 && shieldDrop >= Math.max(3, rival.maxShield * 0.03);
+          const sharpHullDrop =
+            rival.maxHp > 0 && hullDrop >= Math.max(3, rival.maxHp * 0.03);
+
+          if (shieldDrop > 0.5) {
+            this.bossShieldHitTimer = sharpShieldDrop ? 0.24 : 0.14;
+            if (sharpShieldDrop) this.bossStripFlashTimer = 0.22;
+          }
+          if (hullDrop > 0.5) {
+            this.bossHullHitTimer = sharpHullDrop ? 0.26 : 0.14;
+            if (sharpHullDrop) this.bossStripFlashTimer = 0.24;
+          }
+          this.lastBossShield = rival.shield;
+          this.lastBossHull = rival.hp;
+        }
+
+        const sRatio =
+          rival.alive && rival.maxShield > 0 ? clamp(rival.shield / rival.maxShield, 0, 1) : 0;
+        const hRatio =
+          rival.alive && rival.maxHp > 0 ? clamp(rival.hp / rival.maxHp, 0, 1) : 0;
+        const sPct = Math.round(sRatio * 100);
+        const hPct = Math.round(hRatio * 100);
+
+        this.bossShieldFill.style.transform = `scaleX(${sRatio.toFixed(3)})`;
+        this.bossShieldTrail.style.transform = `scaleX(${sRatio.toFixed(3)})`;
+        this.bossHullFill.style.transform = `scaleX(${hRatio.toFixed(3)})`;
+        this.bossHullTrail.style.transform = `scaleX(${hRatio.toFixed(3)})`;
+
+        this.bossShieldPctEl.textContent = sRatio <= 0.005 ? 'SHD DOWN' : `SHD ${sPct}%`;
+        this.bossHullPctEl.textContent = `HULL ${hPct}%`;
+
+        this.bossShieldTrack.classList.toggle('is-hit', this.bossShieldHitTimer > 0);
+        this.bossShieldTrack.classList.toggle('is-depleted', sRatio <= 0.005);
+        this.bossHullTrack.classList.toggle('is-hit', this.bossHullHitTimer > 0);
+        this.bossHullTrack.classList.toggle('is-crit', hRatio <= 0.3);
+        this.missionStrip.classList.toggle('is-boss-hit', this.bossStripFlashTimer > 0);
+      } else {
+        this.bossShieldFill.style.transform = 'scaleX(0)';
+        this.bossShieldTrail.style.transform = 'scaleX(0)';
+        this.bossHullFill.style.transform = 'scaleX(0)';
+        this.bossHullTrail.style.transform = 'scaleX(0)';
+        this.bossShieldPctEl.textContent = 'SHD DOWN';
+        this.bossHullPctEl.textContent = 'HULL 0%';
+        this.bossShieldTrack.classList.remove('is-hit');
+        this.bossShieldTrack.classList.add('is-depleted');
+        this.bossHullTrack.classList.remove('is-hit');
+        this.bossHullTrack.classList.add('is-crit');
+        this.missionStrip.classList.toggle('is-boss-hit', this.bossStripFlashTimer > 0);
+      }
+      return;
+    }
 
     if (mission.mode === 'mission1') {
       const ratio =
@@ -670,19 +893,24 @@ export class TacticalHUD {
     this.sFoilEl.textContent = player.sFoilOpen > 0.5 ? 'X-ATK' : 'CRUISE';
     this.sFoilEl.classList.toggle('is-attack', player.sFoilOpen > 0.5);
 
-    this.driftPillEl.classList.toggle('is-visible', player.drifting);
+    this.driftPillEl.classList.toggle('is-visible', this.mechanics.driftFlip && player.drifting);
   }
 
-  private updateTouchButtonStates(player: PlayerState, input: ControlInput): void {
+  private updateTouchButtonStates(
+    player: PlayerState,
+    missiles: MissileSnapshot[],
+    input: ControlInput,
+  ): void {
     const empReady = player.empCooldown <= 0.05;
     const empCdText = empReady ? 'RDY' : `${Math.ceil(player.empCooldown)}s`;
 
     // Update special selector pill & SPC button only when values change
     if (
-      player.activeSpecial !== this.lastSpecial ||
-      player.limpetAmmo !== this.lastLimpetAmmo ||
-      player.bombAmmo !== this.lastBombAmmo ||
-      empCdText !== this.lastEmpCdText
+      this.mechanics.fpsSpecials &&
+      (player.activeSpecial !== this.lastSpecial ||
+        player.limpetAmmo !== this.lastLimpetAmmo ||
+        player.bombAmmo !== this.lastBombAmmo ||
+        empCdText !== this.lastEmpCdText)
     ) {
       this.lastSpecial = player.activeSpecial;
       this.lastLimpetAmmo = player.limpetAmmo;
@@ -713,16 +941,24 @@ export class TacticalHUD {
       }
     }
 
-    // Swarm Missile button
+    // Swarm Missile button (with bright fiery amber flash while launching / in flight)
+    const ammoDropped = this.lastMissileAmmo >= 0 && player.missileAmmo < this.lastMissileAmmo;
     if (player.missileAmmo !== this.lastMissileAmmo) {
       this.lastMissileAmmo = player.missileAmmo;
       this.missileAmmoEl.textContent = String(player.missileAmmo);
     }
 
+    if (input.missileJustReleased || ammoDropped || missiles.length > this.lastMissileCount) {
+      this.missileLaunchFlashTimer = 0.45;
+    }
+    this.lastMissileCount = missiles.length;
+
     const paintCount = player.paintedTargetIds.length;
     const isPainting = player.isPaintingMissiles || input.holdMissile;
+    const missilesInFlight = missiles.length > 0 || this.missileLaunchFlashTimer > 0;
     this.touchElements.missileBtn.classList.toggle('is-painting', isPainting);
     this.touchElements.missileBtn.classList.toggle('is-locked', paintCount > 0);
+    this.touchElements.missileBtn.classList.toggle('is-in-flight', missilesInFlight);
     this.touchElements.missileBtn.classList.toggle('is-empty', player.missileAmmo <= 0);
 
     if (paintCount > 0) {
@@ -731,12 +967,13 @@ export class TacticalHUD {
       this.missileHintEl.textContent = 'REL';
     } else {
       this.missilePaintBadgeEl.classList.remove('is-visible');
-      this.missileHintEl.textContent = isPainting ? 'SCAN' : 'HOLD';
+      this.missileHintEl.textContent = isPainting ? 'SCAN' : missilesInFlight ? 'LIVE' : 'HOLD';
     }
 
     // Primary FIRE button (Active Vent + Overcharge + Overheat states)
-    const isOvercharge = player.overchargeTimer > 0.01;
-    const isVentWindow = player.ventWindowActive && !isOvercharge;
+    const ventEnabled = this.mechanics.activeVent;
+    const isOvercharge = ventEnabled && player.overchargeTimer > 0.01;
+    const isVentWindow = ventEnabled && player.ventWindowActive && !isOvercharge;
     this.touchElements.fireBtn.classList.toggle('is-pressed', input.firePrimary);
     this.touchElements.fireBtn.classList.toggle('is-overheat', player.laserOverheated && !isVentWindow);
     this.touchElements.fireBtn.classList.toggle('is-vent-window', isVentWindow);
@@ -747,34 +984,39 @@ export class TacticalHUD {
     this.touchElements.specialBtn.classList.toggle('is-pressed', input.fireSpecial);
     this.touchElements.boostBtn.classList.toggle('is-pressed', input.boost);
     this.touchElements.driftBtn.classList.toggle('is-pressed', input.drift || input.brake);
-    this.touchElements.driftBtn.classList.toggle('is-drifting', player.drifting);
+    this.touchElements.driftBtn.classList.toggle('is-drifting', this.mechanics.driftFlip && player.drifting);
     this.touchElements.loopBtn.classList.toggle('is-pressed', player.activeManeuver === 'loop');
     this.touchElements.rollBtn.classList.toggle(
       'is-pressed',
       player.activeManeuver === 'roll_left' || player.activeManeuver === 'roll_right',
     );
-    this.touchElements.rollBtn.classList.toggle('is-threat-alert', player.threatIncoming);
+    this.touchElements.rollBtn.classList.toggle(
+      'is-threat-alert',
+      this.mechanics.perfectDeflect && player.threatIncoming,
+    );
 
     // Mind Grid-Time button
-    const mindPct = Math.round(clamp(player.mindSync, 0, 100));
-    const gridReady = !player.gridTimeActive && player.mindSync >= 40;
-    const fillPct = player.gridTimeActive
-      ? clamp((player.gridTimeRemaining / Math.max(0.5, this.maxGridTimeSeen)) * 100, 0, 100)
-      : mindPct;
+    if (this.mechanics.gridTime) {
+      const mindPct = Math.round(clamp(player.mindSync, 0, 100));
+      const gridReady = !player.gridTimeActive && player.mindSync >= 40;
+      const fillPct = player.gridTimeActive
+        ? clamp((player.gridTimeRemaining / Math.max(0.5, this.maxGridTimeSeen)) * 100, 0, 100)
+        : mindPct;
 
-    this.gridBtnFill.style.transform = `scaleX(${(fillPct / 100).toFixed(3)})`;
-    this.touchElements.gridBtn.classList.toggle('is-ready', gridReady);
-    this.touchElements.gridBtn.classList.toggle('is-active', player.gridTimeActive);
+      this.gridBtnFill.style.transform = `scaleX(${(fillPct / 100).toFixed(3)})`;
+      this.touchElements.gridBtn.classList.toggle('is-ready', gridReady);
+      this.touchElements.gridBtn.classList.toggle('is-active', player.gridTimeActive);
 
-    if (player.gridTimeActive) {
-      this.gridBtnLabel.textContent = 'GRID-TIME';
-      this.gridBtnSub.textContent = `${player.gridTimeRemaining.toFixed(1)}s`;
-    } else if (gridReady) {
-      this.gridBtnLabel.textContent = 'GRID READY';
-      this.gridBtnSub.textContent = `${mindPct}%`;
-    } else {
-      this.gridBtnLabel.textContent = 'MIND';
-      this.gridBtnSub.textContent = `${mindPct}%`;
+      if (player.gridTimeActive) {
+        this.gridBtnLabel.textContent = 'GRID-TIME';
+        this.gridBtnSub.textContent = `${player.gridTimeRemaining.toFixed(1)}s`;
+      } else if (gridReady) {
+        this.gridBtnLabel.textContent = 'GRID READY';
+        this.gridBtnSub.textContent = `${mindPct}%`;
+      } else {
+        this.gridBtnLabel.textContent = 'MIND';
+        this.gridBtnSub.textContent = `${mindPct}%`;
+      }
     }
   }
 
@@ -976,6 +1218,7 @@ export class TacticalHUD {
     enemies: EnemySnapshot[],
     pickups: PickupSnapshot[],
     threats: IncomingThreat[],
+    missiles: MissileSnapshot[],
     camera: THREE.PerspectiveCamera,
     aimLeadWorld: THREE.Vector3 | null,
     input: ControlInput,
@@ -1016,27 +1259,136 @@ export class TacticalHUD {
       );
     }
 
-    // 4. Center dynamic reticle position
+    // 4. Live in-flight player missile tracker diamonds & dashed lead lines to locked targets
+    if (missiles.length > 0) {
+      this.drawMissileMarkers(ctx, missiles, enemies, camera, w, h);
+    }
+
+    // 5. Center dynamic reticle position
     const retX = w * 0.5 + input.stickX * Math.min(34, w * 0.032);
     const retY = h * 0.5 - input.stickY * Math.min(26, h * 0.042);
 
-    // 5. Swarm Paint expanding sensor ring (behind reticle brackets)
+    // 6. Swarm Paint expanding sensor ring (behind reticle brackets)
     if (this.paintRingSmooth > 0.02) {
       this.drawSwarmPaintRing(ctx, retX, retY, player, w, h);
     }
 
-    // 6. Incoming Threat Directional Danger Arcs around reticle
+    // 7. Incoming Threat Directional Danger Arcs around reticle
     if (threats.length > 0) {
       this.drawIncomingThreatArcs(ctx, retX, retY, threats);
     }
 
-    // 7. Lead aim pip & predictor tether
+    // 8. Lead aim pip & predictor tether
     if (aimLeadWorld) {
       this.drawLeadPip(ctx, aimLeadWorld, retX, retY, camera, w, h, player.gridTimeActive);
     }
 
-    // 8. Center reticle, Active Thermal Vent sweet-spot arc, Overcharge, Grid-Time arc & Callouts
+    // 9. Center reticle, Active Thermal Vent sweet-spot arc, Overcharge, Grid-Time arc & Callouts
     this.drawCenterReticle(ctx, retX, retY, player);
+  }
+
+  private drawMissileMarkers(
+    ctx: CanvasRenderingContext2D,
+    missiles: MissileSnapshot[],
+    enemies: EnemySnapshot[],
+    camera: THREE.PerspectiveCamera,
+    w: number,
+    h: number,
+  ): void {
+    ctx.save();
+    for (let i = 0; i < missiles.length; i++) {
+      const m = missiles[i];
+      const mp = this.projectToScreen(m.position, camera, w, h);
+      const missileVisible =
+        mp.inFront && mp.x >= 10 && mp.x <= w - 10 && mp.y >= 10 && mp.y <= h - 10;
+      if (!missileVisible) continue;
+
+      // Subtle dashed lead line connecting missile to its locked enemy if both are on-screen
+      if (m.targetId) {
+        let targetEnemy: EnemySnapshot | null = null;
+        for (let j = 0; j < enemies.length; j++) {
+          if (enemies[j].id === m.targetId && enemies[j].alive) {
+            targetEnemy = enemies[j];
+            break;
+          }
+        }
+        if (targetEnemy) {
+          const ep = this.projectToScreen(targetEnemy.position, camera, w, h);
+          const enemyVisible =
+            ep.inFront && ep.x >= 10 && ep.x <= w - 10 && ep.y >= 10 && ep.y <= h - 10;
+          if (enemyVisible) {
+            const dx = ep.x - mp.x;
+            const dy = ep.y - mp.y;
+            const dist = Math.hypot(dx, dy);
+            if (dist > 18) {
+              const ux = dx / dist;
+              const uy = dy / dist;
+              ctx.save();
+              ctx.strokeStyle = 'rgba(255, 160, 44, 0.56)';
+              ctx.lineWidth = 1.15;
+              ctx.setLineDash([4, 4]);
+              ctx.lineDashOffset = -(this.animClock * 42);
+              ctx.beginPath();
+              ctx.moveTo(mp.x + ux * 9, mp.y + uy * 9);
+              ctx.lineTo(ep.x - ux * 14, ep.y - uy * 14);
+              ctx.stroke();
+              ctx.setLineDash([]);
+              ctx.restore();
+            }
+          }
+        }
+      }
+
+      // Sharp glowing fiery amber-orange mini diamond
+      const pulse = 1 + Math.sin(this.animClock * 22 + i * 1.7) * 0.14;
+      const r = 6.2 * pulse;
+      const mx = mp.x;
+      const my = mp.y;
+
+      // Dark smoked backing halo for daylight canyon contrast
+      ctx.strokeStyle = 'rgba(12, 6, 2, 0.72)';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(mx, my - r);
+      ctx.lineTo(mx + r, my);
+      ctx.lineTo(mx, my + r);
+      ctx.lineTo(mx - r, my);
+      ctx.closePath();
+      ctx.stroke();
+
+      // Fiery amber-orange outline & warm inner core
+      ctx.strokeStyle = '#ff9d2e';
+      ctx.fillStyle = 'rgba(255, 118, 20, 0.3)';
+      ctx.shadowColor = '#ff7b1c';
+      ctx.shadowBlur = 10;
+      ctx.lineWidth = 1.65;
+      ctx.beginPath();
+      ctx.moveTo(mx, my - r);
+      ctx.lineTo(mx + r, my);
+      ctx.lineTo(mx, my + r);
+      ctx.lineTo(mx - r, my);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Hot white-gold center spark
+      ctx.fillStyle = '#fff2cf';
+      ctx.beginPath();
+      ctx.arc(mx, my, 1.7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+
+      // Crisp MSL micro-tag
+      ctx.font = '700 8.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      const labelY = my - r - 3;
+      ctx.fillStyle = 'rgba(10, 6, 4, 0.8)';
+      ctx.fillRect(mx - 11.5, labelY - 9.5, 23, 10);
+      ctx.fillStyle = '#ffc15e';
+      ctx.fillText('MSL', mx, labelY);
+    }
+    ctx.restore();
   }
 
   private projectToScreen(
@@ -1701,12 +2053,13 @@ export class TacticalHUD {
 
     const hasKill = player.killConfirmTimer > 0.01;
     const hasHit = player.hitConfirmTimer > 0.01;
-    const isOvercharge = player.overchargeTimer > 0.01;
-    const isVentWindow = player.ventWindowActive && !isOvercharge;
-    const isVentJam = player.ventFeedback === 'jam' && player.ventFeedbackTimer > 0.01;
+    const ventEnabled = this.mechanics.activeVent;
+    const isOvercharge = ventEnabled && player.overchargeTimer > 0.01;
+    const isVentWindow = ventEnabled && player.ventWindowActive && !isOvercharge;
+    const isVentJam = ventEnabled && player.ventFeedback === 'jam' && player.ventFeedbackTimer > 0.01;
 
     // Perfect deflect ripple ring!
-    if (player.perfectDeflectTimer > 0.01) {
+    if (this.mechanics.perfectDeflect && player.perfectDeflectTimer > 0.01) {
       const dt = clamp(player.perfectDeflectTimer / 0.65, 0, 1);
       const ripR = 26 + (1 - dt) * 44;
       ctx.save();
@@ -1782,7 +2135,7 @@ export class TacticalHUD {
     ctx.fill();
 
     // =========================================================================
-    // ACTIVE THERMAL VENT CURVED HEAT ARC (right/bottom side of center reticle)
+    // CURVED LASER HEAT ARC (with Active Thermal Vent sweet-spot when enabled)
     // =========================================================================
     const arcR = 27.5;
     const arcStart = -Math.PI * 0.32; // heat = 1.0 (top-right)
@@ -1819,7 +2172,7 @@ export class TacticalHUD {
       ctx.shadowBlur = 0;
     } else {
       const heat = clamp(player.laserHeat, 0, 1);
-      const showSweetSpot = heat > 0.35 || isVentWindow;
+      const showSweetSpot = ventEnabled && (heat > 0.35 || isVentWindow);
 
       // Highlight [ventZoneMin..ventZoneMax] cyan sweet-spot notch on the arc!
       if (showSweetSpot && player.ventZoneMax > player.ventZoneMin) {
@@ -1887,7 +2240,7 @@ export class TacticalHUD {
     // LEFT OUTER ARC: GRID-TIME COUNTDOWN OR ACTIVE MANEUVER PROGRESS
     // =========================================================================
     const leftSpan = Math.PI * 0.56;
-    if (player.gridTimeActive) {
+    if (this.mechanics.gridTime && player.gridTimeActive) {
       const gtRatio = clamp(player.gridTimeRemaining / Math.max(0.5, this.maxGridTimeSeen), 0, 1);
       ctx.strokeStyle = 'rgba(4, 10, 20, 0.55)';
       ctx.lineWidth = 4.6;
@@ -1966,7 +2319,7 @@ export class TacticalHUD {
         7,
         15,
       );
-    } else if (player.gridTimeActive) {
+    } else if (this.mechanics.gridTime && player.gridTimeActive) {
       this.drawPillBadge(
         ctx,
         0,
@@ -1985,7 +2338,7 @@ export class TacticalHUD {
     // =========================================================================
     let topCursorY = -36;
 
-    if (player.threatIncoming) {
+    if (this.mechanics.perfectDeflect && player.threatIncoming) {
       const pulse = Math.sin(this.animClock * 20) > 0;
       this.drawPillBadge(
         ctx,
@@ -2113,7 +2466,7 @@ export class TacticalHUD {
           <div class="hud-radar-caption">3D SCOPE · 1.2KM</div>
         </div>
 
-        <!-- Top-Center: Mission Objective Strip + Collapsible Radio Comms -->
+        <!-- Top-Center: Mission Objective Strip / Ace Rival Boss Bar + Radio Comms -->
         <div class="hud-top-center">
           <div class="hud-mission-strip">
             <span class="hud-wave-badge">W1</span>
@@ -2134,6 +2487,27 @@ export class TacticalHUD {
                 <span class="hud-hostiles-count hud-mono">3/3</span>
               </div>
               <div class="hud-hostiles-pips"></div>
+            </div>
+
+            <div class="hud-boss-block" style="display:none">
+              <div class="hud-boss-header">
+                <span class="hud-boss-name">VFP UNSOLICITED ADVICE // ACE</span>
+                <span class="hud-boss-readout hud-mono">
+                  <span class="hud-boss-shd-pct">SHD 100%</span>
+                  <span class="hud-boss-sep">·</span>
+                  <span class="hud-boss-hull-pct">HULL 100%</span>
+                </span>
+              </div>
+              <div class="hud-boss-bars">
+                <div class="hud-bar-track hud-boss-shield-track">
+                  <div class="hud-bar-fill hud-boss-trail hud-boss-shield-trail"></div>
+                  <div class="hud-bar-fill hud-boss-shield-fill"></div>
+                </div>
+                <div class="hud-bar-track hud-boss-hull-track">
+                  <div class="hud-bar-fill hud-boss-trail hud-boss-hull-trail"></div>
+                  <div class="hud-bar-fill hud-boss-hull-fill"></div>
+                </div>
+              </div>
             </div>
 
             <div class="hud-sandbox-banner" style="display:none">
@@ -2297,7 +2671,7 @@ export class TacticalHUD {
               </button>
 
               <button type="button" class="touch-btn touch-btn-drift" data-touch="drift">
-                <span class="touch-btn-label">DRF</span>
+                <span class="touch-btn-label touch-drift-label">BRK</span>
               </button>
 
               <button type="button" class="touch-btn touch-btn-missile" data-touch="missile">
@@ -2334,7 +2708,7 @@ export class TacticalHUD {
           <h1 class="hud-title-wordmark">WING</h1>
           <div class="hud-title-sub">VX-9 VALKYRIE // EMBEDDED SHIP MIND ONLINE</div>
           <p class="hud-title-premise">
-            Defend <strong>GSV Reasonable Force</strong> from incoming raiders with your embedded Ship Mind.
+            Challenge an enemy Ace 1-on-1 or defend <strong>GSV Reasonable Force</strong> with your embedded Ship Mind.
           </p>
 
           <!-- Arena Selector 2-Pill -->
@@ -2350,24 +2724,26 @@ export class TacticalHUD {
           </div>
 
           <div class="hud-title-actions">
-            <button type="button" class="hud-cta hud-btn-primary" data-action="start-mission1">
-              LAUNCH MISSION 1
+            <button type="button" class="hud-cta hud-btn-primary hud-btn-duel" data-action="start-duel">
+              1v1 ACE DUEL
             </button>
-            <button type="button" class="hud-cta hud-btn-secondary" data-action="start-sandbox">
-              FLIGHT FEEL SANDBOX
+            <button type="button" class="hud-cta hud-btn-secondary" data-action="start-mission1">
+              MISSION 1 · 3v1
+            </button>
+            <button type="button" class="hud-cta hud-btn-ghost hud-btn-tertiary" data-action="start-sandbox">
+              SANDBOX
             </button>
           </div>
 
           <div class="hud-key-hints hud-mono">
             <span><kbd>WASD</kbd> Steer</span>
-            <span><kbd>SPACE</kbd> Fire/Vent</span>
+            <span><kbd>SPACE</kbd> Fire</span>
             <span><kbd>HOLD F</kbd> Swarm Missiles</span>
-            <span><kbd>V</kbd> Special</span>
             <span><kbd>SHIFT</kbd> Boost</span>
-            <span><kbd>C</kbd> Drift</span>
+            <span><kbd>C</kbd> Brake</span>
             <span><kbd>Q</kbd> Loop</span>
-            <span><kbd>E</kbd> Deflect Roll</span>
-            <span><kbd>G</kbd> Grid-Time</span>
+            <span><kbd>E</kbd> Roll</span>
+            <span><kbd>T</kbd> Flight Lab</span>
           </div>
         </div>
       </div>
@@ -2389,7 +2765,7 @@ export class TacticalHUD {
               <strong class="hud-stat-val hud-mono" data-stat="time">00:00</strong>
             </div>
             <div class="hud-stat-cell">
-              <span class="hud-stat-label">GSV HULL</span>
+              <span class="hud-stat-label" data-stat-label="cruiser">GSV HULL</span>
               <strong class="hud-stat-val hud-mono" data-stat="cruiser">100%</strong>
             </div>
             <div class="hud-stat-cell">

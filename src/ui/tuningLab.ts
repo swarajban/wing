@@ -52,11 +52,93 @@ const ARENAS: ReadonlyArray<{ id: ArenaBiome; label: string; sub: string }> = [
 ];
 
 const MECHANIC_DEFS: ReadonlyArray<{ key: MechanicKey; label: string; hint: string }> = [
-  { key: 'activeVent', label: 'Active Thermal Vent', hint: 'Gears reload' },
   { key: 'swarmPaint', label: 'Swarm Paint Missiles', hint: 'Hold-to-lock' },
+  { key: 'activeVent', label: 'Active Thermal Vent', hint: 'Gears reload' },
   { key: 'perfectDeflect', label: 'Perfect-Deflect Roll', hint: 'Reflect + shield' },
-  { key: 'gridTime', label: 'Mind Grid-Time', hint: 'Slow-mo overclock' },
   { key: 'driftFlip', label: 'Kinetic Drift-Flip', hint: '180° power-slide' },
+  { key: 'gridTime', label: 'Mind Grid-Time', hint: 'Slow-mo overclock' },
+  { key: 'fpsSpecials', label: 'FPS Specials', hint: 'Limpet / EMP / Bomb loadout' },
+];
+
+interface FocusPreset {
+  id: string;
+  label: string;
+  mechanics: MechanicsToggles;
+}
+
+const GUIDED_FOCUS_PRESETS: ReadonlyArray<FocusPreset> = [
+  {
+    id: 'missiles',
+    label: '1: Missiles',
+    mechanics: {
+      swarmPaint: true,
+      activeVent: false,
+      perfectDeflect: false,
+      driftFlip: false,
+      gridTime: false,
+      fpsSpecials: false,
+    },
+  },
+  {
+    id: 'vent',
+    label: '2: +Vent',
+    mechanics: {
+      swarmPaint: true,
+      activeVent: true,
+      perfectDeflect: false,
+      driftFlip: false,
+      gridTime: false,
+      fpsSpecials: false,
+    },
+  },
+  {
+    id: 'deflect',
+    label: '3: +Deflect',
+    mechanics: {
+      swarmPaint: true,
+      activeVent: false,
+      perfectDeflect: true,
+      driftFlip: false,
+      gridTime: false,
+      fpsSpecials: false,
+    },
+  },
+  {
+    id: 'drift',
+    label: '4: +Drift',
+    mechanics: {
+      swarmPaint: true,
+      activeVent: false,
+      perfectDeflect: false,
+      driftFlip: true,
+      gridTime: false,
+      fpsSpecials: false,
+    },
+  },
+  {
+    id: 'grid',
+    label: '5: +Grid',
+    mechanics: {
+      swarmPaint: true,
+      activeVent: false,
+      perfectDeflect: false,
+      driftFlip: false,
+      gridTime: true,
+      fpsSpecials: false,
+    },
+  },
+  {
+    id: 'all',
+    label: 'All On',
+    mechanics: {
+      swarmPaint: true,
+      activeVent: true,
+      perfectDeflect: true,
+      driftFlip: true,
+      gridTime: true,
+      fpsSpecials: true,
+    },
+  },
 ];
 
 const PRESETS: ReadonlyArray<{ id: FlightPresetId; label: string }> = [
@@ -190,10 +272,11 @@ export class TuningLab {
   private readonly callbacks: TuningLabCallbacks;
   private tuning: FlightTuning;
   private open = false;
-  private activeMode: GameMode = 'mission1';
+  private activeMode: GameMode = 'duel';
 
   private readonly drawerEl: HTMLElement;
   private readonly arenaButtons: Map<ArenaBiome, HTMLButtonElement> = new Map();
+  private readonly focusButtons: Map<string, HTMLButtonElement> = new Map();
   private readonly mechanicInputs: Map<MechanicKey, HTMLInputElement> = new Map();
   private readonly presetButtons: Map<FlightPresetId, HTMLButtonElement> = new Map();
   private readonly modeButtons: Map<GameMode, HTMLButtonElement> = new Map();
@@ -240,6 +323,18 @@ export class TuningLab {
       });
     }
 
+    // Guided Focus quick-presets
+    for (let i = 0; i < GUIDED_FOCUS_PRESETS.length; i++) {
+      const preset = GUIDED_FOCUS_PRESETS[i];
+      const btn = this.q<HTMLButtonElement>(`[data-focus="${preset.id}"]`);
+      this.focusButtons.set(preset.id, btn);
+      btn.addEventListener('click', () => {
+        this.tuning.mechanics = { ...preset.mechanics };
+        this.renderMechanicsState();
+        this.emitChange();
+      });
+    }
+
     // Combat Mechanics Lab toggles
     for (let i = 0; i < MECHANIC_DEFS.length; i++) {
       const def = MECHANIC_DEFS[i];
@@ -247,6 +342,7 @@ export class TuningLab {
       this.mechanicInputs.set(def.key, input);
       input.addEventListener('change', () => {
         this.tuning.mechanics[def.key] = input.checked;
+        this.renderFocusState();
         this.emitChange();
       });
     }
@@ -263,8 +359,8 @@ export class TuningLab {
       });
     }
 
-    // Mode buttons
-    const modes: GameMode[] = ['mission1', 'sandbox'];
+    // Mode buttons (3-pill grid: 1v1 Duel, Mission 1, Sandbox)
+    const modes: GameMode[] = ['duel', 'mission1', 'sandbox'];
     for (let i = 0; i < modes.length; i++) {
       const mode = modes[i];
       const btn = this.q<HTMLButtonElement>(`[data-mode="${mode}"]`);
@@ -276,7 +372,7 @@ export class TuningLab {
       });
     }
 
-    // Respawn wave button
+    // Respawn button
     this.q<HTMLButtonElement>('[data-action="respawn-wave"]').addEventListener('click', () => {
       this.callbacks.onRespawnWave();
     });
@@ -347,6 +443,11 @@ export class TuningLab {
     this.renderState();
   }
 
+  public setActiveMode(mode: GameMode): void {
+    this.activeMode = mode;
+    this.renderModeState();
+  }
+
   private q<T extends HTMLElement>(selector: string): T {
     const el = this.root.querySelector<T>(selector);
     if (!el) {
@@ -361,10 +462,7 @@ export class TuningLab {
 
   private renderState(): void {
     this.renderArenaState();
-
-    this.mechanicInputs.forEach((input, key) => {
-      input.checked = this.tuning.mechanics[key];
-    });
+    this.renderMechanicsState();
 
     this.presetButtons.forEach((btn, id) => {
       btn.classList.toggle('is-active', this.tuning.preset === id);
@@ -383,6 +481,32 @@ export class TuningLab {
     this.renderQualityState();
   }
 
+  private renderMechanicsState(): void {
+    this.mechanicInputs.forEach((input, key) => {
+      input.checked = this.tuning.mechanics[key];
+    });
+    this.renderFocusState();
+  }
+
+  private renderFocusState(): void {
+    const m = this.tuning.mechanics;
+    for (let i = 0; i < GUIDED_FOCUS_PRESETS.length; i++) {
+      const preset = GUIDED_FOCUS_PRESETS[i];
+      const btn = this.focusButtons.get(preset.id);
+      if (!btn) continue;
+      const pm = preset.mechanics;
+      const matches =
+        m.swarmPaint === pm.swarmPaint &&
+        m.activeVent === pm.activeVent &&
+        m.perfectDeflect === pm.perfectDeflect &&
+        m.driftFlip === pm.driftFlip &&
+        m.gridTime === pm.gridTime &&
+        m.fpsSpecials === pm.fpsSpecials;
+      btn.classList.toggle('is-active', matches);
+      btn.setAttribute('aria-pressed', matches ? 'true' : 'false');
+    }
+  }
+
   private renderArenaState(): void {
     this.arenaButtons.forEach((btn, arena) => {
       const active = this.tuning.arena === arena;
@@ -393,7 +517,9 @@ export class TuningLab {
 
   private renderModeState(): void {
     this.modeButtons.forEach((btn, mode) => {
-      btn.classList.toggle('is-active', this.activeMode === mode);
+      const active = this.activeMode === mode;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
   }
 
@@ -419,6 +545,10 @@ export class TuningLab {
           <span class="lab-arena-sub">${a.sub}</span>
         </button>
       `,
+    ).join('');
+
+    const focusHtml = GUIDED_FOCUS_PRESETS.map(
+      (f) => `<button type="button" class="lab-pill lab-focus-pill" data-focus="${f.id}" aria-pressed="false">${f.label}</button>`,
     ).join('');
 
     const mechanicsHtml = MECHANIC_DEFS.map(
@@ -515,6 +645,12 @@ export class TuningLab {
 
           <section class="lab-section">
             <div class="lab-section-title">COMBAT MECHANICS LAB</div>
+            <div class="lab-focus-block">
+              <div class="lab-focus-eyebrow">GUIDED FOCUS</div>
+              <div class="lab-pill-grid lab-pill-grid-3 lab-focus-grid">
+                ${focusHtml}
+              </div>
+            </div>
             <div class="lab-toggles lab-mechanics-list">
               ${mechanicsHtml}
             </div>
@@ -530,12 +666,13 @@ export class TuningLab {
           <section class="lab-section">
             <div class="lab-section-title">SORTIE MODE</div>
             <div class="lab-mode-bar">
-              <div class="lab-pill-grid lab-pill-grid-2">
-                <button type="button" class="lab-pill is-active" data-mode="mission1">Mission 1</button>
-                <button type="button" class="lab-pill" data-mode="sandbox">Sandbox</button>
+              <div class="lab-pill-grid lab-pill-grid-3">
+                <button type="button" class="lab-pill is-active" data-mode="duel" aria-pressed="true">1v1 Duel</button>
+                <button type="button" class="lab-pill" data-mode="mission1" aria-pressed="false">Mission 1</button>
+                <button type="button" class="lab-pill" data-mode="sandbox" aria-pressed="false">Sandbox</button>
               </div>
               <button type="button" class="lab-respawn-btn" data-action="respawn-wave">
-                Respawn Wave
+                Respawn
               </button>
             </div>
           </section>

@@ -21,7 +21,7 @@ import { CombatSystem } from './combat/combatSystem';
 import { TacticalHUD } from './ui/hud';
 import { TuningLab } from './ui/tuningLab';
 
-const TUNING_STORAGE_KEY = 'wing_valkyrie_tuning_v3';
+const TUNING_STORAGE_KEY = 'wing_valkyrie_tuning_v4';
 
 const ORBITAL_CRUISER_POS = new THREE.Vector3(0, -35, -460);
 const PLANETARY_CRUISER_POS = new THREE.Vector3(0, 260, -520);
@@ -199,9 +199,11 @@ function bootstrap(): void {
   const startSession = (mode: GameMode, arena?: ArenaBiome) => {
     audio.unlock();
     const targetArena = arena ?? tuning.arena;
+    mission.mode = mode;
     applyArenaBiome(targetArena, true);
     combat.startMission(mode, mission, player);
     hud.showTitle(false);
+    tuningLab.setActiveMode(mode);
     tuningLab.setOpen(false);
     inputManager.setTuningOpen(false);
   };
@@ -232,6 +234,7 @@ function bootstrap(): void {
   });
 
   hud.setAudioMuted(!tuning.audioEnabled);
+  hud.setMechanics(tuning.mechanics);
   inputManager.bindTouchControls(hud.getTouchElements());
 
   const tuningLab = new TuningLab(tuningRoot, tuning, {
@@ -240,6 +243,7 @@ function bootstrap(): void {
       tuning = nextTuning;
       audio.setEnabled(tuning.audioEnabled);
       hud.setAudioMuted(!tuning.audioEnabled);
+      hud.setMechanics(tuning.mechanics);
       applyGraphicsQuality();
       saveTuning(tuning);
       if (arenaChanged) {
@@ -362,7 +366,7 @@ function bootstrap(): void {
       cameraRig.update(realDt, player, tuning, 'title', elapsed);
       audio.updateEngine(0, false, 1.0, false);
 
-      hud.update(player, mission, [], [], [], camera, null, input);
+      hud.update(player, mission, [], [], [], [], camera, null, input);
     } else if (mission.phase === 'active') {
       // Visceral micro-hitstop on Perfect Deflect
       if (player.hitstopTimer > 0) {
@@ -371,8 +375,9 @@ function bootstrap(): void {
         const enemies = combat.getEnemySnapshots(player.position);
         const pickups = combat.getPickupSnapshots();
         const threats = combat.getIncomingThreats();
+        const missiles = combat.getMissileSnapshots();
         const leadWorld = combat.getAimLeadPoint(player.lockTargetId, player.position);
-        hud.update(player, mission, enemies, pickups, threats, camera, leadWorld, input);
+        hud.update(player, mission, enemies, pickups, threats, missiles, camera, leadWorld, input);
       } else {
         const timeScale = player.gridTimeActive ? 0.34 : 1.0;
         const worldDt = realDt * timeScale;
@@ -450,8 +455,9 @@ function bootstrap(): void {
         const enemies = combat.getEnemySnapshots(player.position);
         const pickups = combat.getPickupSnapshots();
         const threats = combat.getIncomingThreats();
+        const missiles = combat.getMissileSnapshots();
         const leadWorld = combat.getAimLeadPoint(player.lockTargetId, player.position);
-        hud.update(player, mission, enemies, pickups, threats, camera, leadWorld, input);
+        hud.update(player, mission, enemies, pickups, threats, missiles, camera, leadWorld, input);
       }
     } else {
       // Victory or Defeat cinematic glide
@@ -470,7 +476,7 @@ function bootstrap(): void {
 
       const enemies = combat.getEnemySnapshots(player.position);
       const pickups = combat.getPickupSnapshots();
-      hud.update(player, mission, enemies, pickups, [], camera, null, input);
+      hud.update(player, mission, enemies, pickups, [], [], camera, null, input);
     }
 
     inputManager.consumeOneShots();

@@ -9,6 +9,7 @@ import type {
   GameMode,
   IncomingThreat,
   ManeuverType,
+  MissileSnapshot,
   MissionState,
   PickupSnapshot,
   PlayerState,
@@ -28,6 +29,20 @@ type ProjectileKind =
   | 'limpet'
   | 'bomb';
 
+interface MissileRibbon {
+  mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial>;
+  geometry: THREE.BufferGeometry;
+  material: THREE.MeshBasicMaterial;
+  positions: Float32Array;
+  colors: Float32Array;
+  points: THREE.Vector3[];
+  sampleTimer: number;
+  fading: boolean;
+  fadeAge: number;
+  fadeDuration: number;
+  baseOpacity: number;
+}
+
 interface Projectile {
   id: string;
   kind: ProjectileKind;
@@ -43,6 +58,9 @@ interface Projectile {
   proxMine: boolean;
   trailTimer: number;
   pulsePhase: number;
+  stage2Ignited?: boolean;
+  flareGroup?: THREE.Group;
+  ribbon?: MissileRibbon;
 }
 
 interface PendingSalvoMissile {
@@ -67,6 +85,8 @@ interface EnemyEntity {
   shieldRegenDelay: number;
   shieldFlash: number;
   alive: boolean;
+  isAceDuel: boolean;
+  halfHullAnnounced: boolean;
   aiState: 'strafe_cruiser' | 'dogfight' | 'evade' | 'stunned';
   stateTimer: number;
   stunnedTimer: number;
@@ -107,6 +127,20 @@ interface PendingRadio {
 
 const SPEAKER_MIND = 'ROU Subtlety Optional';
 const SPEAKER_CRUISER = 'GSV Reasonable Force';
+
+const DUEL_ACE_NAMES = [
+  'VFP Unsolicited Advice // ACE',
+  'VFP Aggressive Negotiations // ACE',
+  'VFP Terminal Velocity // ACE',
+  'VFP Gravity Optional // ACE',
+];
+
+const DUEL_ACE_TAUNTS = [
+  'One on one, Subtlety Optional? Adorable. Try keeping up.',
+  "You scratched my wingmate's paint. Let's negotiate up close.",
+  'Impressive reflexes, Subtlety Optional. Let us see how you handle real velocity.',
+  'Two Minds, open sky, zero mercy. Try not to blink.',
+];
 
 const MISSION1_RAIDER_NAMES = [
   'VFP Aggressive Negotiations',
@@ -158,9 +192,10 @@ const ENEMY_LASER_SPEED = 215;
 const ENEMY_TORPEDO_SPEED = 135;
 const DEFLECT_COUNTER_SPEED = 420;
 const CRUISER_FLAK_SPEED = 360;
-const MISSILE_SPEED = 305;
+const MISSILE_SPEED = 295;
 const LIMPET_SPEED = 260;
 const BOMB_SPEED = 175;
+const RIBBON_SEGMENTS = 32;
 
 const SPECIAL_ORDER: SpecialWeaponType[] = ['limpet', 'emp', 'bomb'];
 
@@ -174,8 +209,9 @@ export class CombatSystem {
   private readonly combatRoot = new THREE.Group();
   private readonly enemies: EnemyEntity[] = [];
   private readonly projectiles: Projectile[] = [];
+  private readonly lingeringRibbons: MissileRibbon[] = [];
   private readonly pickups: PickupEntity[] = [];
-  private readonly pendingSalvo: PendingSalvoMissile[] = [];
+  private readonly pendingMissileQueue: PendingSalvoMissile[] = [];
   private readonly incomingThreats: IncomingThreat[] = [];
   private readonly announcedThreatIds = new Set<string>();
 
@@ -189,8 +225,12 @@ export class CombatSystem {
   private readonly enemyTorpHaloGeo = new THREE.TorusGeometry(1.85, 0.16, 6, 20);
   private readonly counterOuterGeo = new THREE.CylinderGeometry(0.46, 0.46, 17.0, 6, 1, true);
   private readonly flakGeo = new THREE.CylinderGeometry(0.22, 0.22, 11.5, 6, 1, true);
-  private readonly missileBodyGeo = new THREE.ConeGeometry(0.45, 3.6, 8);
-  private readonly missileGlowGeo = new THREE.SphereGeometry(0.7, 10, 8);
+  private readonly missileBodyGeo = new THREE.CylinderGeometry(0.56, 0.72, 3.8, 8);
+  private readonly missileNoseGeo = new THREE.ConeGeometry(0.56, 1.8, 8);
+  private readonly missileBandGeo = new THREE.CylinderGeometry(0.66, 0.68, 0.55, 8);
+  private readonly missileFinGeo = new THREE.BoxGeometry(2.15, 1.05, 0.14);
+  private readonly missileFlareCoreGeo = new THREE.SphereGeometry(0.95, 10, 8);
+  private readonly missileFlareOuterGeo = new THREE.SphereGeometry(1.0, 10, 8);
   private readonly limpetCoreGeo = new THREE.SphereGeometry(0.95, 12, 10);
   private readonly limpetRingGeo = new THREE.TorusGeometry(1.55, 0.14, 6, 20);
   private readonly bombCoreGeo = new THREE.SphereGeometry(1.45, 14, 12);
@@ -263,12 +303,28 @@ export class CombatSystem {
     depthWrite: false,
   });
   private readonly missileBodyMat = new THREE.MeshBasicMaterial({
-    color: 0xe6fbff,
+    color: 0xf7fbff,
   });
-  private readonly missileGlowMat = new THREE.MeshBasicMaterial({
-    color: 0x55e6ff,
+  private readonly missileNoseMat = new THREE.MeshBasicMaterial({
+    color: 0x1c222e,
+  });
+  private readonly missileBandMat = new THREE.MeshBasicMaterial({
+    color: 0xff5424,
+  });
+  private readonly missileFlareCoreMat = new THREE.MeshBasicMaterial({
+    color: 0xfff8dc,
+  });
+  private readonly missileFlareOuterMat = new THREE.MeshBasicMaterial({
+    color: 0xff881c,
     transparent: true,
-    opacity: 0.92,
+    opacity: 0.94,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  private readonly missileFlareHaloMat = new THREE.MeshBasicMaterial({
+    color: 0xff5200,
+    transparent: true,
+    opacity: 0.46,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
@@ -322,6 +378,10 @@ export class CombatSystem {
   private primaryCooldown = 0;
   private specialCooldown = 0;
   private barrelToggle = 0;
+  private missilePylonToggle = 0;
+  private missileHitstopCooldown = 0;
+  private recentMissileHitTimer = 0;
+  private recentMissileHitCount = 0;
   private missileRegenTimer = 0;
   private limpetRegenTimer = 0;
   private bombRegenTimer = 0;
@@ -348,6 +408,10 @@ export class CombatSystem {
   private entityCounter = 0;
   private pendingRadio: PendingRadio | null = null;
 
+  // Last known player transform for spawning Wave 2+ Duel rivals right ahead
+  private readonly lastPlayerPos = new THREE.Vector3(0, 0, 0);
+  private readonly lastPlayerQuat = new THREE.Quaternion();
+
   // Scratch vectors & matrices to minimize GC pressure
   private readonly tmpVecA = new THREE.Vector3();
   private readonly tmpVecB = new THREE.Vector3();
@@ -356,6 +420,9 @@ export class CombatSystem {
   private readonly tmpForward = new THREE.Vector3();
   private readonly tmpRight = new THREE.Vector3();
   private readonly tmpUp = new THREE.Vector3();
+  private readonly ribbonTan = new THREE.Vector3();
+  private readonly ribbonSideA = new THREE.Vector3();
+  private readonly ribbonSideB = new THREE.Vector3();
   private readonly orientX = new THREE.Vector3();
   private readonly orientY = new THREE.Vector3();
   private readonly orientZ = new THREE.Vector3();
@@ -388,6 +455,9 @@ export class CombatSystem {
   ): void {
     this.clear();
 
+    this.lastPlayerPos.copy(player.position);
+    this.lastPlayerQuat.copy(player.quaternion);
+
     mission.mode = mode;
     mission.phase = 'active';
     mission.waveNumber = 1;
@@ -400,7 +470,13 @@ export class CombatSystem {
     mission.cruiserHull = mission.cruiserMaxHull;
     mission.outOfBoundsWarning = false;
 
-    if (mode === 'mission1') {
+    if (mode === 'duel') {
+      mission.missionTitle =
+        mission.arena === 'planetary'
+          ? '1v1 ACE DUEL // AEGIS CANYON'
+          : '1v1 ACE DUEL // ORBITAL';
+      mission.objectiveText = `Defeat Ace Rival: ${DUEL_ACE_NAMES[0]}`;
+    } else if (mode === 'mission1') {
       mission.missionTitle =
         mission.arena === 'planetary'
           ? 'INTERCEPT: AEGIS CANYON DEFENSE'
@@ -460,6 +536,10 @@ export class CombatSystem {
     this.primaryCooldown = 0;
     this.specialCooldown = 0;
     this.barrelToggle = 0;
+    this.missilePylonToggle = 0;
+    this.missileHitstopCooldown = 0;
+    this.recentMissileHitTimer = 0;
+    this.recentMissileHitCount = 0;
     this.missileRegenTimer = 0;
     this.limpetRegenTimer = 0;
     this.bombRegenTimer = 0;
@@ -479,35 +559,60 @@ export class CombatSystem {
     this.firstKillAnnounced = false;
     this.pendingRadio = null;
 
-    // Spawn initial wing of 3 raiders
-    this.spawnRaiderWave(mission, 3, true);
-
-    if (mode === 'mission1') {
+    if (mode === 'duel') {
+      // Spawn EXACTLY ONE imposing Ace Rival right ahead for a classic head-on pass!
+      const ace = this.spawnAceDuelRival(mission, player.position, player.quaternion);
       this.setRadio(
         mission,
-        SPEAKER_CRUISER,
-        'Subtlety Optional, three VFP raiders inbound on our flank—kindly discourage them.',
-        4.6,
+        ace.name.toUpperCase(),
+        DUEL_ACE_TAUNTS[0],
+        5.4,
       );
-      this.pendingRadio = {
-        delay: 4.8,
-        speaker: SPEAKER_MIND,
-        message: 'Three hostile pickets? Hold MSL to paint targets, Roll on red threat arcs. Weapons hot!',
-        duration: 4.4,
-      };
     } else {
-      this.setRadio(
-        mission,
-        SPEAKER_MIND,
-        'Flight Lab online. Grid-Time charged to 100%—go test Active Vents, Swarm Missiles & Limpets.',
-        5.0,
-      );
+      // Spawn initial wing of 3 raiders
+      this.spawnRaiderWave(mission, 3, true);
+
+      if (mode === 'mission1') {
+        this.setRadio(
+          mission,
+          SPEAKER_CRUISER,
+          'Subtlety Optional, three VFP raiders inbound on our flank—kindly discourage them.',
+          4.6,
+        );
+        this.pendingRadio = {
+          delay: 4.8,
+          speaker: SPEAKER_MIND,
+          message: 'Three hostile pickets? Hold MSL to paint targets, Roll on red threat arcs. Weapons hot!',
+          duration: 4.4,
+        };
+      } else {
+        this.setRadio(
+          mission,
+          SPEAKER_MIND,
+          'Flight Lab online. Grid-Time charged to 100%—go test Active Vents, Swarm Missiles & Limpets.',
+          5.0,
+        );
+      }
     }
   }
 
   public spawnNextWave(mission: MissionState): void {
     mission.waveNumber += 1;
     mission.phase = 'active';
+
+    if (mission.mode === 'duel') {
+      const ace = this.spawnAceDuelRival(
+        mission,
+        this.lastPlayerPos,
+        this.lastPlayerQuat,
+      );
+      mission.objectiveText = `Round ${mission.waveNumber} — Defeat ${ace.name}`;
+      const taunt =
+        DUEL_ACE_TAUNTS[(mission.waveNumber - 1) % DUEL_ACE_TAUNTS.length];
+      this.setRadio(mission, ace.name.toUpperCase(), taunt, 5.2);
+      return;
+    }
+
     const count =
       mission.mode === 'sandbox' ? 3 : Math.min(6, 2 + mission.waveNumber);
     this.spawnRaiderWave(mission, count, false);
@@ -554,6 +659,9 @@ export class CombatSystem {
     const step = Math.min(dt, 0.05);
     const realStep = Math.min(realDt, 0.05);
 
+    this.lastPlayerPos.copy(player.position);
+    this.lastPlayerQuat.copy(player.quaternion);
+
     // Decay HUD flashes & timers smoothly in real time
     player.damageFlash = Math.max(0, player.damageFlash - realStep * 2.4);
     player.shieldFlash = Math.max(0, player.shieldFlash - realStep * 2.8);
@@ -575,6 +683,13 @@ export class CombatSystem {
     this.deflectQuipCooldown = Math.max(0, this.deflectQuipCooldown - realStep);
     this.shieldQuipCooldown = Math.max(0, this.shieldQuipCooldown - realStep);
     this.deflectRewardCooldown = Math.max(0, this.deflectRewardCooldown - realStep);
+    this.missileHitstopCooldown = Math.max(0, this.missileHitstopCooldown - realStep);
+    if (this.recentMissileHitTimer > 0) {
+      this.recentMissileHitTimer = Math.max(0, this.recentMissileHitTimer - realStep);
+      if (this.recentMissileHitTimer <= 0) {
+        this.recentMissileHitCount = 0;
+      }
+    }
 
     // Delayed follow-up radio comms
     if (this.pendingRadio) {
@@ -590,6 +705,9 @@ export class CombatSystem {
 
     // Keep cruiser position synced into mission state
     mission.cruiserPosition.copy(cruiser.position);
+
+    // Fade lingering 3D missile contrail ribbons smoothly in the sky
+    this.updateLingeringRibbons(realStep);
 
     if (mission.phase !== 'active') {
       this.incomingThreats.length = 0;
@@ -626,8 +744,8 @@ export class CombatSystem {
     // Enemy raider AI flight, EMP stun, attached limpets & weapons
     this.updateEnemies(step, time, player, cruiser, mission);
 
-    // Friendly Star Cruiser ambient point-defense flak
-    this.updateCruiserPointDefense(step, cruiser);
+    // Friendly Star Cruiser ambient point-defense flak (paused in pure 1v1 Duel)
+    this.updateCruiserPointDefense(step, cruiser, mission);
 
     // Move projectiles, resolve Perfect Deflects & collisions
     this.updateProjectiles(step, realStep, player, tuning, cruiser, mission, true);
@@ -683,6 +801,20 @@ export class CombatSystem {
     return snapshots;
   }
 
+  public getMissileSnapshots(): MissileSnapshot[] {
+    const snapshots: MissileSnapshot[] = [];
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const p = this.projectiles[i];
+      if (p.kind !== 'missile') continue;
+      snapshots.push({
+        id: p.id,
+        position: p.position.clone(),
+        targetId: p.targetId,
+      });
+    }
+    return snapshots;
+  }
+
   public getAimLeadPoint(
     targetId: string | null,
     playerPos: THREE.Vector3,
@@ -710,16 +842,25 @@ export class CombatSystem {
     this.enemies.length = 0;
 
     for (const proj of this.projectiles) {
+      if (proj.ribbon) {
+        this.disposeRibbon(proj.ribbon);
+        proj.ribbon = undefined;
+      }
       this.combatRoot.remove(proj.mesh);
     }
     this.projectiles.length = 0;
+
+    for (const ribbon of this.lingeringRibbons) {
+      this.disposeRibbon(ribbon);
+    }
+    this.lingeringRibbons.length = 0;
 
     for (const pickup of this.pickups) {
       this.combatRoot.remove(pickup.mesh);
     }
     this.pickups.length = 0;
 
-    this.pendingSalvo.length = 0;
+    this.pendingMissileQueue.length = 0;
     this.incomingThreats.length = 0;
     this.announcedThreatIds.clear();
     this.pendingRadio = null;
@@ -1032,24 +1173,20 @@ export class CombatSystem {
   ): void {
     const forward = this.getForwardVector(player.quaternion, this.tmpForward);
 
-    // Process any queued staggered swarm salvo launches
-    for (let i = this.pendingSalvo.length - 1; i >= 0; i--) {
-      const item = this.pendingSalvo[i];
+    // Process queued staggered rapid-fire swarm salvo launches (0.085s apart!)
+    for (let i = this.pendingMissileQueue.length - 1; i >= 0; i--) {
+      const item = this.pendingMissileQueue[i];
       item.delay -= realDt;
       if (item.delay <= 0) {
-        const origin = valkyrie.getOrdnanceWorldPosition();
-        this.spawnSwarmMissile(
-          origin,
+        this.launchSingleSwarmMissile(
+          player,
+          valkyrie,
           forward,
-          player.quaternion,
-          player.velocity,
           item.targetId,
           item.splayIndex,
           item.totalCount,
         );
-        this.audio.playMissileLaunch();
-        this.onCameraShake(0.14);
-        this.pendingSalvo.splice(i, 1);
+        this.pendingMissileQueue.splice(i, 1);
       }
     }
 
@@ -1077,7 +1214,7 @@ export class CombatSystem {
           if (picked) {
             player.paintedTargetIds.push(picked.id);
             this.audio.playPaintLock(player.paintedTargetIds.length);
-            this.paintTimer = player.gridTimeActive ? 0.09 : 0.22;
+            this.paintTimer = player.gridTimeActive ? 0.09 : 0.21;
           } else {
             this.paintTimer = 0.06;
           }
@@ -1087,7 +1224,7 @@ export class CombatSystem {
       }
     }
 
-    // RELEASE MSL: Unleash full painted swarm OR quick-tap single homing missile!
+    // RELEASE MSL: Unleash staggered Macross swarm OR quick-tap generous auto-lock missile!
     if (input.missileJustReleased) {
       player.isPaintingMissiles = false;
       this.paintTimer = 0;
@@ -1099,22 +1236,19 @@ export class CombatSystem {
         for (let i = 0; i < launchCount; i++) {
           const targetId = player.paintedTargetIds[i];
           if (i === 0) {
-            // Zero-latency immediate lead missile
-            const origin = valkyrie.getOrdnanceWorldPosition();
-            this.spawnSwarmMissile(
-              origin,
+            // Zero-latency immediate lead rocket off the left outer wing pylon
+            this.launchSingleSwarmMissile(
+              player,
+              valkyrie,
               forward,
-              player.quaternion,
-              player.velocity,
               targetId,
               0,
               launchCount,
             );
-            this.audio.playMissileLaunch();
-            this.onCameraShake(0.2);
           } else {
-            this.pendingSalvo.push({
-              delay: i * 0.065,
+            // Rapid-fire stagger 0.085s apart ("FWOOOSH - FWOOOSH - FWOOOSH!")
+            this.pendingMissileQueue.push({
+              delay: i * 0.085,
               targetId,
               splayIndex: i,
               totalCount: launchCount,
@@ -1123,13 +1257,14 @@ export class CombatSystem {
         }
 
         if (launchCount >= 2) {
-          this.triggerCallout(player, `SWARM SALVO ×${launchCount}!`, 'cyan', 1.25);
+          this.triggerCallout(player, `FOX 2 // ×${launchCount} SWARM`, 'amber', 1.3);
+        } else {
+          this.triggerCallout(player, 'FOX 2 // MISSILE AWAY', 'amber', 1.05);
         }
         player.paintedTargetIds = [];
       } else if (player.missileAmmo > 0) {
-        // Quick-tap: ALWAYS immediately fire 1 homing missile!
+        // Quick-tap: generous 38° forward cone (< 1100u) auto-lock so quick taps ALWAYS curve in!
         player.missileAmmo -= 1;
-        const origin = valkyrie.getOrdnanceWorldPosition();
         let targetId: string | null = null;
         if (player.lockTargetId) {
           const locked = this.findEnemyById(player.lockTargetId);
@@ -1138,20 +1273,20 @@ export class CombatSystem {
           }
         }
         if (!targetId) {
-          const fallback = this.findClosestEnemyInCone(player.position, forward, 34, 950);
+          const fallback = this.findClosestEnemyInCone(player.position, forward, 38, 1100);
           if (fallback) targetId = fallback.id;
         }
-        this.spawnSwarmMissile(
-          origin,
+        const pylonIdx = this.missilePylonToggle;
+        this.missilePylonToggle = 1 - this.missilePylonToggle;
+        this.launchSingleSwarmMissile(
+          player,
+          valkyrie,
           forward,
-          player.quaternion,
-          player.velocity,
           targetId,
-          0,
+          pylonIdx,
           1,
         );
-        this.audio.playMissileLaunch();
-        this.onCameraShake(0.2);
+        this.triggerCallout(player, 'FOX 2 // MISSILE AWAY', 'amber', 1.05);
         player.paintedTargetIds = [];
       } else {
         player.paintedTargetIds = [];
@@ -1163,11 +1298,47 @@ export class CombatSystem {
     }
   }
 
+  private launchSingleSwarmMissile(
+    player: PlayerState,
+    valkyrie: ValkyrieRig,
+    forward: THREE.Vector3,
+    targetId: string | null,
+    splayIndex: number,
+    totalCount: number,
+  ): void {
+    // Alternating outer wingtip/under-wing pylons (±5.4 right, -0.8 up, -1.5 forward)
+    const sideSign = splayIndex % 2 === 0 ? -1 : 1;
+    const shipQuat = valkyrie.group.quaternion;
+    const right = this.tmpRight.set(1, 0, 0).applyQuaternion(shipQuat).normalize();
+    const up = this.tmpUp.set(0, 1, 0).applyQuaternion(shipQuat).normalize();
+    const origin = player.position
+      .clone()
+      .addScaledVector(right, sideSign * 5.4)
+      .addScaledVector(up, -0.8)
+      .addScaledVector(forward, -1.5);
+
+    this.spawnSwarmMissile(
+      origin,
+      forward,
+      shipQuat,
+      player.velocity,
+      targetId,
+      splayIndex,
+      totalCount,
+    );
+
+    // Visceral ignition burst, audio salvo sweep & crisp camera recoil thump on EACH rocket!
+    this.vfx.spawnImpactSparks(origin, 0xffaa33, 8);
+    this.vfx.spawnMissileTrail(origin, 0xffd28a);
+    this.audio.playMissileLaunch(splayIndex);
+    this.onCameraShake(0.15);
+  }
+
   private pickNextPaintTarget(
     player: PlayerState,
     forward: THREE.Vector3,
   ): EnemyEntity | null {
-    const cosLimit = Math.cos(THREE.MathUtils.degToRad(22));
+    const cosLimit = Math.cos(THREE.MathUtils.degToRad(26));
     const candidates: Array<{ enemy: EnemyEntity; dot: number; count: number }> = [];
 
     for (let i = 0; i < this.enemies.length; i++) {
@@ -1175,7 +1346,7 @@ export class CombatSystem {
       if (!e.alive) continue;
       this.tmpVecA.subVectors(e.position, player.position);
       const dist = this.tmpVecA.length();
-      if (dist > 950 || dist < 4) continue;
+      if (dist > 1100 || dist < 4) continue;
       const dot = this.tmpVecA.dot(forward) / dist;
       if (dot < cosLimit) continue;
 
@@ -1256,8 +1427,8 @@ export class CombatSystem {
       }
     }
 
-    // Always-available FPS Special Weapon ('limpet' | 'emp' | 'bomb')
-    if (input.fireSpecial && this.specialCooldown <= 0) {
+    // Always-available FPS Special Weapon ('limpet' | 'emp' | 'bomb') — guarded by fpsSpecials toggle
+    if (tuning.mechanics.fpsSpecials && input.fireSpecial && this.specialCooldown <= 0) {
       if (player.activeSpecial === 'limpet') {
         if (player.limpetAmmo > 0) {
           player.limpetAmmo -= 1;
@@ -1633,42 +1804,68 @@ export class CombatSystem {
   private spawnSwarmMissile(
     origin: THREE.Vector3,
     forward: THREE.Vector3,
-    playerQuat: THREE.Quaternion,
+    shipQuat: THREE.Quaternion,
     playerVelocity: THREE.Vector3,
     targetId: string | null,
     splayIndex: number,
     totalCount: number,
   ): void {
+    // High-contrast Macross missile mesh (radius 0.72, length 5.6 + blazing amber-orange flare!)
     const group = new THREE.Group();
     const body = new THREE.Mesh(this.missileBodyGeo, this.missileBodyMat);
-    const glow = new THREE.Mesh(this.missileGlowGeo, this.missileGlowMat);
-    glow.position.set(0, -1.9, 0);
+    const nose = new THREE.Mesh(this.missileNoseGeo, this.missileNoseMat);
+    nose.position.set(0, 2.8, 0);
+    const band = new THREE.Mesh(this.missileBandGeo, this.missileBandMat);
+    band.position.set(0, 1.35, 0);
+    const finA = new THREE.Mesh(this.missileFinGeo, this.missileNoseMat);
+    finA.position.set(0, -1.35, 0);
+    const finB = new THREE.Mesh(this.missileFinGeo, this.missileNoseMat);
+    finB.position.set(0, -1.35, 0);
+    finB.rotation.y = Math.PI * 0.5;
+
+    // Blazing white-hot & fiery amber-orange rocket engine flare at tail
+    const flareGroup = new THREE.Group();
+    flareGroup.position.set(0, -2.35, 0);
+    const flareCore = new THREE.Mesh(this.missileFlareCoreGeo, this.missileFlareCoreMat);
+    const flareOuter = new THREE.Mesh(this.missileFlareOuterGeo, this.missileFlareOuterMat);
+    flareOuter.scale.setScalar(2.1);
+    const flareHalo = new THREE.Mesh(this.missileFlareOuterGeo, this.missileFlareHaloMat);
+    flareHalo.scale.setScalar(3.3);
+    flareGroup.add(flareCore);
+    flareGroup.add(flareOuter);
+    flareGroup.add(flareHalo);
+
     group.add(body);
-    group.add(glow);
+    group.add(nose);
+    group.add(band);
+    group.add(finA);
+    group.add(finB);
+    group.add(flareGroup);
 
-    // Dramatic Macross-style splayed launch arc for multi-lock salvos
-    const right = this.tmpRight.set(1, 0, 0).applyQuaternion(playerQuat).normalize();
-    const up = this.tmpUp.set(0, 1, 0).applyQuaternion(playerQuat).normalize();
+    // Stage-1 Drop & Splay velocity: separates visibly outward off left/right wings right in view!
+    const right = this.tmpRight.set(1, 0, 0).applyQuaternion(shipQuat).normalize();
+    const up = this.tmpUp.set(0, 1, 0).applyQuaternion(shipQuat).normalize();
 
-    const initVel = playerVelocity
+    const sideSign = splayIndex % 2 === 0 ? -1 : 1;
+    const tier = Math.floor(splayIndex / 2);
+    const forwardSpeed = Math.max(96, Math.min(128, playerVelocity.dot(forward) + 42));
+    const lateralKick = sideSign * (totalCount > 1 ? 52 + tier * 12 : 40);
+    const verticalKick =
+      totalCount > 1 ? (tier === 0 ? 16 : tier === 1 ? -10 : 24) : 12;
+
+    const initVel = forward
       .clone()
-      .addScaledVector(forward, 125);
-    if (totalCount > 1) {
-      const sideSign = splayIndex % 2 === 0 ? -1 : 1;
-      const tier = Math.floor(splayIndex / 2);
-      const lateralKick = sideSign * (42 + tier * 24);
-      const verticalKick = (tier === 0 ? 18 : tier === 1 ? -16 : 30);
-      initVel.addScaledVector(right, lateralKick);
-      initVel.addScaledVector(up, verticalKick);
-    }
-    if (initVel.lengthSq() < 1) {
-      initVel.copy(forward).multiplyScalar(170);
-    }
+      .multiplyScalar(forwardSpeed)
+      .addScaledVector(right, lateralKick)
+      .addScaledVector(up, verticalKick);
 
     const dir = initVel.clone().normalize();
     group.position.copy(origin);
     group.quaternion.setFromUnitVectors(this.unitY, dir);
     this.combatRoot.add(group);
+
+    // Persistent 3D crossed-ribbon smoke contrail that lingers & fades after detonation!
+    const ribbon = this.createMissileRibbon(origin);
 
     this.entityCounter += 1;
     this.projectiles.push({
@@ -1678,15 +1875,233 @@ export class CombatSystem {
       position: origin.clone(),
       velocity: initVel,
       age: 0,
-      lifetime: 5.8,
-      damage: 52,
+      lifetime: 6.2,
+      damage: 48,
       shieldDamageMult: 1.0,
       targetId,
       ownerEnemyId: null,
       proxMine: false,
       trailTimer: 0,
-      pulsePhase: splayIndex,
+      pulsePhase: splayIndex * 1.37,
+      stage2Ignited: false,
+      flareGroup,
+      ribbon,
     });
+  }
+
+  private createMissileRibbon(origin: THREE.Vector3): MissileRibbon {
+    const vertCount = RIBBON_SEGMENTS * 4;
+    const positions = new Float32Array(vertCount * 3);
+    const colors = new Float32Array(vertCount * 3);
+    const indices: number[] = [];
+
+    for (let strip = 0; strip < 2; strip++) {
+      const base = strip * RIBBON_SEGMENTS * 2;
+      for (let s = 0; s < RIBBON_SEGMENTS - 1; s++) {
+        const v0 = base + s * 2;
+        const v1 = v0 + 1;
+        const v2 = v0 + 2;
+        const v3 = v0 + 3;
+        indices.push(v0, v1, v2, v1, v3, v2);
+      }
+    }
+
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geometry.setIndex(indices);
+
+    const material = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.9,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.frustumCulled = false;
+    this.combatRoot.add(mesh);
+
+    const ribbon: MissileRibbon = {
+      mesh,
+      geometry,
+      material,
+      positions,
+      colors,
+      points: [origin.clone(), origin.clone()],
+      sampleTimer: 0,
+      fading: false,
+      fadeAge: 0,
+      fadeDuration: 1.3,
+      baseOpacity: 0.9,
+    };
+    this.rebuildRibbonGeometry(ribbon, 1.0);
+    return ribbon;
+  }
+
+  private updateMissileRibbon(
+    ribbon: MissileRibbon,
+    headPos: THREE.Vector3,
+    dt: number,
+  ): void {
+    ribbon.points[0].copy(headPos);
+    ribbon.sampleTimer += dt;
+    const distMovedSq = ribbon.points[0].distanceToSquared(ribbon.points[1]);
+    if (ribbon.sampleTimer >= 0.018 || distMovedSq >= 6.25) {
+      ribbon.sampleTimer = 0;
+      if (ribbon.points.length < RIBBON_SEGMENTS) {
+        ribbon.points.splice(1, 0, headPos.clone());
+      } else {
+        const recycled = ribbon.points.pop()!;
+        recycled.copy(headPos);
+        ribbon.points.splice(1, 0, recycled);
+      }
+    }
+    this.rebuildRibbonGeometry(ribbon, 1.0);
+  }
+
+  private rebuildRibbonGeometry(ribbon: MissileRibbon, widthMult: number): void {
+    const pts = ribbon.points;
+    const activeCount = pts.length;
+    if (activeCount < 2) return;
+
+    const pos = ribbon.positions;
+    const col = ribbon.colors;
+    const stripBOffset = RIBBON_SEGMENTS * 2;
+    const denom = Math.max(1, activeCount - 1);
+
+    for (let s = 0; s < RIBBON_SEGMENTS; s++) {
+      const idx = s < activeCount ? s : activeCount - 1;
+      const pt = pts[idx];
+      const t = s < activeCount ? s / denom : 1;
+
+      // Tangent along the flight curve
+      if (idx === 0) {
+        this.ribbonTan.subVectors(pts[0], pts[1]);
+      } else if (idx === activeCount - 1) {
+        this.ribbonTan.subVectors(pts[idx - 1], pts[idx]);
+      } else {
+        this.ribbonTan.subVectors(pts[idx - 1], pts[idx + 1]);
+      }
+      if (this.ribbonTan.lengthSq() < 1e-6) {
+        this.ribbonTan.set(0, 0, -1);
+      } else {
+        this.ribbonTan.normalize();
+      }
+
+      // Crossed perpendicular basis so ribbon reads volumetric from ANY camera angle!
+      this.ribbonSideA.crossVectors(this.ribbonTan, this.worldUp);
+      if (this.ribbonSideA.lengthSq() < 1e-4) {
+        this.ribbonSideA.crossVectors(this.ribbonTan, this.tmpRight.set(1, 0, 0));
+      }
+      this.ribbonSideA.normalize();
+      this.ribbonSideB.crossVectors(this.ribbonTan, this.ribbonSideA).normalize();
+
+      // Width: bold ~1.8 at rocket, blooms slightly mid-plume, tapers cleanly to 0.18 at tail
+      let halfWidth = 0;
+      if (s < activeCount) {
+        const bloom = Math.sin(Math.min(1, t * 2.2) * Math.PI) * 0.25;
+        const taper = 0.92 * (1 - t * 0.88) + bloom * (1 - t * 0.5);
+        halfWidth = Math.max(0.09, taper) * widthMult;
+      }
+
+      // Color gradient: blazing white-gold -> fiery amber-orange -> luminous warm smoke
+      let r: number;
+      let g: number;
+      let b: number;
+      if (t < 0.14) {
+        const u = t / 0.14;
+        r = 1.0;
+        g = 0.97 - u * 0.37;
+        b = 0.84 - u * 0.66;
+      } else if (t < 0.36) {
+        const u = (t - 0.14) / 0.22;
+        r = 1.0;
+        g = 0.6 + u * 0.32;
+        b = 0.18 + u * 0.62;
+      } else {
+        const u = (t - 0.36) / 0.64;
+        r = 1.0 - u * 0.14;
+        g = 0.92 - u * 0.12;
+        b = 0.8 - u * 0.08;
+      }
+
+      const ax = this.ribbonSideA.x * halfWidth;
+      const ay = this.ribbonSideA.y * halfWidth;
+      const az = this.ribbonSideA.z * halfWidth;
+
+      const vA0 = s * 2;
+      const pA0 = vA0 * 3;
+      const pA1 = (vA0 + 1) * 3;
+      pos[pA0] = pt.x + ax;
+      pos[pA0 + 1] = pt.y + ay;
+      pos[pA0 + 2] = pt.z + az;
+      pos[pA1] = pt.x - ax;
+      pos[pA1 + 1] = pt.y - ay;
+      pos[pA1 + 2] = pt.z - az;
+
+      col[pA0] = r;
+      col[pA0 + 1] = g;
+      col[pA0 + 2] = b;
+      col[pA1] = r;
+      col[pA1 + 1] = g;
+      col[pA1 + 2] = b;
+
+      const bx = this.ribbonSideB.x * halfWidth;
+      const by = this.ribbonSideB.y * halfWidth;
+      const bz = this.ribbonSideB.z * halfWidth;
+
+      const vB0 = stripBOffset + s * 2;
+      const pB0 = vB0 * 3;
+      const pB1 = (vB0 + 1) * 3;
+      pos[pB0] = pt.x + bx;
+      pos[pB0 + 1] = pt.y + by;
+      pos[pB0 + 2] = pt.z + bz;
+      pos[pB1] = pt.x - bx;
+      pos[pB1 + 1] = pt.y - by;
+      pos[pB1 + 2] = pt.z - bz;
+
+      col[pB0] = r;
+      col[pB0 + 1] = g;
+      col[pB0 + 2] = b;
+      col[pB1] = r;
+      col[pB1 + 1] = g;
+      col[pB1 + 2] = b;
+    }
+
+    const posAttr = ribbon.geometry.getAttribute('position') as THREE.BufferAttribute;
+    const colAttr = ribbon.geometry.getAttribute('color') as THREE.BufferAttribute;
+    posAttr.needsUpdate = true;
+    colAttr.needsUpdate = true;
+  }
+
+  private detachMissileRibbon(ribbon: MissileRibbon): void {
+    ribbon.fading = true;
+    ribbon.fadeAge = 0;
+    this.lingeringRibbons.push(ribbon);
+  }
+
+  private updateLingeringRibbons(dt: number): void {
+    for (let i = this.lingeringRibbons.length - 1; i >= 0; i--) {
+      const r = this.lingeringRibbons[i];
+      r.fadeAge += dt;
+      const t = r.fadeAge / r.fadeDuration;
+      if (t >= 1) {
+        this.disposeRibbon(r);
+        this.lingeringRibbons.splice(i, 1);
+        continue;
+      }
+      // Smoke softly blooms wider while fading out over 1.3s
+      this.rebuildRibbonGeometry(r, 1 + t * 0.55);
+      r.material.opacity = r.baseOpacity * Math.pow(1 - t, 1.45);
+    }
+  }
+
+  private disposeRibbon(ribbon: MissileRibbon): void {
+    this.combatRoot.remove(ribbon.mesh);
+    ribbon.geometry.dispose();
+    ribbon.material.dispose();
   }
 
   private spawnBomb(
@@ -1731,6 +2146,82 @@ export class CombatSystem {
     group.add(core);
     group.add(ring);
     return group;
+  }
+
+  private spawnAceDuelRival(
+    mission: MissionState,
+    playerPos: THREE.Vector3,
+    playerQuat: THREE.Quaternion,
+  ): EnemyEntity {
+    this.entityCounter += 1;
+    const id = `ace-${this.entityCounter}`;
+    const name =
+      DUEL_ACE_NAMES[(mission.waveNumber - 1) % DUEL_ACE_NAMES.length];
+    const isPlanetary = mission.arena === 'planetary';
+
+    // Spawn ~310u directly ahead & slightly elevated so you lock eyes in a classic head-on pass!
+    const playerForward = this.getForwardVector(playerQuat, this.tmpForward).clone();
+    const spawnPos = playerPos
+      .clone()
+      .addScaledVector(playerForward, 310)
+      .addScaledVector(this.worldUp, 24);
+    if (isPlanetary) {
+      spawnPos.y = THREE.MathUtils.clamp(spawnPos.y, 92, 290);
+    }
+
+    // Face straight toward the player for a dramatic opening joust pass
+    const toPlayer = new THREE.Vector3().subVectors(playerPos, spawnPos).normalize();
+    const speed = 58;
+
+    const rig = createRaider(this.envMap);
+    rig.group.scale.setScalar(1.28);
+    rig.group.position.copy(spawnPos);
+    this.combatRoot.add(rig.group);
+
+    const quat = new THREE.Quaternion();
+    this.orientShipQuaternion(toPlayer, this.worldUp, quat);
+    rig.group.quaternion.copy(quat);
+
+    const ace: EnemyEntity = {
+      id,
+      name,
+      rig,
+      position: spawnPos,
+      velocity: toPlayer.multiplyScalar(speed),
+      quaternion: quat,
+      speed,
+      hp: 260,
+      maxHp: 260,
+      shield: 160,
+      maxShield: 160,
+      shieldRegenDelay: 0,
+      shieldFlash: 0,
+      alive: true,
+      isAceDuel: true,
+      halfHullAnnounced: false,
+      aiState: 'dogfight',
+      stateTimer: 6.5,
+      stunnedTimer: 0,
+      stunSparkTimer: 0,
+      fireCooldown: 1.6,
+      torpedoCooldown: 2.8,
+      burstRemaining: 0,
+      burstTimer: 0,
+      orbitAngle: 0,
+      orbitDir: mission.waveNumber % 2 === 0 ? -1 : 1,
+      altitudeOffset: 24,
+      evadeDir: new THREE.Vector3(1, 0.35, 0).normalize(),
+      limpetAttached: false,
+      limpetTimer: 0,
+      limpetBeepTimer: 0,
+      limpetMesh: null,
+      paintCount: 0,
+    };
+
+    this.enemies.push(ace);
+    mission.enemiesTotal =
+      mission.enemiesDestroyed + this.enemies.filter((e) => e.alive).length;
+    return ace;
   }
 
   private spawnRaiderWave(
@@ -1790,13 +2281,15 @@ export class CombatSystem {
         velocity: dir.multiplyScalar(speed),
         quaternion: quat,
         speed,
-        hp: 60,
-        maxHp: 60,
-        shield: 40,
-        maxShield: 40,
+        hp: 110,
+        maxHp: 110,
+        shield: 65,
+        maxShield: 65,
         shieldRegenDelay: 0,
         shieldFlash: 0,
         alive: true,
+        isAceDuel: false,
+        halfHullAnnounced: false,
         aiState: i === 2 && !isWaveOne ? 'dogfight' : 'strafe_cruiser',
         stateTimer: 4.5 + Math.random() * 4.5,
         stunnedTimer: 0,
@@ -1835,13 +2328,14 @@ export class CombatSystem {
       const e = this.enemies[i];
       if (!e.alive) continue;
 
-      // Shield flash decay & gentle enemy shield regen after long pause
+      // Shield flash decay & regenerating shield (Ace Duel: 18/s after 5.5s!)
       e.shieldFlash = Math.max(0, e.shieldFlash - dt * 3.0);
       if (e.shield < e.maxShield && e.stunnedTimer <= 0) {
         if (e.shieldRegenDelay > 0) {
           e.shieldRegenDelay = Math.max(0, e.shieldRegenDelay - dt);
         } else {
-          e.shield = Math.min(e.maxShield, e.shield + 5.5 * dt);
+          const regenRate = e.isAceDuel ? 18.0 : 5.5;
+          e.shield = Math.min(e.maxShield, e.shield + regenRate * dt);
         }
       }
 
@@ -1919,7 +2413,21 @@ export class CombatSystem {
 
       e.stateTimer -= dt;
       if (e.stateTimer <= 0) {
-        if (e.aiState === 'evade') {
+        if (e.isAceDuel) {
+          // 100% Player-Focused Ace Duel AI: aggressive dogfight turns + occasional dramatic evasive breaks
+          if (e.aiState === 'evade') {
+            e.aiState = 'dogfight';
+            e.stateTimer = 6.0 + Math.random() * 3.2;
+          } else {
+            if (distToPlayer < 240 && Math.random() < 0.42) {
+              this.enterEvadeState(e, player.position);
+            } else {
+              e.aiState = 'dogfight';
+              e.stateTimer = 5.5 + Math.random() * 3.0;
+              e.orbitDir = -e.orbitDir;
+            }
+          }
+        } else if (e.aiState === 'evade') {
           e.aiState = distToPlayer < 360 ? 'dogfight' : 'strafe_cruiser';
           e.stateTimer = 5.5 + Math.random() * 4.0;
         } else if (e.aiState === 'strafe_cruiser') {
@@ -1932,12 +2440,12 @@ export class CombatSystem {
         }
       }
 
-      // Readable AI pacing tuned for player's 56 cruise speed (46..58 cruise, 72 evade)
+      // Readable AI pacing tuned for player's 56 cruise speed
       const desiredDir = this.tmpVecA;
       let targetSpeed = 50;
       let turnRate = 1.35;
 
-      if (e.aiState === 'strafe_cruiser') {
+      if (e.aiState === 'strafe_cruiser' && !e.isAceDuel) {
         e.orbitAngle += e.orbitDir * dt * 0.27;
         const swoopRadius = safeCruiserRadius + 62 + Math.sin(time * 0.45 + i * 2.1) * 52;
         const targetY = isPlanetary
@@ -1956,29 +2464,36 @@ export class CombatSystem {
         targetSpeed = 48 + Math.sin(time * 0.65 + i) * 5;
         turnRate = 1.28;
       } else if (e.aiState === 'dogfight') {
-        if (distToPlayer < 82) {
-          // Break off cleanly past the player
+        const breakDist = e.isAceDuel ? 88 : 82;
+        if (distToPlayer < breakDist) {
+          // Dramatic swooping break-off past the player
           this.tmpVecB
             .subVectors(e.position, player.position)
             .normalize()
-            .addScaledVector(this.worldUp, 0.3 * e.orbitDir);
+            .addScaledVector(this.worldUp, (e.isAceDuel ? 0.42 : 0.3) * e.orbitDir);
           desiredDir.copy(this.tmpVecB).normalize();
-          targetSpeed = 58;
-          turnRate = 1.65;
+          targetSpeed = e.isAceDuel ? 66 : 58;
+          turnRate = e.isAceDuel ? 1.95 : 1.65;
         } else {
-          const flankX = Math.cos(time * 0.75 + i * 2.3) * 38;
-          const flankY = Math.sin(time * 0.9 + i * 1.7) * 22;
+          const flankRadius = e.isAceDuel ? 52 : 38;
+          const flankX = Math.cos(time * 0.85 + i * 2.3) * flankRadius * e.orbitDir;
+          const flankY = Math.sin(time * 0.95 + i * 1.7) * (e.isAceDuel ? 30 : 22);
           this.tmpVecB
             .copy(player.position)
-            .addScaledVector(player.velocity, 0.4);
+            .addScaledVector(player.velocity, e.isAceDuel ? 0.5 : 0.4);
           this.tmpVecB.x += flankX;
           this.tmpVecB.y += flankY;
           if (isPlanetary) {
             this.tmpVecB.y = THREE.MathUtils.clamp(this.tmpVecB.y, 58, 315);
           }
           desiredDir.subVectors(this.tmpVecB, e.position).normalize();
-          targetSpeed = distToPlayer > 250 ? 58 : 50;
-          turnRate = 1.5;
+          if (e.isAceDuel) {
+            targetSpeed = distToPlayer > 320 ? 72 : 58;
+            turnRate = 1.75;
+          } else {
+            targetSpeed = distToPlayer > 250 ? 58 : 50;
+            turnRate = 1.5;
+          }
         }
       } else {
         // Readable corkscrew evasive break
@@ -1989,8 +2504,8 @@ export class CombatSystem {
           .addScaledVector(this.worldUp, corkY * 0.42);
         desiredDir.x += cork * 0.38;
         desiredDir.normalize();
-        targetSpeed = 72;
-        turnRate = 2.05;
+        targetSpeed = e.isAceDuel ? 76 : 72;
+        turnRate = e.isAceDuel ? 2.15 : 2.05;
       }
 
       // Smooth repulsion from Star Cruiser hull
@@ -2012,8 +2527,13 @@ export class CombatSystem {
         }
       }
 
-      // Pull back into combat arena if drifting too far from cruiser
-      if (distToCruiser > 600) {
+      // Arena tether: Ace Rival stays locked onto the player; regular raiders stay near cruiser
+      if (e.isAceDuel) {
+        if (distToPlayer > 520) {
+          this.tmpVecC.subVectors(player.position, e.position).normalize();
+          desiredDir.lerp(this.tmpVecC, 0.72).normalize();
+        }
+      } else if (distToCruiser > 600) {
         this.tmpVecC.subVectors(cruiser.position, e.position).normalize();
         desiredDir.lerp(this.tmpVecC, 0.55).normalize();
       }
@@ -2089,19 +2609,23 @@ export class CombatSystem {
     mission: MissionState,
     enemyForward: THREE.Vector3,
   ): void {
-    // Telegraphed Crimson Plasma Torpedo every ~5.5s when engaging the player
+    // Telegraphed Crimson Plasma Torpedo (~4.5s for Ace Duel, ~5.5s for raiders)
     enemy.torpedoCooldown -= dt;
     if (enemy.torpedoCooldown <= 0 && enemy.aiState !== 'evade') {
       const toPlayer = this.tmpVecB.subVectors(player.position, enemy.position);
       const distPlayer = toPlayer.length();
-      if (distPlayer < 460 && distPlayer > 55) {
+      const maxTorpRange = enemy.isAceDuel ? 520 : 460;
+      const minAlign = enemy.isAceDuel ? 0.62 : 0.72;
+      if (distPlayer < maxTorpRange && distPlayer > 50) {
         const alignment = toPlayer.dot(enemyForward) / distPlayer;
-        if (alignment > 0.72) {
+        if (alignment > minAlign) {
           const muzzle = enemy.rig.getMuzzleWorldPosition();
           const dir = this.tmpVecC.subVectors(player.position, muzzle).normalize();
           this.spawnEnemyTorpedo(muzzle, dir, enemy.id);
-          enemy.torpedoCooldown = 5.2 + Math.random() * 1.4;
-          if (distPlayer < 460) {
+          enemy.torpedoCooldown = enemy.isAceDuel
+            ? 4.1 + Math.random() * 0.8
+            : 5.2 + Math.random() * 1.4;
+          if (distPlayer < maxTorpRange) {
             this.audio.playEnemyLaser();
           }
         }
@@ -2115,7 +2639,7 @@ export class CombatSystem {
         enemy.burstTimer = 0.18;
 
         const muzzle = enemy.rig.getMuzzleWorldPosition();
-        const aimAtPlayer = enemy.aiState === 'dogfight';
+        const aimAtPlayer = enemy.isAceDuel || enemy.aiState === 'dogfight';
         const targetPos = aimAtPlayer ? player.position : cruiser.position;
         const targetVel = aimAtPlayer ? player.velocity : this.tmpVecD.set(0, 0, 0);
 
@@ -2126,7 +2650,7 @@ export class CombatSystem {
           ENEMY_LASER_SPEED,
           this.tmpVecB,
         );
-        const spread = aimAtPlayer ? 9.0 : 14.0;
+        const spread = aimAtPlayer ? (enemy.isAceDuel ? 8.2 : 9.0) : 14.0;
         lead.x += (Math.random() - 0.5) * spread;
         lead.y += (Math.random() - 0.5) * spread;
         lead.z += (Math.random() - 0.5) * spread;
@@ -2137,7 +2661,7 @@ export class CombatSystem {
           : Math.max(0.65, mission.cruiserMaxHull * 0.008);
         this.spawnEnemyLaser(muzzle, dir, boltDamage, enemy.id);
 
-        if (enemy.position.distanceTo(player.position) < 420) {
+        if (enemy.position.distanceTo(player.position) < 460) {
           this.audio.playEnemyLaser();
         }
       }
@@ -2147,25 +2671,34 @@ export class CombatSystem {
     enemy.fireCooldown -= dt;
     if (enemy.fireCooldown > 0 || enemy.aiState === 'evade') return;
 
-    const aimAtPlayer = enemy.aiState === 'dogfight';
+    const aimAtPlayer = enemy.isAceDuel || enemy.aiState === 'dogfight';
     const targetPos = aimAtPlayer ? player.position : cruiser.position;
     const toTarget = this.tmpVecB.subVectors(targetPos, enemy.position);
     const dist = toTarget.length();
-    const maxRange = aimAtPlayer ? 390 : 370;
+    const maxRange = enemy.isAceDuel ? 440 : aimAtPlayer ? 390 : 370;
 
     if (dist < maxRange && dist > 35) {
       const alignment = toTarget.dot(enemyForward) / dist;
-      if (alignment > 0.85) {
+      if (alignment > (enemy.isAceDuel ? 0.8 : 0.85)) {
         enemy.burstRemaining = aimAtPlayer ? 3 : 4;
         enemy.burstTimer = 0;
-        enemy.fireCooldown = aimAtPlayer
-          ? 2.3 + Math.random() * 1.4
-          : 2.7 + Math.random() * 1.8;
+        enemy.fireCooldown = enemy.isAceDuel
+          ? 2.0 + Math.random() * 1.1
+          : aimAtPlayer
+            ? 2.3 + Math.random() * 1.4
+            : 2.7 + Math.random() * 1.8;
       }
     }
   }
 
-  private updateCruiserPointDefense(dt: number, cruiser: StarCruiserRig): void {
+  private updateCruiserPointDefense(
+    dt: number,
+    cruiser: StarCruiserRig,
+    mission: MissionState,
+  ): void {
+    // Pure 1v1 Ace Duel: cruiser holds fire so the duel is strictly pilot vs rival!
+    if (mission.mode === 'duel') return;
+
     this.cruiserFlakTimer -= dt;
     if (this.cruiserFlakTimer > 0) return;
 
@@ -2248,11 +2781,44 @@ export class CombatSystem {
         continue;
       }
 
-      // Swarm Homing Missile guidance & thick smoky cyan-white trails
+      // Two-Stage Macross Swarm Missile: dramatic wing-drop splay (0..0.20s), then fierce rocket ignite & 9.5 rad/s homing!
       if (p.kind === 'missile') {
-        if (p.targetId) {
-          const target = this.findEnemyById(p.targetId);
-          if (target && target.alive) {
+        if (p.age < 0.2) {
+          // Stage 1: Drop & splay outward visibly off the wings right in front of the chase camera!
+          const stage1Speed = Math.min(138, p.velocity.length() + 45 * pDt);
+          if (p.velocity.lengthSq() > 0.01) {
+            p.velocity.normalize().multiplyScalar(stage1Speed);
+          }
+        } else {
+          // Stage 2: Main solid-rocket motor ignite!
+          if (!p.stage2Ignited) {
+            p.stage2Ignited = true;
+            this.vfx.spawnImpactSparks(p.position, 0xffaa33, 10);
+            this.vfx.spawnMissileTrail(p.position, 0xffb84d);
+          }
+
+          let target: EnemyEntity | null = p.targetId
+            ? this.findEnemyById(p.targetId)
+            : null;
+          if (!target || !target.alive) {
+            // Auto-reacquire nearest alive hostile within 460u so salvos stay lethal
+            target = null;
+            let bestDist = 460;
+            for (let j = 0; j < this.enemies.length; j++) {
+              const e = this.enemies[j];
+              if (!e.alive) continue;
+              const d = e.position.distanceTo(p.position);
+              if (d < bestDist) {
+                bestDist = d;
+                target = e;
+              }
+            }
+            if (target) {
+              p.targetId = target.id;
+            }
+          }
+
+          if (target) {
             const intercept = this.computeInterceptPoint(
               p.position,
               target.position,
@@ -2262,31 +2828,42 @@ export class CombatSystem {
             );
             const desiredDir = this.tmpVecB.subVectors(intercept, p.position).normalize();
             const currentDir = this.tmpVecC.copy(p.velocity).normalize();
-            const maxTurn = 6.5 * pDt;
+            const maxTurn = 9.5 * pDt;
             const dot = THREE.MathUtils.clamp(currentDir.dot(desiredDir), -1, 1);
             const ang = Math.acos(dot);
             if (ang > 0.001) {
               currentDir.lerp(desiredDir, Math.min(1, maxTurn / ang)).normalize();
             }
-            const nextSpeed = Math.min(MISSILE_SPEED, p.velocity.length() + 280 * pDt);
+            const nextSpeed = Math.min(MISSILE_SPEED, p.velocity.length() + 420 * pDt);
             p.velocity.copy(currentDir).multiplyScalar(nextSpeed);
           } else {
-            const nextSpeed = Math.min(MISSILE_SPEED, p.velocity.length() + 230 * pDt);
+            const nextSpeed = Math.min(MISSILE_SPEED, p.velocity.length() + 360 * pDt);
             p.velocity.normalize().multiplyScalar(nextSpeed);
           }
-        } else {
-          const nextSpeed = Math.min(MISSILE_SPEED, p.velocity.length() + 230 * pDt);
-          p.velocity.normalize().multiplyScalar(nextSpeed);
         }
 
         const dir = this.tmpVecA.copy(p.velocity).normalize();
         p.mesh.quaternion.setFromUnitVectors(this.unitY, dir);
 
+        // Pulsing fiery white-hot / amber-orange rocket engine flare
+        if (p.flareGroup) {
+          p.pulsePhase += pDt * 34;
+          const stageBoost = p.stage2Ignited ? 1.28 : 0.82;
+          const flicker = stageBoost * (0.9 + Math.sin(p.pulsePhase) * 0.22);
+          p.flareGroup.scale.set(flicker, flicker * 1.35, flicker);
+        }
+
+        // Tail nozzle world position for crisp ribbon & dense billowing smoke puffs
+        const tailPos = this.tmpVecB.copy(p.position).addScaledVector(dir, -2.5);
+        if (p.ribbon) {
+          this.updateMissileRibbon(p.ribbon, tailPos, pDt);
+        }
+
         p.trailTimer -= pDt;
         if (p.trailTimer <= 0) {
-          p.trailTimer = 0.018;
-          const trailColor = Math.random() < 0.45 ? 0xe8fbff : 0x6cecff;
-          this.vfx.spawnMissileTrail(p.position, trailColor);
+          p.trailTimer = 0.016;
+          const trailColor = Math.random() < 0.62 ? 0xfff0d6 : 0xffa83e;
+          this.vfx.spawnMissileTrail(tailPos, trailColor);
         }
       }
 
@@ -2419,7 +2996,7 @@ export class CombatSystem {
                 ? 30
                 : 13
               : p.kind === 'missile'
-                ? 11.5
+                ? 14
                 : p.kind === 'deflected_counter'
                   ? 11.0
                   : 8.5;
@@ -2434,15 +3011,30 @@ export class CombatSystem {
             } else if (p.kind === 'limpet') {
               this.stickLimpetToEnemy(enemy, player);
             } else if (p.kind === 'missile') {
-              this.vfx.spawnExplosion(p.position, 1.2, 0x52e8ff);
-              this.audio.playExplosion(1.05);
-              this.onCameraShake(0.38);
+              // VISCERAL MACROSS MISSILE DETONATION JUICE!
+              this.vfx.spawnExplosion(p.position, 2.35, 0xff8c2b);
+              this.vfx.spawnImpactSparks(p.position, 0xffe082, 20);
+              this.audio.playMissileImpact();
+              this.onCameraShake(0.36);
+              if (this.missileHitstopCooldown <= 0) {
+                player.hitstopTimer = Math.max(player.hitstopTimer, 0.035);
+                this.missileHitstopCooldown = 0.22;
+              }
+              this.recentMissileHitCount += 1;
+              this.recentMissileHitTimer = 0.85;
+              this.triggerCallout(
+                player,
+                this.recentMissileHitCount >= 2 ? 'SWARM HIT!' : 'MISSILE IMPACT!',
+                'amber',
+                1.15,
+              );
+
               this.damageEnemy(enemy, p.damage, 1.0, player, mission, true);
               for (let k = 0; k < this.enemies.length; k++) {
                 const other = this.enemies[k];
                 if (other === enemy || !other.alive) continue;
-                if (other.position.distanceTo(p.position) < 24) {
-                  this.damageEnemy(other, 24, 1.0, player, mission, true);
+                if (other.position.distanceTo(p.position) < 26) {
+                  this.damageEnemy(other, 22, 1.0, player, mission, true);
                 }
               }
             } else if (p.kind === 'deflected_counter') {
@@ -2533,7 +3125,7 @@ export class CombatSystem {
           )
         ) {
           this.vfx.spawnImpactSparks(p.position, 0xff5a6e, 8);
-          if (mission.mode !== 'sandbox') {
+          if (mission.mode !== 'sandbox' && mission.mode !== 'duel') {
             mission.cruiserHull = Math.max(0, mission.cruiserHull - p.damage);
             const hullRatio = mission.cruiserHull / Math.max(1, mission.cruiserMaxHull);
             if (!this.lowCruiserWarned && hullRatio < 0.48) {
@@ -2763,7 +3355,7 @@ export class CombatSystem {
     // 1.6x weak-point crit damage during Ship Mind Grid-Time!
     const gridCritMult = fromPlayer && player.gridTimeActive ? 1.6 : 1.0;
     let remaining = amount * gridCritMult;
-    enemy.shieldRegenDelay = 6.5;
+    enemy.shieldRegenDelay = enemy.isAceDuel ? 5.5 : 6.5;
 
     if (enemy.shield > 0) {
       const effectiveShieldDamage = remaining * Math.max(1, shieldDamageMult);
@@ -2780,6 +3372,22 @@ export class CombatSystem {
 
     if (remaining > 0) {
       enemy.hp = Math.max(0, enemy.hp - remaining);
+    }
+
+    // Ace Duel <50% hull tactical banter!
+    if (
+      enemy.isAceDuel &&
+      !enemy.halfHullAnnounced &&
+      enemy.hp > 0 &&
+      enemy.hp <= enemy.maxHp * 0.5
+    ) {
+      enemy.halfHullAnnounced = true;
+      this.setRadio(
+        mission,
+        SPEAKER_MIND,
+        'Rival shields cracked—paint them with Swarm Missiles and finish the pass!',
+        4.8,
+      );
     }
 
     // Provoke non-stunned raider to turn & fight or juke when hit by player
@@ -2807,16 +3415,25 @@ export class CombatSystem {
         player.lockProgress = 0;
       }
 
-      this.vfx.spawnExplosion(enemy.position, hadLimpet ? 2.0 : 1.55, 0xff6b2b);
-      if (hadLimpet) {
-        this.vfx.spawnExplosion(enemy.position, 1.3, 0x38f2ff);
+      if (enemy.isAceDuel) {
+        this.vfx.spawnExplosion(enemy.position, 2.5, 0xff7828);
+        this.vfx.spawnExplosion(enemy.position, 1.6, 0x3ef2ff);
+        this.audio.playExplosion(1.85);
+        this.onCameraShake(0.85);
+        player.hitstopTimer = Math.max(player.hitstopTimer, 0.055);
+      } else {
+        this.vfx.spawnExplosion(enemy.position, hadLimpet ? 2.0 : 1.55, 0xff6b2b);
+        if (hadLimpet) {
+          this.vfx.spawnExplosion(enemy.position, 1.3, 0x38f2ff);
+        }
+        this.audio.playExplosion(1.35);
+        this.onCameraShake(0.65);
       }
-      this.audio.playExplosion(1.35);
-      this.onCameraShake(0.65);
 
       mission.kills += 1;
       mission.enemiesDestroyed += 1;
-      mission.score += player.gridTimeActive ? 750 : 500;
+      const baseScore = enemy.isAceDuel ? 1000 : 500;
+      mission.score += player.gridTimeActive ? Math.round(baseScore * 1.5) : baseScore;
 
       if (fromPlayer) {
         player.hitConfirmTimer = 1.0;
@@ -2838,6 +3455,8 @@ export class CombatSystem {
           remainingEnemies > 0
             ? `Intercept hostile VFP raiders (${mission.enemiesDestroyed}/${mission.enemiesTotal})`
             : 'Sector clear — GSV Reasonable Force secure';
+      } else if (mission.mode === 'duel' && remainingEnemies === 0) {
+        mission.objectiveText = 'Ace Rival eliminated — Next challenger ready';
       }
 
       if (remainingEnemies > 0) {
@@ -3058,6 +3677,10 @@ export class CombatSystem {
       return;
     }
 
+    if (mission.mode === 'duel') {
+      mission.cruiserHull = mission.cruiserMaxHull;
+    }
+
     if (player.hull <= 0) {
       mission.phase = 'defeat';
       player.gridTimeActive = false;
@@ -3073,7 +3696,7 @@ export class CombatSystem {
       return;
     }
 
-    if (mission.cruiserHull <= 0) {
+    if (mission.mode !== 'duel' && mission.cruiserHull <= 0) {
       mission.phase = 'defeat';
       player.gridTimeActive = false;
       this.vfx.spawnExplosion(mission.cruiserPosition, 3.2, 0xff642b);
@@ -3091,15 +3714,26 @@ export class CombatSystem {
     if (aliveCount === 0) {
       mission.phase = 'victory';
       player.gridTimeActive = false;
-      mission.score += Math.round(
-        (mission.cruiserHull / Math.max(1, mission.cruiserMaxHull)) * 1000,
-      );
-      this.setRadio(
-        mission,
-        SPEAKER_CRUISER,
-        'Well flown, Subtlety Optional. Hull paint barely scuffed.',
-        5.5,
-      );
+      if (mission.mode === 'duel') {
+        mission.score += 1500;
+        mission.objectiveText = 'Ace Rival eliminated — Ready for next duel';
+        this.setRadio(
+          mission,
+          SPEAKER_MIND,
+          'Ace rival splashed. Honestly, they talked a much bigger game on open comms.',
+          5.5,
+        );
+      } else {
+        mission.score += Math.round(
+          (mission.cruiserHull / Math.max(1, mission.cruiserMaxHull)) * 1000,
+        );
+        this.setRadio(
+          mission,
+          SPEAKER_CRUISER,
+          'Well flown, Subtlety Optional. Hull paint barely scuffed.',
+          5.5,
+        );
+      }
     }
   }
 
@@ -3142,6 +3776,10 @@ export class CombatSystem {
 
   private removeProjectile(index: number): void {
     const p = this.projectiles[index];
+    if (p.ribbon) {
+      this.detachMissileRibbon(p.ribbon);
+      p.ribbon = undefined;
+    }
     this.combatRoot.remove(p.mesh);
     this.projectiles.splice(index, 1);
   }
