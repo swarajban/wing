@@ -39,10 +39,23 @@ export class SoundEngine {
   private rwrHighTone = false;
   private lastMissileFlybyAt = 0;
 
+  private iosHardwareWarmed = false;
+
   public unlock(): void {
     if (typeof window === 'undefined') return;
 
     try {
+      // iOS 17+/18+ Safari & PWAs default Web Audio to 'ambient' (muted when hardware Silent Switch is on).
+      // Setting audioSession.type = 'playback' lets game SFX play even when the iPhone silent switch is enabled!
+      const nav = navigator as Navigator & { audioSession?: { type: string } };
+      if (nav.audioSession && nav.audioSession.type !== 'playback') {
+        try {
+          nav.audioSession.type = 'playback';
+        } catch {
+          // Ignore if browser rejects audioSession mutation
+        }
+      }
+
       if (!this.ctx) {
         const win = window as WindowWithWebkitAudio;
         const AudioCtx = window.AudioContext ?? win.webkitAudioContext;
@@ -66,10 +79,21 @@ export class SoundEngine {
         this.initEngineLoop();
       }
 
-      if (this.ctx.state === 'suspended') {
+      // Resume both 'suspended' and iOS 'interrupted' AudioContext states
+      if (this.ctx.state !== 'running') {
         void this.ctx.resume().catch(() => {
           // Ignore autoplay restriction rejections until the next user gesture
         });
+      }
+
+      // Prime iOS WebKit audio hardware pipeline synchronously inside the touch gesture
+      if (!this.iosHardwareWarmed || this.ctx.state !== 'running') {
+        const silent = this.ctx.createBuffer(1, 1, 22050);
+        const src = this.ctx.createBufferSource();
+        src.buffer = silent;
+        src.connect(this.ctx.destination);
+        src.start(0);
+        this.iosHardwareWarmed = true;
       }
 
       this.unlocked = true;
@@ -1749,12 +1773,12 @@ export class SoundEngine {
 
   private ensureReady(): { ctx: AudioContext; dest: AudioNode; now: number } | null {
     if (!this.enabled || !this.ctx || !this.masterGain) return null;
-    if (this.ctx.state === 'suspended') {
+    if (this.ctx.state !== 'running') {
       void this.ctx.resume().catch(() => {
         // Ignore resume failure if called outside user gesture
       });
+      return null;
     }
-    if (this.ctx.state !== 'running') return null;
     return {
       ctx: this.ctx,
       dest: this.masterGain,

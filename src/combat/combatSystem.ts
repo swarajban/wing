@@ -3042,7 +3042,7 @@ export class CombatSystem {
 
       this.audio.playLaser();
       this.onHaptic?.('laser');
-      this.primaryCooldown = overcharged ? 0.13 : 0.16;
+      this.primaryCooldown = overcharged ? 0.135 : 0.18;
       if (tuning.mechanics.activeVent) {
         const heatGain = overcharged ? 0.015 : 0.068;
         player.laserHeat = Math.min(1, player.laserHeat + heatGain);
@@ -3398,8 +3398,8 @@ export class CombatSystem {
       velocity: dir.clone().multiplyScalar(PLAYER_LASER_SPEED),
       age: 0,
       lifetime: 2.0,
-      damage: overcharged ? 36 : 26,
-      shieldDamageMult: overcharged ? 1.6 : 1.25,
+      damage: overcharged ? 17 : 11,
+      shieldDamageMult: overcharged ? 1.45 : 1.1,
       targetId: null,
       ownerEnemyId: null,
       proxMine: false,
@@ -3793,7 +3793,7 @@ export class CombatSystem {
       velocity: initVel,
       age: 0,
       lifetime: 6.2,
-      damage: 48,
+      damage: 62,
       shieldDamageMult: 1.0,
       targetId,
       ownerEnemyId: null,
@@ -4180,19 +4180,31 @@ export class CombatSystem {
       DUEL_ACE_NAMES[(mission.waveNumber - 1) % DUEL_ACE_NAMES.length];
     const isPlanetary = mission.arena === 'planetary';
 
-    // Spawn ~310u directly ahead & slightly elevated so you lock eyes in a classic head-on pass!
+    // Spawn on a high-speed Top Gun flanking oblique cross-pass (offset & elevated, NOT sitting in crosshair!)
     const playerForward = this.getForwardVector(playerQuat, this.tmpForward).clone();
+    const playerRight = new THREE.Vector3()
+      .crossVectors(playerForward, this.worldUp)
+      .normalize();
+    if (playerRight.lengthSq() < 0.01) playerRight.set(1, 0, 0);
+    const flankSide = mission.waveNumber % 2 === 0 ? -1 : 1;
+
     const spawnPos = playerPos
       .clone()
-      .addScaledVector(playerForward, 310)
-      .addScaledVector(this.worldUp, 24);
+      .addScaledVector(playerForward, 440)
+      .addScaledVector(playerRight, flankSide * 165)
+      .addScaledVector(this.worldUp, 78);
     if (isPlanetary) {
-      spawnPos.y = THREE.MathUtils.clamp(spawnPos.y, 92, 290);
+      spawnPos.y = THREE.MathUtils.clamp(spawnPos.y, 118, 295);
     }
 
-    // Face straight toward the player for a screaming Top Gun opening joust pass
-    const toPlayer = new THREE.Vector3().subVectors(playerPos, spawnPos).normalize();
-    const speed = 76;
+    // Slash obliquely across the player's opposite bow into a high-energy Top Gun merge!
+    const crossAimPoint = playerPos
+      .clone()
+      .addScaledVector(playerForward, 95)
+      .addScaledVector(playerRight, -flankSide * 115)
+      .addScaledVector(this.worldUp, 18);
+    const launchDir = crossAimPoint.sub(spawnPos).normalize();
+    const speed = 92;
 
     const rig = createRaider(this.envMap);
     rig.group.scale.setScalar(1.28);
@@ -4200,39 +4212,43 @@ export class CombatSystem {
     this.combatRoot.add(rig.group);
 
     const quat = new THREE.Quaternion();
-    this.orientShipQuaternion(toPlayer, this.worldUp, quat);
+    this.orientShipQuaternion(launchDir, this.worldUp, quat);
     rig.group.quaternion.copy(quat);
+
+    const roundScale = Math.max(0, mission.waveNumber - 1);
+    const aceMaxHp = 230 + roundScale * 35;
+    const aceMaxShield = 175 + roundScale * 25;
 
     const ace: EnemyEntity = {
       id,
       name,
       rig,
       position: spawnPos,
-      velocity: toPlayer.multiplyScalar(speed),
+      velocity: launchDir.multiplyScalar(speed),
       quaternion: quat,
       speed,
-      hp: 155,
-      maxHp: 155,
-      shield: 115,
-      maxShield: 115,
+      hp: aceMaxHp,
+      maxHp: aceMaxHp,
+      shield: aceMaxShield,
+      maxShield: aceMaxShield,
       shieldRegenDelay: 0,
       shieldFlash: 0,
       alive: true,
       isAceDuel: true,
       halfHullAnnounced: false,
       aiState: 'dogfight',
-      stateTimer: 5.5,
+      stateTimer: 4.2,
       stunnedTimer: 0,
       stunSparkTimer: 0,
-      fireCooldown: 1.4,
-      torpedoCooldown: 3.0,
+      fireCooldown: 1.2,
+      torpedoCooldown: 2.8,
       flareCooldown: 1.5,
       burstRemaining: 0,
       burstTimer: 0,
       orbitAngle: 0,
-      orbitDir: mission.waveNumber % 2 === 0 ? -1 : 1,
-      altitudeOffset: 24,
-      evadeDir: new THREE.Vector3(1, 0.35, 0).normalize(),
+      orbitDir: flankSide,
+      altitudeOffset: 34,
+      evadeDir: new THREE.Vector3(-flankSide, 0.42, 0).normalize(),
       limpetAttached: false,
       limpetTimer: 0,
       limpetBeepTimer: 0,
@@ -4241,7 +4257,7 @@ export class CombatSystem {
       hitRevealTimer: 0,
       damageSmokeTimer: 0,
       lockOnPlayer: 0,
-      hunterMissileCooldown: 3.4,
+      hunterMissileCooldown: 2.3,
       dying: false,
       deathSpiralTimer: 0,
       deathSpinVel: new THREE.Vector3(),
@@ -4782,18 +4798,18 @@ export class CombatSystem {
       const distPlayer = toPlayer.length();
       const alignment = distPlayer > 0.1 ? toPlayer.dot(enemyForward) / distPlayer : -1;
       const hasClearBead =
-        distPlayer >= 115 &&
-        distPlayer <= 580 &&
-        alignment > 0.6 &&
+        distPlayer >= 110 &&
+        distPlayer <= 600 &&
+        alignment > 0.54 &&
         !this.isLineOfSightOccluded(enemy.position, player.position, terrainPushout);
 
       if (hasClearBead) {
-        enemy.lockOnPlayer = Math.min(1, enemy.lockOnPlayer + dt / 1.45);
+        enemy.lockOnPlayer = Math.min(1, enemy.lockOnPlayer + dt / 1.35);
         if (enemy.lockOnPlayer >= 1.0) {
           enemy.lockOnPlayer = 0;
           enemy.hunterMissileCooldown = enemy.isAceDuel
-            ? 6.2 + Math.random() * 1.8
-            : 9.5 + Math.random() * 3.0;
+            ? 5.2 + Math.random() * 1.4
+            : 9.0 + Math.random() * 3.0;
           const muzzle = enemy.rig.getMuzzleWorldPosition();
           const launchDir = this.tmpVecC.subVectors(player.position, muzzle).normalize();
           enemy.rig.triggerMuzzleFlash();
@@ -6185,10 +6201,24 @@ export class CombatSystem {
       if (fromPlayer) {
         this.triggerCallout(player, 'SHIELD BROKEN!', 'cyan', 1.2);
       }
+      if (enemy.isAceDuel && enemy.aiState !== 'stunned') {
+        this.enterEvadeState(enemy, player.position);
+      }
     }
 
     if (remaining > 0) {
       enemy.hp = Math.max(0, enemy.hp - remaining);
+    }
+
+    // Reactive Top Gun break-turn when Ace is taking sustained player fire in front of you
+    if (
+      fromPlayer &&
+      enemy.isAceDuel &&
+      enemy.aiState === 'dogfight' &&
+      enemy.stateTimer < 3.4 &&
+      Math.random() < 0.28
+    ) {
+      this.enterEvadeState(enemy, player.position);
     }
 
     // Ace Duel <50% hull tactical banter!

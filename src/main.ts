@@ -361,12 +361,31 @@ function bootstrap(): void {
     saveTuning(tuning);
   }
 
-  // Unlock audio on first interaction anywhere
-  const unlockOnce = () => {
+  // Unlock Web Audio (including iOS Safari playback session & interrupted resume) on any user gesture
+  const unlockAudio = () => {
     audio.unlock();
   };
-  window.addEventListener('pointerdown', unlockOnce, { passive: true });
-  window.addEventListener('keydown', unlockOnce, { passive: true });
+  window.addEventListener('touchstart', unlockAudio, { capture: true, passive: true });
+  window.addEventListener('touchend', unlockAudio, { capture: true, passive: true });
+  window.addEventListener('pointerdown', unlockAudio, { capture: true, passive: true });
+  window.addEventListener('click', unlockAudio, { capture: true, passive: true });
+  window.addEventListener('keydown', unlockAudio, { capture: true, passive: true });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      audio.unlock();
+    }
+  });
+  // Crisp iOS Taptic feedback on title & HUD button taps
+  window.addEventListener(
+    'click',
+    (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (target && target.closest('button')) {
+        haptics.gestureTap();
+      }
+    },
+    { capture: true, passive: true },
+  );
 
   const pwa = new PWAManager();
 

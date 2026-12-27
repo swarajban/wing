@@ -92,9 +92,15 @@ export class HapticsEngine {
     }
   }
 
-  /** Call synchronously inside touchstart/touchend & pointerdown/pointerup for crisp iOS Taptic Engine feedback. */
+  private lastGestureTapAt = 0;
+
+  /** Call synchronously inside touchstart/touchend & click for crisp iOS Taptic Engine feedback. */
   public gestureTap(): void {
     if (!this.enabled) return;
+    const now = performance.now();
+    if (now - this.lastGestureTapAt < 38) return;
+    this.lastGestureTapAt = now;
+
     if (this.canVibrate) {
       try {
         navigator.vibrate(8);
@@ -118,18 +124,16 @@ export class HapticsEngine {
       return;
     }
 
-    // Must remain in-viewport (never display:none, visibility:hidden, or left:-9999px)
-    // so iOS WebKit's native UISwitch layout engine fires real Taptic Engine impulses.
+    // Keep native UISwitch unclipped and painted in-viewport (never display:none, visibility:hidden,
+    // overflow:hidden 1px, or zIndex:-1) so iOS 17.4+/18+ WebKit instantiates its Taptic Engine generator.
     const container = document.createElement('div');
     container.setAttribute('aria-hidden', 'true');
     container.style.position = 'fixed';
     container.style.left = '0';
     container.style.top = '0';
-    container.style.width = '1px';
-    container.style.height = '1px';
-    container.style.opacity = '0.001';
-    container.style.overflow = 'hidden';
-    container.style.zIndex = '-1';
+    container.style.opacity = '0.005';
+    container.style.pointerEvents = 'none';
+    container.style.zIndex = '1';
 
     const input = document.createElement('input');
     input.id = 'wing-ios-haptic';
@@ -137,10 +141,12 @@ export class HapticsEngine {
     input.setAttribute('switch', '');
     input.tabIndex = -1;
     input.setAttribute('aria-hidden', 'true');
+    input.style.pointerEvents = 'none';
 
     const label = document.createElement('label');
     label.htmlFor = 'wing-ios-haptic';
     label.setAttribute('aria-hidden', 'true');
+    label.style.pointerEvents = 'none';
 
     container.appendChild(input);
     container.appendChild(label);
