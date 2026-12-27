@@ -602,6 +602,88 @@ function createPlumeShaderMaterial(seed: number): THREE.ShaderMaterial {
 }
 
 /**
+ * Custom GLSL ShaderMaterial for high-G aerodynamic wingtip condensation vortex ribbons:
+ * soft translucent icy-white/cyan vapor cones with feathered tip & edge falloff and subtle
+ * supersonic helical shimmer that whip off all 4 S-foils during tight Corner Speed apex turns
+ * and high-G maneuvers, and remain completely invisible during calm straight flight.
+ */
+function createWingtipVaporMaterial(seed: number): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    uniforms: {
+      uTime: { value: 0 },
+      uAlpha: { value: 0 },
+      uApex: { value: 0 },
+      uSeed: { value: seed },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      varying vec3 vNormal;
+      varying vec3 vViewDir;
+      uniform float uTime;
+      uniform float uSeed;
+
+      void main() {
+        vUv = uv;
+        vec3 pos = position;
+
+        // Subtle helical supersonic vortex ripple growing smoothly aft from the locked wingtip origin
+        float t = uv.y;
+        float sway = smoothstep(0.0, 0.9, t);
+        float helix = t * 14.0 - uTime * 34.0 + uSeed;
+        float flutter = sin(t * 24.0 - uTime * 52.0 + uSeed * 1.7) * 0.018 * sway;
+        pos.x += cos(helix) * 0.032 * sway + flutter;
+        pos.y += sin(helix) * 0.032 * sway;
+
+        vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+        vNormal = normalize(normalMatrix * normal);
+        vViewDir = normalize(-mvPos.xyz);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      varying vec2 vUv;
+      varying vec3 vNormal;
+      varying vec3 vViewDir;
+      uniform float uTime;
+      uniform float uAlpha;
+      uniform float uApex;
+      uniform float uSeed;
+
+      void main() {
+        float t = clamp(vUv.y, 0.0, 1.0); // 0 = wingtip pod origin, 1 = wispy trailing dissipation
+
+        // Feathered cylindrical silhouette + crisp central condensation vortex core
+        float facing = clamp(abs(dot(normalize(vNormal), normalize(vViewDir))), 0.0, 1.0);
+        float edgeFeather = mix(0.18, 1.0, pow(facing, 1.05));
+        float vortexCore = pow(facing, 2.35);
+
+        // Smooth tip emergence and soft aerodynamic tail fade
+        float tipFade = smoothstep(0.0, 0.06, t);
+        float tailFade = pow(max(1.0 - t, 0.0), 1.4) * smoothstep(1.0, 0.72, t);
+
+        // Helical condensation wisps & subtle supersonic shimmer
+        float angle = vUv.x * 6.2831853;
+        float spiral = 0.74 + 0.26 * sin(angle * 2.0 + t * 16.0 - uTime * 36.0 + uSeed);
+        float shimmer = 0.90 + 0.10 * cos(t * 28.0 - uTime * 58.0 + uSeed * 2.1);
+
+        vec3 iceWhite = vec3(0.84, 0.94, 1.0);
+        vec3 aeroCyan = vec3(0.44, 0.86, 1.0);
+        vec3 col = mix(aeroCyan, iceWhite, clamp(0.44 + vortexCore * 0.56 - uApex * 0.16, 0.0, 1.0));
+
+        float density = (edgeFeather * 0.46 + vortexCore * 0.74) * tipFade * tailFade * spiral * shimmer;
+        float alpha = clamp(density * uAlpha * (0.72 + 0.24 * uApex), 0.0, 0.82);
+        if (alpha < 0.004) discard;
+        gl_FragColor = vec4(col * (0.82 + 0.34 * vortexCore), alpha);
+      }
+    `,
+  });
+}
+
+/**
  * Ship-conformal multi-layered procedural GLSL energy shield shader for the VX-9 Valkyrie:
  * - Shared seamlessly across the fuselage conformal shell AND all 4 articulated S-foil wing shells
  *   via uShipInvMatrix so triplanar hex cells, recharge waves, and localized weapon impacts flow
@@ -1615,7 +1697,14 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     muzzleMarker: THREE.Object3D;
     flashSprite: THREE.Sprite;
     flashTimer: number;
+    vaporMesh: THREE.Mesh;
+    vaporMat: THREE.ShaderMaterial;
   }
+
+  // Lightweight tapered open cone aligned along +Z (z=0 tight wingtip origin -> z=1 wispy condensation wake)
+  const wingtipVaporGeo = new THREE.CylinderGeometry(0.14, 0.015, 1.0, 8, 8, true);
+  wingtipVaporGeo.rotateX(Math.PI * 0.5);
+  wingtipVaporGeo.translate(0, 0, 0.5);
 
   const buildWingBladeGeo = (side: -1 | 1): THREE.BufferGeometry => {
     const pts: Array<[number, number]> = [
@@ -1684,7 +1773,8 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
 
   const wings: WingUnit[] = [];
 
-  for (const cfg of wingConfigs) {
+  for (let wingIdx = 0; wingIdx < wingConfigs.length; wingIdx++) {
+    const cfg = wingConfigs[wingIdx];
     const { side, vert } = cfg;
     const pivot = new THREE.Group();
     pivot.name = cfg.name;
@@ -1907,6 +1997,15 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     flashSprite.renderOrder = 7;
     pivot.add(flashSprite);
 
+    // High-G aerodynamic wingtip condensation vortex ribbon streaming aft (+Z) off the laser pod tip
+    const vaporMat = createWingtipVaporMaterial(wingIdx * 2.17 + 0.35);
+    const vaporMesh = new THREE.Mesh(wingtipVaporGeo, vaporMat);
+    vaporMesh.position.set(side * 5.28, 0, 2.38);
+    vaporMesh.visible = false;
+    vaporMesh.renderOrder = 5;
+    vaporMesh.name = `${cfg.name}_VaporTrail`;
+    pivot.add(vaporMesh);
+
     wings.push({
       pivot,
       side,
@@ -1915,6 +2014,8 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
       muzzleMarker,
       flashSprite,
       flashTimer: 0,
+      vaporMesh,
+      vaporMat,
     });
   }
 
@@ -2079,6 +2180,8 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   let smoothBoost = 0.0;
   let rechargeAlpha = 0.0;
   let muzzleLightTimer = 0.0;
+  let vaporAlpha = 0.0;
+  let vaporApexBlend = 0.0;
 
   // 4-slot simultaneous localized weapon-typed impact ring buffer
   const SHIELD_HIT_SLOTS = 4;
@@ -2146,9 +2249,47 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     const wingLerp = 1 - Math.exp(-8.5 * safeDt);
     currentDihedral += (targetDihedral - currentDihedral) * wingLerp;
 
+    // 1b. High-G wingtip condensation vortex ribbons (invisible in calm straight flight;
+    // whip off all 4 S-foils during Corner Speed apex turns, >2.65G pulls, or maneuvers)
+    const gVapor = THREE.MathUtils.clamp((state.gForce - 2.65) / 2.6, 0, 1);
+    const apexVapor = state.isApexTurning
+      ? THREE.MathUtils.clamp(0.68 + state.cornerSpeedFactor * 0.32, 0, 1)
+      : 0;
+    const maneuverVapor =
+      state.activeManeuver !== 'none'
+        ? 0.48 + 0.52 * Math.sin(Math.PI * THREE.MathUtils.clamp(state.maneuverProgress, 0, 1))
+        : 0;
+    const targetVapor = Math.max(gVapor, apexVapor, maneuverVapor);
+    const vaporRate = targetVapor > vaporAlpha ? 9.5 : 4.2;
+    vaporAlpha += (targetVapor - vaporAlpha) * (1 - Math.exp(-vaporRate * safeDt));
+    if (targetVapor <= 0 && vaporAlpha < 0.004) {
+      vaporAlpha = 0.0;
+    }
+
+    const targetApexBlend = state.isApexTurning ? 1.0 : 0.0;
+    vaporApexBlend += (targetApexBlend - vaporApexBlend) * (1 - Math.exp(-8.0 * safeDt));
+
+    const vaporVisible = vaporAlpha >= 0.02;
+    const speedNorm = THREE.MathUtils.clamp((state.speed - 24) / 96, 0, 1);
+    const gNorm = THREE.MathUtils.clamp((state.gForce - 1.5) / 5.5, 0, 1);
+    const vaporLength = THREE.MathUtils.lerp(
+      3.2,
+      9.5,
+      THREE.MathUtils.clamp(speedNorm * 0.48 + gNorm * 0.52, 0, 1),
+    );
+    const vaporWidth = 0.85 + vaporAlpha * 0.35 + gNorm * 0.25;
+
     for (let i = 0; i < wings.length; i++) {
       const w = wings[i];
       w.pivot.rotation.z = w.side * w.vert * currentDihedral;
+
+      w.vaporMesh.visible = vaporVisible;
+      if (vaporVisible) {
+        w.vaporMesh.scale.set(vaporWidth, vaporWidth, vaporLength);
+        w.vaporMat.uniforms.uTime.value = time;
+        w.vaporMat.uniforms.uAlpha.value = vaporAlpha;
+        w.vaporMat.uniforms.uApex.value = vaporApexBlend;
+      }
 
       if (w.flashTimer > 0) {
         w.flashTimer = Math.max(0, w.flashTimer - safeDt * 12.5);

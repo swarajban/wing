@@ -117,11 +117,13 @@ export interface PlayerState {
   gridTimeActive: boolean;
   gridTimeRemaining: number; // seconds
 
-  // Maneuvers & Kinetic Drift-Flip
+  // Maneuvers, Corner Speed & Kinetic Drift-Flip
   activeManeuver: ManeuverType;
   maneuverProgress: number;  // 0..1
   drifting: boolean;
   driftEnergy: number;       // 0..1 visual intensity
+  cornerSpeedFactor: number; // 0..1 (1 = peak Corner Speed turn sweet spot between BRK and cruise)
+  isApexTurning: boolean;    // true when actively carving a tight high-G apex turn
   gForce: number;            // ~1.0 normal, up to 7.5 in loops
   sFoilOpen: number;         // 0 (closed/boost) .. 1 (combat X-stance)
   bankAngle: number;         // visual bank angle in radians
@@ -139,6 +141,7 @@ export interface PlayerState {
   hitConfirmTimer: number;
   killConfirmTimer: number;
   threatIncoming: boolean;   // true when deflectable threat is in window
+  banditOnSix: boolean;      // true when Predator Ace is actively hunting your 6 o'clock
   calloutText: string;
   calloutColor: 'cyan' | 'amber' | 'emerald' | 'crimson';
   calloutTimer: number;

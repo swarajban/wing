@@ -139,6 +139,7 @@ export class TacticalHUD {
   private readonly oobWarningEl: HTMLElement;
   private readonly oobTextEl: HTMLElement;
   private readonly lowAltWarningEl: HTMLElement;
+  private readonly sixWarningEl: HTMLElement;
 
   // Top-right buttons
   private readonly audioBtn: HTMLButtonElement;
@@ -163,6 +164,7 @@ export class TacticalHUD {
   private readonly altSepEl: HTMLElement;
   private readonly altValueEl: HTMLElement;
   private readonly driftPillEl: HTMLElement;
+  private readonly apexPillEl: HTMLElement;
 
   // Dynamic touch button sub-elements
   private readonly weaponPillEl: HTMLElement;
@@ -231,6 +233,8 @@ export class TacticalHUD {
   private lastRadioVisible = false;
   private lastOobVisible = false;
   private lastLowAltVisible = false;
+  private lastSixVisible = false;
+  private lastApexState: 'off' | 'corner' | 'apex' = 'off';
   private animClock = 0;
   private paintRingSmooth = 0;
   private maxOverchargeSeen = 4.5;
@@ -300,6 +304,7 @@ export class TacticalHUD {
     this.oobWarningEl = this.q<HTMLElement>('.hud-oob-warning');
     this.oobTextEl = this.q<HTMLElement>('.hud-oob-text');
     this.lowAltWarningEl = this.q<HTMLElement>('.hud-lowalt-warning');
+    this.sixWarningEl = this.q<HTMLElement>('.hud-six-warning');
 
     // Top-right buttons
     const tuneBtn = this.q<HTMLButtonElement>('.hud-btn-tune');
@@ -325,6 +330,7 @@ export class TacticalHUD {
     this.altSepEl = this.q<HTMLElement>('.hud-alt-sep');
     this.altValueEl = this.q<HTMLElement>('.hud-alt-val');
     this.driftPillEl = this.q<HTMLElement>('.hud-drift-pill');
+    this.apexPillEl = this.q<HTMLElement>('.hud-apex-pill');
 
     // Touch controls (all 14 required TouchControlElements)
     this.touchElements = {
@@ -607,6 +613,17 @@ export class TacticalHUD {
       this.prevTotalPaintCount = 0;
       this.lockSnapFlashTimer = 0;
       this.lockSnapTargetId = null;
+      if (this.lastSixVisible) {
+        this.lastSixVisible = false;
+        this.sixWarningEl.classList.remove('is-visible');
+      }
+      if (this.lastApexState !== 'off') {
+        this.lastApexState = 'off';
+        this.apexPillEl.classList.remove('is-visible', 'is-apex');
+      }
+      this.speedValue.classList.remove('is-apex-speed');
+      this.touchElements.driftBtn.classList.remove('is-apex-active');
+      this.touchElements.rollBtn.classList.remove('is-six-alert');
       this.overlayCtx.clearRect(0, 0, this.overlayW, this.overlayH);
       return;
     }
@@ -861,6 +878,12 @@ export class TacticalHUD {
       this.lastLowAltVisible = showLowAlt;
       this.lowAltWarningEl.classList.toggle('is-visible', showLowAlt);
     }
+
+    const showSix = player.banditOnSix;
+    if (showSix !== this.lastSixVisible) {
+      this.lastSixVisible = showSix;
+      this.sixWarningEl.classList.toggle('is-visible', showSix);
+    }
   }
 
   private updateBottomTelemetry(player: PlayerState, mission: MissionState): void {
@@ -897,6 +920,7 @@ export class TacticalHUD {
 
     const speedNum = Math.round(player.speed);
     this.speedValue.textContent = String(speedNum).padStart(3, '0');
+    this.speedValue.classList.toggle('is-apex-speed', player.cornerSpeedFactor > 0.58);
 
     const gVal = Math.max(0, player.gForce);
     this.gForceEl.textContent = `${gVal.toFixed(1)}G`;
@@ -913,6 +937,22 @@ export class TacticalHUD {
     this.sFoilEl.classList.toggle('is-attack', player.sFoilOpen > 0.5);
 
     this.driftPillEl.classList.toggle('is-visible', this.mechanics.driftFlip && player.drifting);
+
+    const apexState: 'off' | 'corner' | 'apex' = player.isApexTurning
+      ? 'apex'
+      : player.cornerSpeedFactor > 0.62
+        ? 'corner'
+        : 'off';
+    if (apexState !== this.lastApexState) {
+      this.lastApexState = apexState;
+      this.apexPillEl.classList.toggle('is-visible', apexState !== 'off');
+      this.apexPillEl.classList.toggle('is-apex', apexState === 'apex');
+      if (apexState === 'apex') {
+        this.apexPillEl.textContent = 'APEX TURN · 1.7×';
+      } else if (apexState === 'corner') {
+        this.apexPillEl.textContent = 'CORNER SPD';
+      }
+    }
   }
 
   private updateTouchButtonStates(
@@ -1020,6 +1060,7 @@ export class TacticalHUD {
     this.touchElements.boostBtn.classList.toggle('is-pressed', input.boost);
     this.touchElements.driftBtn.classList.toggle('is-pressed', input.drift || input.brake);
     this.touchElements.driftBtn.classList.toggle('is-drifting', this.mechanics.driftFlip && player.drifting);
+    this.touchElements.driftBtn.classList.toggle('is-apex-active', player.isApexTurning);
     this.touchElements.loopBtn.classList.toggle('is-pressed', player.activeManeuver === 'loop');
     this.touchElements.rollBtn.classList.toggle(
       'is-pressed',
@@ -1029,6 +1070,7 @@ export class TacticalHUD {
       'is-threat-alert',
       this.mechanics.perfectDeflect && player.threatIncoming,
     );
+    this.touchElements.rollBtn.classList.toggle('is-six-alert', player.banditOnSix);
 
     // Mind Grid-Time button
     if (this.mechanics.gridTime) {
@@ -2955,6 +2997,13 @@ export class TacticalHUD {
           <span>PULL UP // LOW ALT</span>
         </div>
 
+        <!-- Predator Ace Bandit-On-Six Tactical Warning -->
+        <div class="hud-six-warning" role="alert">
+          <span class="hud-six-icon" aria-hidden="true">▲</span>
+          <span class="hud-six-text">BANDIT ON SIX · BREAK / ROLL</span>
+          <span class="hud-six-icon" aria-hidden="true">▲</span>
+        </div>
+
         <!-- Top-Right: Compact Flight Lab & Audio Controls -->
         <div class="hud-top-right">
           <button type="button" class="hud-icon-btn hud-btn-tune" title="Flight Feel Lab (T)">
@@ -3031,6 +3080,8 @@ export class TacticalHUD {
             <span class="hud-sfoil-val is-attack">X-ATK</span>
             <span class="hud-drift-pill">DRIFT</span>
           </div>
+
+          <div class="hud-apex-pill hud-mono" aria-hidden="true">CORNER SPD</div>
         </div>
 
         <!-- Landscape Dual-Thumb FPS Touch Controls -->
