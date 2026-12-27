@@ -93,6 +93,7 @@ interface EnemyEntity {
   stunSparkTimer: number;
   fireCooldown: number;
   torpedoCooldown: number;
+  flareCooldown: number;
   burstRemaining: number;
   burstTimer: number;
   orbitAngle: number;
@@ -1214,9 +1215,9 @@ export class CombatSystem {
           if (picked) {
             player.paintedTargetIds.push(picked.id);
             this.audio.playPaintLock(player.paintedTargetIds.length);
-            this.paintTimer = player.gridTimeActive ? 0.09 : 0.21;
+            this.paintTimer = player.gridTimeActive ? 0.13 : 0.32;
           } else {
-            this.paintTimer = 0.06;
+            this.paintTimer = 0.08;
           }
         }
       } else {
@@ -1224,7 +1225,7 @@ export class CombatSystem {
       }
     }
 
-    // RELEASE MSL: Unleash staggered Macross swarm OR quick-tap generous auto-lock missile!
+    // RELEASE MSL: Homing ONLY when locked; unlocked quick-taps fire dumb-fire rockets straight ahead!
     if (input.missileJustReleased) {
       player.isPaintingMissiles = false;
       this.paintTimer = 0;
@@ -1236,7 +1237,6 @@ export class CombatSystem {
         for (let i = 0; i < launchCount; i++) {
           const targetId = player.paintedTargetIds[i];
           if (i === 0) {
-            // Zero-latency immediate lead rocket off the left outer wing pylon
             this.launchSingleSwarmMissile(
               player,
               valkyrie,
@@ -1246,7 +1246,6 @@ export class CombatSystem {
               launchCount,
             );
           } else {
-            // Rapid-fire stagger 0.085s apart ("FWOOOSH - FWOOOSH - FWOOOSH!")
             this.pendingMissileQueue.push({
               delay: i * 0.085,
               targetId,
@@ -1257,24 +1256,20 @@ export class CombatSystem {
         }
 
         if (launchCount >= 2) {
-          this.triggerCallout(player, `FOX 2 // ×${launchCount} SWARM`, 'amber', 1.3);
+          this.triggerCallout(player, `FOX 2 // ×${launchCount} LOCKED`, 'amber', 1.3);
         } else {
-          this.triggerCallout(player, 'FOX 2 // MISSILE AWAY', 'amber', 1.05);
+          this.triggerCallout(player, 'FOX 2 // LOCKED', 'amber', 1.05);
         }
         player.paintedTargetIds = [];
       } else if (player.missileAmmo > 0) {
-        // Quick-tap: generous 38° forward cone (< 1100u) auto-lock so quick taps ALWAYS curve in!
+        // Quick-tap: ONLY home if primary reticle already has full lock (lockProgress >= 1); otherwise dumb-fire!
         player.missileAmmo -= 1;
         let targetId: string | null = null;
-        if (player.lockTargetId) {
+        if (player.lockTargetId && player.lockProgress >= 1) {
           const locked = this.findEnemyById(player.lockTargetId);
           if (locked && locked.alive) {
             targetId = locked.id;
           }
-        }
-        if (!targetId) {
-          const fallback = this.findClosestEnemyInCone(player.position, forward, 38, 1100);
-          if (fallback) targetId = fallback.id;
         }
         const pylonIdx = this.missilePylonToggle;
         this.missilePylonToggle = 1 - this.missilePylonToggle;
@@ -1286,7 +1281,12 @@ export class CombatSystem {
           pylonIdx,
           1,
         );
-        this.triggerCallout(player, 'FOX 2 // MISSILE AWAY', 'amber', 1.05);
+        this.triggerCallout(
+          player,
+          targetId ? 'FOX 2 // LOCKED' : 'DUMB-FIRE // NO LOCK',
+          targetId ? 'amber' : 'cyan',
+          1.0,
+        );
         player.paintedTargetIds = [];
       } else {
         player.paintedTargetIds = [];
@@ -1338,7 +1338,7 @@ export class CombatSystem {
     player: PlayerState,
     forward: THREE.Vector3,
   ): EnemyEntity | null {
-    const cosLimit = Math.cos(THREE.MathUtils.degToRad(26));
+    const cosLimit = Math.cos(THREE.MathUtils.degToRad(16));
     const candidates: Array<{ enemy: EnemyEntity; dot: number; count: number }> = [];
 
     for (let i = 0; i < this.enemies.length; i++) {
@@ -2205,6 +2205,7 @@ export class CombatSystem {
       stunSparkTimer: 0,
       fireCooldown: 1.6,
       torpedoCooldown: 2.8,
+      flareCooldown: 1.5,
       burstRemaining: 0,
       burstTimer: 0,
       orbitAngle: 0,
@@ -2296,6 +2297,7 @@ export class CombatSystem {
         stunSparkTimer: 0,
         fireCooldown: 1.5 + Math.random() * 1.4,
         torpedoCooldown: 4.2 + Math.random() * 2.5,
+        flareCooldown: 5.0 + Math.random() * 3.0,
         burstRemaining: 0,
         burstTimer: 0,
         orbitAngle: angle,
@@ -2328,8 +2330,11 @@ export class CombatSystem {
       const e = this.enemies[i];
       if (!e.alive) continue;
 
-      // Shield flash decay & regenerating shield (Ace Duel: 18/s after 5.5s!)
+      // Shield flash decay, flare countermeasure cooldown & regenerating shield
       e.shieldFlash = Math.max(0, e.shieldFlash - dt * 3.0);
+      if (e.flareCooldown > 0) {
+        e.flareCooldown = Math.max(0, e.flareCooldown - dt);
+      }
       if (e.shield < e.maxShield && e.stunnedTimer <= 0) {
         if (e.shieldRegenDelay > 0) {
           e.shieldRegenDelay = Math.max(0, e.shieldRegenDelay - dt);
@@ -2781,7 +2786,7 @@ export class CombatSystem {
         continue;
       }
 
-      // Two-Stage Macross Swarm Missile: dramatic wing-drop splay (0..0.20s), then fierce rocket ignite & 9.5 rad/s homing!
+      // Two-Stage Macross Swarm Missile: wing-drop splay (0..0.20s), then strict lock-only dodgeable homing (4.0 rad/s, 62° seeker cone)!
       if (p.kind === 'missile') {
         if (p.age < 0.2) {
           // Stage 1: Drop & splay outward visibly off the wings right in front of the chase camera!
@@ -2797,46 +2802,64 @@ export class CombatSystem {
             this.vfx.spawnMissileTrail(p.position, 0xffb84d);
           }
 
-          let target: EnemyEntity | null = p.targetId
+          // Strict lock-only guidance: unlocked/dumb-fire or flare-spoofed missiles NEVER auto-acquire!
+          const target: EnemyEntity | null = p.targetId
             ? this.findEnemyById(p.targetId)
             : null;
-          if (!target || !target.alive) {
-            // Auto-reacquire nearest alive hostile within 460u so salvos stay lethal
-            target = null;
-            let bestDist = 460;
-            for (let j = 0; j < this.enemies.length; j++) {
-              const e = this.enemies[j];
-              if (!e.alive) continue;
-              const d = e.position.distanceTo(p.position);
-              if (d < bestDist) {
-                bestDist = d;
-                target = e;
-              }
-            }
-            if (target) {
-              p.targetId = target.id;
-            }
-          }
 
-          if (target) {
-            const intercept = this.computeInterceptPoint(
-              p.position,
-              target.position,
-              target.velocity,
-              MISSILE_SPEED,
-              this.tmpVecA,
-            );
-            const desiredDir = this.tmpVecB.subVectors(intercept, p.position).normalize();
-            const currentDir = this.tmpVecC.copy(p.velocity).normalize();
-            const maxTurn = 9.5 * pDt;
-            const dot = THREE.MathUtils.clamp(currentDir.dot(desiredDir), -1, 1);
-            const ang = Math.acos(dot);
-            if (ang > 0.001) {
-              currentDir.lerp(desiredDir, Math.min(1, maxTurn / ang)).normalize();
+          if (target && target.alive) {
+            const distToTarget = p.position.distanceTo(target.position);
+
+            // Enemy Ace / Raider flare countermeasure + evasive break when missile closes inside 195u!
+            if (
+              distToTarget < 195 &&
+              distToTarget > 48 &&
+              target.flareCooldown <= 0 &&
+              target.stunnedTimer <= 0
+            ) {
+              target.flareCooldown = target.isAceDuel ? 6.8 : 9.5;
+              this.vfx.spawnImpactSparks(target.position, 0xffd27d, 18);
+              this.vfx.spawnMissileTrail(target.position, 0xfff0d0);
+              this.enterEvadeState(target, player.position);
+              // Spoof this incoming missile so it veers cleanly off-lock!
+              p.targetId = null;
+              const veerDir = this.tmpVecB
+                .copy(p.velocity)
+                .normalize()
+                .addScaledVector(target.evadeDir, -0.45)
+                .normalize();
+              p.velocity
+                .copy(veerDir)
+                .multiplyScalar(Math.min(MISSILE_SPEED, p.velocity.length() + 180 * pDt));
+              this.triggerCallout(player, 'RIVAL FLARES // LOCK SPOOFED', 'amber', 1.15);
+            } else {
+              const intercept = this.computeInterceptPoint(
+                p.position,
+                target.position,
+                target.velocity,
+                MISSILE_SPEED,
+                this.tmpVecA,
+              );
+              const desiredDir = this.tmpVecB.subVectors(intercept, p.position).normalize();
+              const currentDir = this.tmpVecC.copy(p.velocity).normalize();
+              const dot = THREE.MathUtils.clamp(currentDir.dot(desiredDir), -1, 1);
+
+              // Realistic 62° seeker cone: if target whips past the missile, lock breaks cleanly (no 180° U-turns!)
+              if (dot < Math.cos(THREE.MathUtils.degToRad(62))) {
+                p.targetId = null;
+              } else {
+                const maxTurn = 4.0 * pDt;
+                const ang = Math.acos(dot);
+                if (ang > 0.001) {
+                  currentDir.lerp(desiredDir, Math.min(1, maxTurn / ang)).normalize();
+                }
+              }
+              const nextSpeed = Math.min(MISSILE_SPEED, p.velocity.length() + 390 * pDt);
+              p.velocity.copy(currentDir).multiplyScalar(nextSpeed);
             }
-            const nextSpeed = Math.min(MISSILE_SPEED, p.velocity.length() + 420 * pDt);
-            p.velocity.copy(currentDir).multiplyScalar(nextSpeed);
           } else {
+            // Dumb-fire / broken-lock missile flies straight
+            p.targetId = null;
             const nextSpeed = Math.min(MISSILE_SPEED, p.velocity.length() + 360 * pDt);
             p.velocity.normalize().multiplyScalar(nextSpeed);
           }
@@ -2886,17 +2909,34 @@ export class CombatSystem {
         }
       }
 
-      // Telegraphed Enemy Crimson Plasma Torpedo (mild homing + glowing pulse + crimson trail)
+      // Incoming Enemy Homing Torpedo/Missile (dodgeable via ROLL, LOOP, or breaking its 65° seeker cone!)
       if (p.kind === 'enemy_torpedo') {
-        const desiredDir = this.tmpVecB.subVectors(player.position, p.position).normalize();
-        const currentDir = this.tmpVecC.copy(p.velocity).normalize();
-        const maxTurn = 1.05 * pDt;
-        const dot = THREE.MathUtils.clamp(currentDir.dot(desiredDir), -1, 1);
-        const ang = Math.acos(dot);
-        if (ang > 0.001) {
-          currentDir.lerp(desiredDir, Math.min(1, maxTurn / ang)).normalize();
+        const distToPlayer = p.position.distanceTo(player.position);
+        const isEvadingManeuver = inRoll || player.activeManeuver === 'loop';
+
+        if (p.targetId !== 'evaded') {
+          const desiredDir = this.tmpVecB.subVectors(player.position, p.position).normalize();
+          const currentDir = this.tmpVecC.copy(p.velocity).normalize();
+          const dot = THREE.MathUtils.clamp(currentDir.dot(desiredDir), -1, 1);
+
+          // Break lock on ROLL/LOOP within 130u (when not already reflecting via Perfect Deflect) or past 65° seeker cone!
+          if (
+            (isEvadingManeuver && distToPlayer < 130 && (!inPerfectWindow || distToPlayer > 55)) ||
+            dot < Math.cos(THREE.MathUtils.degToRad(65))
+          ) {
+            p.targetId = 'evaded';
+            if (distToPlayer < 145) {
+              this.triggerCallout(player, 'MISSILE EVADED!', 'emerald', 1.1);
+            }
+          } else {
+            const maxTurn = 1.75 * pDt;
+            const ang = Math.acos(dot);
+            if (ang > 0.001) {
+              currentDir.lerp(desiredDir, Math.min(1, maxTurn / ang)).normalize();
+            }
+            p.velocity.copy(currentDir).multiplyScalar(ENEMY_TORPEDO_SPEED);
+          }
         }
-        p.velocity.copy(currentDir).multiplyScalar(ENEMY_TORPEDO_SPEED);
 
         p.pulsePhase += pDt * 13;
         const pulse = 1 + Math.sin(p.pulsePhase) * 0.25;
@@ -2906,7 +2946,7 @@ export class CombatSystem {
 
         p.trailTimer -= pDt;
         if (p.trailTimer <= 0) {
-          p.trailTimer = 0.036;
+          p.trailTimer = 0.026;
           this.vfx.spawnMissileTrail(p.position, 0xff3b6b);
         }
       }
@@ -2996,7 +3036,7 @@ export class CombatSystem {
                 ? 30
                 : 13
               : p.kind === 'missile'
-                ? 14
+                ? 9.5
                 : p.kind === 'deflected_counter'
                   ? 11.0
                   : 8.5;

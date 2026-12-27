@@ -1530,12 +1530,7 @@ export class TacticalHUD {
     const t = Math.min(tx, ty);
 
     const ex = cx + cos * t;
-    let ey = cy + sin * t;
-
-    const telemetryHalfW = Math.min(170, w * 0.2);
-    if (ey > h - 108 && Math.abs(ex - cx) < telemetryHalfW) {
-      ey = h - 108;
-    }
+    const ey = cy + sin * t;
 
     ctx.save();
     ctx.translate(ex, ey);

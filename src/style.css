@@ -827,33 +827,35 @@ body,
 }
 
 /* ==========================================================================
-   Bottom-Center Halo-Style Shield + Hull + Boost + Mind + Altimeter Telemetry
+   Top-Right Compact Halo-Style Shield + Hull + Boost Avionics Strip
    ========================================================================== */
 
 .hud-bottom-telemetry {
   position: fixed;
-  bottom: calc(10px + var(--safe-bottom));
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 5;
-  width: clamp(212px, 28vw, 304px);
-  padding: 7px 11px 6px;
-  background: var(--glass-bg-mid);
-  border: 1px solid var(--glass-border);
-  border-bottom-color: rgba(56, 232, 255, 0.32);
-  border-radius: 7px;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  top: calc(48px + var(--safe-top));
+  right: calc(12px + var(--safe-right));
+  left: auto;
+  bottom: auto;
+  transform: none;
+  z-index: 6;
+  width: 162px;
+  padding: 5px 8px 4px;
+  background: rgba(5, 11, 20, 0.42);
+  border: 1px solid rgba(238, 246, 255, 0.1);
+  border-right: 2px solid rgba(56, 232, 255, 0.48);
+  border-radius: 5px 2px 2px 5px;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   display: flex;
   flex-direction: column;
-  gap: 4.5px;
+  gap: 3px;
   pointer-events: none;
 }
 
 .hud-telem-row {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1.5px;
 }
 
 .hud-telem-meta {
@@ -864,34 +866,34 @@ body,
 }
 
 .hud-telem-label {
-  font-size: 9.5px;
+  font-size: 8.5px;
   font-weight: 700;
   letter-spacing: 0.14em;
-  color: var(--ice-muted);
+  color: rgba(238, 246, 255, 0.68);
 }
 
 .hud-shield-status,
 .hud-hull-value {
-  font-size: 10px;
+  font-size: 9px;
   font-weight: 600;
   color: var(--ice);
 }
 
 /* Shield bar */
 .hud-shield-track {
-  height: 7px;
-  border-radius: 2px;
+  height: 4.5px;
+  border-radius: 1.5px;
   background: rgba(56, 232, 255, 0.14);
 }
 
 .hud-shield-fill {
   background: linear-gradient(90deg, #19b6e6, var(--cyan) 70%, #b5f8ff);
-  box-shadow: 0 0 12px rgba(56, 232, 255, 0.6);
+  box-shadow: 0 0 8px rgba(56, 232, 255, 0.55);
 }
 
 .hud-shield-row.is-hit .hud-shield-fill {
   background: #ffffff;
-  box-shadow: 0 0 18px #ffffff, 0 0 24px var(--cyan);
+  box-shadow: 0 0 14px #ffffff, 0 0 20px var(--cyan);
 }
 
 .hud-shield-row.is-recharging .hud-shield-status {
@@ -934,8 +936,8 @@ body,
 
 /* Segmented Hull bar */
 .hud-hull-track {
-  height: 6px;
-  border-radius: 2px;
+  height: 4px;
+  border-radius: 1.5px;
   background: rgba(238, 246, 255, 0.12);
 }
 
@@ -2592,22 +2594,31 @@ body,
   }
 
   .hud-bottom-telemetry {
-    bottom: calc(6px + var(--safe-bottom));
-    width: clamp(192px, 26vw, 236px);
-    padding: 5px 9px 4px;
-    gap: 3px;
+    top: calc(46px + var(--safe-top));
+    right: calc(8px + var(--safe-right));
+    bottom: auto;
+    left: auto;
+    width: 158px;
+    padding: 4px 7px 3.5px;
+    gap: 2.5px;
   }
 
   .hud-shield-track {
-    height: 6px;
+    height: 4px;
   }
 
   .hud-hull-track {
-    height: 5px;
+    height: 3.5px;
   }
 
   .hud-telem-footer {
-    font-size: 8.8px;
+    font-size: 8px;
+    justify-content: space-between;
+    gap: 2px;
+  }
+
+  .hud-telem-footer .hud-sfoil-val {
+    display: none;
   }
 
   .touch-stick-base {
