@@ -37,6 +37,7 @@ export interface FlightTuning {
   sFoilAutoOpen: boolean;
   graphicsQuality: GraphicsQuality;
   audioEnabled: boolean;
+  hapticsEnabled: boolean;
   mechanics: MechanicsToggles;
 }
 
@@ -156,6 +157,7 @@ export interface EnemySnapshot {
   stunnedTimer: number;
   limpetAttached: boolean;
   paintCount: number;
+  hitRevealTimer: number;
   aiState: 'strafe_cruiser' | 'dogfight' | 'evade' | 'stunned';
   distanceToPlayer: number;
 }

@@ -285,6 +285,7 @@ export class TuningLab {
   private readonly sliders: SliderControl[] = [];
   private readonly invertYInput: HTMLInputElement;
   private readonly sFoilInput: HTMLInputElement;
+  private readonly hapticsInput: HTMLInputElement;
   private readonly savedBadgeEl: HTMLElement;
   private savedFlashTimeout: number | null = null;
 
@@ -298,6 +299,7 @@ export class TuningLab {
     this.drawerEl = this.q<HTMLElement>('.tuning-drawer');
     this.invertYInput = this.q<HTMLInputElement>('[data-toggle="invertY"]');
     this.sFoilInput = this.q<HTMLInputElement>('[data-toggle="sFoilAutoOpen"]');
+    this.hapticsInput = this.q<HTMLInputElement>('[data-toggle="hapticsEnabled"]');
     this.savedBadgeEl = this.q<HTMLElement>('.lab-saved-badge');
 
     // Prevent touch/pointer interaction inside drawer from triggering flight stick underneath
@@ -416,6 +418,10 @@ export class TuningLab {
       this.tuning.sFoilAutoOpen = this.sFoilInput.checked;
       this.emitChange();
     });
+    this.hapticsInput.addEventListener('change', () => {
+      this.tuning.hapticsEnabled = this.hapticsInput.checked;
+      this.emitChange();
+    });
 
     // Graphics quality pills
     for (let i = 0; i < GRAPHICS_OPTIONS.length; i++) {
@@ -500,6 +506,7 @@ export class TuningLab {
 
     this.invertYInput.checked = this.tuning.invertY;
     this.sFoilInput.checked = this.tuning.sFoilAutoOpen;
+    this.hapticsInput.checked = this.tuning.hapticsEnabled;
     this.renderQualityState();
   }
 
@@ -712,6 +719,16 @@ export class TuningLab {
           <section class="lab-section">
             <div class="lab-section-title">SYSTEMS &amp; GRAPHICS</div>
             <div class="lab-toggles">
+              <label class="lab-toggle-row lab-mechanic-row">
+                <span class="lab-toggle-text">
+                  <span class="lab-toggle-label">Haptics / Vibration</span>
+                  <span class="lab-toggle-hint">Light tactile feedback on taps &amp; hits</span>
+                </span>
+                <span class="lab-switch">
+                  <input type="checkbox" data-toggle="hapticsEnabled" />
+                  <span class="lab-switch-track"></span>
+                </span>
+              </label>
               <label class="lab-toggle-row">
                 <span class="lab-toggle-label">Auto S-Foils</span>
                 <span class="lab-switch">

@@ -9,21 +9,99 @@ export interface RaiderRig {
 
 interface SharedRaiderAssets {
   maps: ReturnType<typeof createHullPBRMaps>;
+  normalMap: THREE.Texture | null;
   fuselageGeo: THREE.BufferGeometry;
   spineGeo: THREE.BufferGeometry;
+  dorsalFinGeo: THREE.BufferGeometry;
   cockpitGeo: THREE.BufferGeometry;
+  canopyFrameGeo: THREE.BufferGeometry;
   wingRightGeo: THREE.BufferGeometry;
   wingLeftGeo: THREE.BufferGeometry;
   stripeRightGeo: THREE.BufferGeometry;
   stripeLeftGeo: THREE.BufferGeometry;
+  intakeHousingRightGeo: THREE.BufferGeometry;
+  intakeHousingLeftGeo: THREE.BufferGeometry;
+  intakeLouversRightGeo: THREE.BufferGeometry;
+  intakeLouversLeftGeo: THREE.BufferGeometry;
+  intakeRecessRightGeo: THREE.BufferGeometry;
+  intakeRecessLeftGeo: THREE.BufferGeometry;
   blasterPodGeo: THREE.BufferGeometry;
-  engineCowlGeo: THREE.BufferGeometry;
-  engineCoreGeo: THREE.BufferGeometry;
+  blasterBarrelsGeo: THREE.BufferGeometry;
+  engineShroudGeo: THREE.BufferGeometry;
+  engineInnerLinerGeo: THREE.BufferGeometry;
+  engineLipRingGeo: THREE.BufferGeometry;
+  engineCoreOuterGeo: THREE.BufferGeometry;
+  engineCoreInnerGeo: THREE.BufferGeometry;
   plasmaConeGeo: THREE.BufferGeometry;
   shieldGeo: THREE.BufferGeometry;
 }
 
 let cachedAssets: SharedRaiderAssets | null = null;
+
+/** Safely reads an optional normalMap property from procedural texture bundles. */
+function extractNormalMap(maps: object): THREE.Texture | null {
+  const candidate = (maps as { normalMap?: THREE.Texture | null }).normalMap;
+  return candidate ?? null;
+}
+
+/** Merges multiple transformed BufferGeometries into one static geometry to minimize draw calls. */
+function mergeSimpleGeometries(geometries: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const nonIndexed = geometries.map((g) => {
+    const out = g.index ? g.toNonIndexed() : g.clone();
+    if (!out.attributes.normal) {
+      out.computeVertexNormals();
+    }
+    return out;
+  });
+
+  let totalVerts = 0;
+  for (let i = 0; i < nonIndexed.length; i++) {
+    totalVerts += nonIndexed[i].attributes.position.count;
+  }
+
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
+  const uvs = new Float32Array(totalVerts * 2);
+
+  let vOffset = 0;
+  for (let i = 0; i < nonIndexed.length; i++) {
+    const g = nonIndexed[i];
+    const posAttr = g.attributes.position as THREE.BufferAttribute;
+    const normAttr = g.attributes.normal as THREE.BufferAttribute;
+    const uvAttr = g.attributes.uv as THREE.BufferAttribute | undefined;
+    const count = posAttr.count;
+
+    for (let v = 0; v < count; v++) {
+      const i3 = (vOffset + v) * 3;
+      const i2 = (vOffset + v) * 2;
+      positions[i3] = posAttr.getX(v);
+      positions[i3 + 1] = posAttr.getY(v);
+      positions[i3 + 2] = posAttr.getZ(v);
+
+      normals[i3] = normAttr.getX(v);
+      normals[i3 + 1] = normAttr.getY(v);
+      normals[i3 + 2] = normAttr.getZ(v);
+
+      if (uvAttr) {
+        uvs[i2] = uvAttr.getX(v);
+        uvs[i2 + 1] = uvAttr.getY(v);
+      }
+    }
+
+    vOffset += count;
+    g.dispose();
+  }
+
+  for (let i = 0; i < geometries.length; i++) {
+    geometries[i].dispose();
+  }
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  return merged;
+}
 
 /**
  * Builds a watertight faceted lofted BufferGeometry from ordered cross-section rings.
@@ -130,19 +208,18 @@ function buildDaggerFuselageGeometry(): THREE.BufferGeometry {
   ];
 
   const sections = [
-    ring(-5.45, 0.05, 0.0, -0.06, 0.08, 0.05, 0.05),   // Razor needle nose
-    ring(-3.4, 0.34, 0.02, -0.34, 0.68, 0.36, 0.34),   // Forward dagger spear
-    ring(-1.1, 0.88, 0.08, -0.58, 1.32, 0.74, 0.68),   // Cockpit shoulders
-    ring(1.6, 0.96, 0.12, -0.64, 1.98, 1.24, 1.08),    // Broad mid-fuselage / wing root
-    ring(4.15, 0.76, 0.06, -0.56, 2.05, 1.48, 1.35),   // Twin-engine stern block
+    ring(-5.55, 0.05, 0.0, -0.06, 0.08, 0.05, 0.05),   // Razor needle nose
+    ring(-3.45, 0.34, 0.02, -0.34, 0.68, 0.36, 0.34),  // Forward dagger spear
+    ring(-1.1, 0.88, 0.08, -0.58, 1.34, 0.75, 0.68),   // Cockpit shoulders
+    ring(1.6, 0.96, 0.12, -0.64, 2.0, 1.26, 1.08),     // Broad mid-fuselage / wing root
+    ring(4.15, 0.78, 0.06, -0.56, 2.08, 1.50, 1.36),   // Twin-engine stern block
   ];
 
-  return createLoftedGeometry(sections, false, 0.24);
+  return createLoftedGeometry(sections, false, 0.26);
 }
 
 /** Builds a swept curved scythe / bent-delta wing with menacing anhedral outer blade. */
 function buildScytheWingGeometry(mirrorX: boolean): THREE.BufferGeometry {
-  // Cross-section ring in YZ plane ordered: top ridge -> leading edge (-Z) -> bottom ridge -> trailing edge (+Z)
   const airfoil = (
     x: number,
     yCenter: number,
@@ -160,7 +237,6 @@ function buildScytheWingGeometry(mirrorX: boolean): THREE.BufferGeometry {
     ];
   };
 
-  // Root at fuselage flank -> angled shoulder -> sweeping forward bent-delta scythe tip (x = 5.55)
   const sections = [
     airfoil(1.25, 0.12, -0.65, 3.65, 0.34, 0.26),  // Armored wing root
     airfoil(2.65, 0.28, -0.15, 2.95, 0.24, 0.18),  // Raised raptor inner shoulder
@@ -169,10 +245,10 @@ function buildScytheWingGeometry(mirrorX: boolean): THREE.BufferGeometry {
     airfoil(5.55, -1.12, -4.45, -3.15, 0.04, 0.03),// Needle scythe tip
   ];
 
-  return createLoftedGeometry(sections, mirrorX, 0.22);
+  return createLoftedGeometry(sections, mirrorX, 0.24);
 }
 
-/** Builds high-contrast crimson leading-edge war-paint trim hugging the scythe wing edge. */
+/** Builds weathered crimson squadron war-paint leading-edge stripes hugging the scythe wings. */
 function buildCrimsonStripeGeometry(mirrorX: boolean): THREE.BufferGeometry {
   const strip = (
     x: number,
@@ -195,7 +271,129 @@ function buildCrimsonStripeGeometry(mirrorX: boolean): THREE.BufferGeometry {
     strip(5.52, -1.1, -4.42, 0.22, 0.05),
   ];
 
-  return createLoftedGeometry(sections, mirrorX, 0.3);
+  return createLoftedGeometry(sections, mirrorX, 0.32);
+}
+
+/** Builds precision metallic canopy frame mullions hugging the faceted smoked-crimson canopy. */
+function buildCanopyFrameGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+
+  const addBar = (
+    ax: number,
+    ay: number,
+    az: number,
+    bx: number,
+    by: number,
+    bz: number,
+    thickness: number
+  ) => {
+    const start = new THREE.Vector3(ax, ay, az);
+    const end = new THREE.Vector3(bx, by, bz);
+    const dir = end.clone().sub(start);
+    const len = dir.length();
+    const mid = start.clone().add(end).multiplyScalar(0.5);
+
+    const bar = new THREE.BoxGeometry(thickness, thickness, len + thickness * 0.4);
+    const q = new THREE.Quaternion().setFromUnitVectors(
+      new THREE.Vector3(0, 0, 1),
+      dir.normalize()
+    );
+    const mat = new THREE.Matrix4().compose(mid, q, new THREE.Vector3(1, 1, 1));
+    bar.applyMatrix4(mat);
+    parts.push(bar);
+  };
+
+  // Center dorsal windscreen mullion spine
+  addBar(0, 0.46, -3.12, 0, 1.01, -1.35, 0.075);
+  addBar(0, 1.01, -1.35, 0, 0.99, -0.14, 0.085);
+
+  // Port & starboard angled canopy windscreen mullions and lower sills
+  for (const s of [-1, 1]) {
+    // Upper corner ridges
+    addBar(s * 0.29, 0.34, -2.96, s * 0.70, 0.78, -1.25, 0.07);
+    addBar(s * 0.70, 0.78, -1.25, s * 0.48, 0.80, -0.14, 0.075);
+
+    // Lower cockpit armored sills
+    addBar(s * 0.33, 0.19, -2.96, s * 0.78, 0.48, -1.25, 0.08);
+    addBar(s * 0.78, 0.48, -1.25, s * 0.56, 0.54, -0.14, 0.08);
+
+    // Mid-canopy transverse arch hoop
+    addBar(0, 1.01, -1.35, s * 0.70, 0.78, -1.25, 0.085);
+    addBar(s * 0.70, 0.78, -1.25, s * 0.78, 0.48, -1.25, 0.085);
+
+    // Forward windshield transverse brow bar
+    addBar(0, 0.74, -2.24, s * 0.50, 0.57, -2.10, 0.065);
+    addBar(s * 0.50, 0.57, -2.10, s * 0.56, 0.34, -2.10, 0.065);
+
+    // Aft armored collar arch
+    addBar(0, 0.99, -0.14, s * 0.48, 0.80, -0.14, 0.09);
+    addBar(s * 0.48, 0.80, -0.14, s * 0.56, 0.54, -0.14, 0.09);
+  }
+
+  return mergeSimpleGeometries(parts);
+}
+
+/** Builds recessed wing-root intake cowling, dark duct recess, and angled louver slats for one side. */
+function buildWingRootIntakeSet(side: 1 | -1): {
+  housing: THREE.BufferGeometry;
+  recess: THREE.BufferGeometry;
+  louvers: THREE.BufferGeometry;
+} {
+  const housingParts: THREE.BufferGeometry[] = [];
+  const louverParts: THREE.BufferGeometry[] = [];
+
+  const cx = side * 1.46;
+  const cy = 0.10;
+  const cz = -0.35;
+
+  // Top & bottom beveled intake cowling shrouds
+  const topLip = new THREE.BoxGeometry(0.66, 0.12, 1.92);
+  topLip.translate(cx, cy + 0.30, cz + 0.12);
+  housingParts.push(topLip);
+
+  const botLip = new THREE.BoxGeometry(0.62, 0.11, 1.80);
+  botLip.translate(cx, cy - 0.28, cz + 0.14);
+  housingParts.push(botLip);
+
+  // Outer armored intake cheek splitter plate
+  const outerWall = new THREE.BoxGeometry(0.11, 0.64, 1.88);
+  outerWall.translate(cx + side * 0.30, cy + 0.01, cz + 0.12);
+  housingParts.push(outerWall);
+
+  // Deep matte dark intake interior cavity
+  const recess = new THREE.BoxGeometry(0.50, 0.48, 1.56);
+  recess.translate(cx - side * 0.02, cy + 0.01, cz + 0.14);
+
+  // 4 crisp angled metallic intake louver vanes recessed inside the duct mouth
+  for (let i = 0; i < 4; i++) {
+    const slat = new THREE.BoxGeometry(0.52, 0.045, 0.24);
+    slat.rotateX(-0.42);
+    slat.translate(cx - side * 0.01, cy - 0.15 + i * 0.105, cz - 0.64 + i * 0.09);
+    louverParts.push(slat);
+  }
+
+  return {
+    housing: mergeSimpleGeometries(housingParts),
+    recess,
+    louvers: mergeSimpleGeometries(louverParts),
+  };
+}
+
+/** Builds twin protruding under-chin laser cannon barrels with muzzle collars. */
+function buildBlasterBarrelsGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  for (const side of [-1, 1]) {
+    const barrel = new THREE.CylinderGeometry(0.062, 0.085, 2.05, 8);
+    barrel.rotateX(Math.PI * 0.5);
+    barrel.translate(side * 0.18, -0.38, -4.55);
+    parts.push(barrel);
+
+    const collar = new THREE.CylinderGeometry(0.095, 0.095, 0.24, 8);
+    collar.rotateX(Math.PI * 0.5);
+    collar.translate(side * 0.18, -0.38, -5.32);
+    parts.push(collar);
+  }
+  return mergeSimpleGeometries(parts);
 }
 
 /** Lazily initializes and caches shared geometries & PBR texture maps across all raiders. */
@@ -205,10 +403,10 @@ function getSharedRaiderAssets(): SharedRaiderAssets {
   }
 
   const maps = createHullPBRMaps({
-    baseHex: '#252a33',
-    darkHex: '#12151b',
-    accentHex: '#b91c1c',
-    grime: 0.7,
+    baseHex: '#232933',
+    darkHex: '#101319',
+    accentHex: '#a31a24',
+    grime: 0.72,
   });
   maps.map.wrapS = THREE.RepeatWrapping;
   maps.map.wrapT = THREE.RepeatWrapping;
@@ -218,6 +416,12 @@ function getSharedRaiderAssets(): SharedRaiderAssets {
   maps.roughnessMap.wrapT = THREE.RepeatWrapping;
   maps.metalnessMap.wrapS = THREE.RepeatWrapping;
   maps.metalnessMap.wrapT = THREE.RepeatWrapping;
+
+  const normalMap = extractNormalMap(maps);
+  if (normalMap) {
+    normalMap.wrapS = THREE.RepeatWrapping;
+    normalMap.wrapT = THREE.RepeatWrapping;
+  }
 
   const fuselageGeo = buildDaggerFuselageGeometry();
 
@@ -250,7 +454,27 @@ function getSharedRaiderAssets(): SharedRaiderAssets {
     0.26
   );
 
-  // Ominous angular glowing crimson-red cockpit slit visor
+  // Swept predator dorsal sensor keel fin perched atop the aft spine
+  const dorsalFinGeo = createLoftedGeometry(
+    [
+      [
+        new THREE.Vector3(0.06, 1.24, 1.35),
+        new THREE.Vector3(0.06, 1.10, 3.55),
+        new THREE.Vector3(-0.06, 1.10, 3.55),
+        new THREE.Vector3(-0.06, 1.24, 1.35),
+      ],
+      [
+        new THREE.Vector3(0.025, 1.88, 2.45),
+        new THREE.Vector3(0.025, 1.62, 3.82),
+        new THREE.Vector3(-0.025, 1.62, 3.82),
+        new THREE.Vector3(-0.025, 1.88, 2.45),
+      ],
+    ],
+    false,
+    0.32
+  );
+
+  // Sharp faceted smoked-crimson cockpit glass canopy
   const cockpitGeo = createLoftedGeometry(
     [
       [
@@ -279,20 +503,33 @@ function getSharedRaiderAssets(): SharedRaiderAssets {
     0.4
   );
 
+  const canopyFrameGeo = buildCanopyFrameGeometry();
+
   const wingRightGeo = buildScytheWingGeometry(false);
   const wingLeftGeo = buildScytheWingGeometry(true);
   const stripeRightGeo = buildCrimsonStripeGeometry(false);
   const stripeLeftGeo = buildCrimsonStripeGeometry(true);
 
-  const blasterPodGeo = new THREE.BoxGeometry(0.58, 0.28, 2.35);
+  const intakeRight = buildWingRootIntakeSet(1);
+  const intakeLeft = buildWingRootIntakeSet(-1);
 
-  const engineCowlGeo = new THREE.CylinderGeometry(0.74, 0.6, 1.35, 10, 1, false);
-  engineCowlGeo.rotateX(-Math.PI * 0.5);
+  const blasterPodGeo = new THREE.BoxGeometry(0.62, 0.28, 2.15);
+  const blasterBarrelsGeo = buildBlasterBarrelsGeometry();
 
-  const engineCoreGeo = new THREE.CircleGeometry(0.52, 12);
+  // Metallic chamfered engine turbine shrouds + recessed inner dark throat + exhaust lip ring
+  const engineShroudGeo = new THREE.CylinderGeometry(0.62, 0.76, 1.52, 16, 1, true);
+  engineShroudGeo.rotateX(Math.PI * 0.5);
 
-  // Additive fiery exhaust cone: wide hot base (uv.y=1) at z=0 nozzle, tapering to sharp tip (uv.y=0) at z=+1
-  const plasmaConeGeo = new THREE.CylinderGeometry(0.52, 0.03, 1.0, 10, 1, true);
+  const engineInnerLinerGeo = new THREE.CylinderGeometry(0.55, 0.65, 1.44, 14, 1, true);
+  engineInnerLinerGeo.rotateX(Math.PI * 0.5);
+
+  const engineLipRingGeo = new THREE.TorusGeometry(0.60, 0.065, 8, 18);
+
+  const engineCoreOuterGeo = new THREE.CircleGeometry(0.46, 16);
+  const engineCoreInnerGeo = new THREE.CircleGeometry(0.22, 14);
+
+  // Focused fiery crimson-amber Mach plasma exhaust cone
+  const plasmaConeGeo = new THREE.CylinderGeometry(0.46, 0.03, 1.0, 14, 1, true);
   plasmaConeGeo.translate(0, -0.5, 0);
   plasmaConeGeo.rotateX(-Math.PI * 0.5);
 
@@ -300,23 +537,36 @@ function getSharedRaiderAssets(): SharedRaiderAssets {
 
   cachedAssets = {
     maps,
+    normalMap,
     fuselageGeo,
     spineGeo,
+    dorsalFinGeo,
     cockpitGeo,
+    canopyFrameGeo,
     wingRightGeo,
     wingLeftGeo,
     stripeRightGeo,
     stripeLeftGeo,
+    intakeHousingRightGeo: intakeRight.housing,
+    intakeHousingLeftGeo: intakeLeft.housing,
+    intakeLouversRightGeo: intakeRight.louvers,
+    intakeLouversLeftGeo: intakeLeft.louvers,
+    intakeRecessRightGeo: intakeRight.recess,
+    intakeRecessLeftGeo: intakeLeft.recess,
     blasterPodGeo,
-    engineCowlGeo,
-    engineCoreGeo,
+    blasterBarrelsGeo,
+    engineShroudGeo,
+    engineInnerLinerGeo,
+    engineLipRingGeo,
+    engineCoreOuterGeo,
+    engineCoreInnerGeo,
     plasmaConeGeo,
     shieldGeo,
   };
   return cachedAssets;
 }
 
-/** Creates an animated additive fiery crimson-orange plasma cone shader material. */
+/** Creates an animated additive fiery crimson-amber Mach shock-diamond plasma cone shader material. */
 function createRaiderPlasmaMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     transparent: true,
@@ -347,21 +597,25 @@ function createRaiderPlasmaMaterial(): THREE.ShaderMaterial {
       varying vec3 vViewDir;
 
       void main() {
-        // vUv.y = 1 at base nozzle, 0 at sharp exhaust tip
-        float axial = smoothstep(0.0, 0.94, vUv.y);
-        float core = pow(axial, 2.3);
-        float edge = pow(abs(dot(normalize(vNormalView), normalize(vViewDir))), 0.9);
-        float flutter = 0.88 + 0.12 * sin(uTime * 34.0 + vUv.y * 15.0);
+        // vUv.y = 1 at recessed turbine nozzle, 0 at sharp exhaust tail tip
+        float axial = pow(smoothstep(0.0, 0.95, vUv.y), 1.2);
+        float core = pow(axial, 2.8);
+        float edge = pow(abs(dot(normalize(vNormalView), normalize(vViewDir))), 1.15);
 
-        vec3 crimson = vec3(1.0, 0.12, 0.05);
-        vec3 fieryOrange = vec3(1.0, 0.54, 0.12);
-        vec3 hotYellow = vec3(1.0, 0.92, 0.65);
+        // Crisp standing Mach shock diamonds pulsing down the plasma core
+        float machWave = pow(0.5 + 0.5 * cos(vUv.y * 24.0 - uTime * 22.0), 3.0);
+        float machDiamond = machWave * smoothstep(0.18, 0.92, vUv.y) * 0.45;
+        float flutter = 0.91 + 0.09 * sin(uTime * 34.0 + vUv.y * 14.0);
 
-        vec3 col = mix(crimson, fieryOrange, axial);
-        col = mix(col, hotYellow, core * 0.85);
+        vec3 deepCrimson = vec3(0.95, 0.09, 0.04);
+        vec3 fieryAmber = vec3(1.0, 0.48, 0.10);
+        vec3 hotGold = vec3(1.0, 0.92, 0.68);
 
-        float alpha = axial * edge * flutter * (0.45 + 0.55 * uThrottle);
-        gl_FragColor = vec4(col * alpha * 1.55, alpha);
+        vec3 col = mix(deepCrimson, fieryAmber, clamp(axial + machDiamond * 0.6, 0.0, 1.0));
+        col = mix(col, hotGold, clamp(core * 0.78 + machDiamond * 0.55, 0.0, 1.0));
+
+        float alpha = clamp(axial * edge * flutter * (0.42 + 0.52 * uThrottle) * (0.85 + machDiamond), 0.0, 0.92);
+        gl_FragColor = vec4(col * alpha * 1.45, alpha);
       }
     `,
   });
@@ -401,7 +655,6 @@ function createImpactShieldMaterial(): THREE.ShaderMaterial {
         float ndotv = abs(dot(normalize(vNormalView), normalize(vViewDir)));
         float fresnel = pow(1.0 - ndotv, 2.4);
 
-        // Subtle energy ripple bands across the shield shell
         float ripple = 0.78 + 0.22 * sin(vLocalPos.z * 2.2 - uTime * 18.0 + vLocalPos.y * 1.4);
 
         vec3 rimColor = mix(vec3(0.95, 0.08, 0.16), vec3(1.0, 0.55, 0.35), fresnel * 0.65);
@@ -417,103 +670,175 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
   const group = new THREE.Group();
   group.name = 'VEX_Raider';
 
-  // --- Materials (lean, reusing cached PBR maps) ---
+  const normalOrBump = assets.normalMap
+    ? { normalMap: assets.normalMap, normalScale: new THREE.Vector2(0.88, 0.88) }
+    : { bumpMap: assets.maps.bumpMap, bumpScale: 0.16 };
+
+  const trimNormalOrBump = assets.normalMap
+    ? { normalMap: assets.normalMap, normalScale: new THREE.Vector2(0.55, 0.55) }
+    : { bumpMap: assets.maps.bumpMap, bumpScale: 0.10 };
+
+  // --- Photorealistic Brushed Obsidian-Titanium PBR Materials ---
   const armorMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: assets.maps.map,
-    bumpMap: assets.maps.bumpMap,
-    bumpScale: 0.14,
+    ...normalOrBump,
     roughnessMap: assets.maps.roughnessMap,
-    roughness: 0.78,
+    roughness: 0.72,
     metalnessMap: assets.maps.metalnessMap,
-    metalness: 0.82,
+    metalness: 0.86,
     envMap,
-    envMapIntensity: 0.95,
+    envMapIntensity: 1.05,
   });
 
   const darkTrimMat = new THREE.MeshStandardMaterial({
-    color: 0x161a22,
-    roughness: 0.55,
-    metalness: 0.85,
+    color: 0x161b23,
+    ...trimNormalOrBump,
+    roughness: 0.48,
+    metalness: 0.88,
     envMap,
-    envMapIntensity: 0.8,
+    envMapIntensity: 0.92,
   });
 
+  const turbineMetalMat = new THREE.MeshStandardMaterial({
+    color: 0x2b303a,
+    roughness: 0.34,
+    metalness: 0.94,
+    envMap,
+    envMapIntensity: 1.2,
+  });
+
+  const innerThroatMat = new THREE.MeshStandardMaterial({
+    color: 0x0b0e14,
+    roughness: 0.58,
+    metalness: 0.75,
+    side: THREE.BackSide,
+  });
+
+  const intakeRecessMat = new THREE.MeshStandardMaterial({
+    color: 0x050609,
+    roughness: 0.92,
+    metalness: 0.15,
+  });
+
+  // Weathered matte-satin crimson squadron war-paint (real painted military alloy, not glowing plastic)
   const crimsonAccentMat = new THREE.MeshStandardMaterial({
-    color: 0xdc1f2c,
-    emissive: new THREE.Color(0x6e0810),
-    emissiveIntensity: 0.65,
-    roughness: 0.38,
-    metalness: 0.45,
+    color: 0xb81b25,
+    map: assets.maps.map,
+    ...trimNormalOrBump,
+    roughnessMap: assets.maps.roughnessMap,
+    roughness: 0.58,
+    metalness: 0.34,
+    emissive: new THREE.Color(0x36050a),
+    emissiveIntensity: 0.28,
     envMap,
-    envMapIntensity: 0.9,
+    envMapIntensity: 0.82,
   });
 
-  const cockpitSlitMat = new THREE.MeshBasicMaterial({
-    color: 0xff2233,
+  // Sharp faceted smoked-crimson stealth cockpit canopy glass with specular clearcoat
+  const smokedCanopyMat = new THREE.MeshPhysicalMaterial({
+    color: 0x180407,
+    emissive: new THREE.Color(0x5a0812),
+    emissiveIntensity: 0.55,
+    roughness: 0.07,
+    metalness: 0.14,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.04,
+    reflectivity: 0.95,
+    envMap,
+    envMapIntensity: 1.85,
   });
 
-  const engineCoreMat = new THREE.MeshBasicMaterial({
-    color: 0xff7b28,
+  const engineCoreOuterMat = new THREE.MeshBasicMaterial({
+    color: 0xff5a1a,
+  });
+
+  const engineCoreInnerMat = new THREE.MeshBasicMaterial({
+    color: 0xffe49c,
   });
 
   const plasmaMat = createRaiderPlasmaMaterial();
   const shieldMat = createImpactShieldMaterial();
 
-  // --- Assemble ~15 meshes total for crisp 60fps dogfighting on mobile ---
-  // 1. Angular dagger fuselage
-  const fuselage = new THREE.Mesh(assets.fuselageGeo, armorMat);
-  group.add(fuselage);
+  const addShadowMesh = (mesh: THREE.Mesh): THREE.Mesh => {
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    group.add(mesh);
+    return mesh;
+  };
 
-  // 2. Dorsal armored spine cowl
-  const spine = new THREE.Mesh(assets.spineGeo, darkTrimMat);
-  group.add(spine);
+  // --- Assemble Photorealistic Obsidian Ace Interceptor ---
+  // 1. Angular brushed obsidian-titanium dagger fuselage
+  addShadowMesh(new THREE.Mesh(assets.fuselageGeo, armorMat));
 
-  // 3. Ominous glowing crimson-red cockpit slit
-  const cockpit = new THREE.Mesh(assets.cockpitGeo, cockpitSlitMat);
-  group.add(cockpit);
+  // 2. Dorsal armored spine cowl + predator interceptor keel fin
+  addShadowMesh(new THREE.Mesh(assets.spineGeo, darkTrimMat));
+  addShadowMesh(new THREE.Mesh(assets.dorsalFinGeo, darkTrimMat));
+
+  // 3. Sharp faceted smoked-crimson cockpit canopy + metallic frame mullions
+  addShadowMesh(new THREE.Mesh(assets.cockpitGeo, smokedCanopyMat));
+  addShadowMesh(new THREE.Mesh(assets.canopyFrameGeo, darkTrimMat));
 
   // 4 & 5. Twin swept curved scythe / bent-delta wings
-  const wingRight = new THREE.Mesh(assets.wingRightGeo, armorMat);
-  const wingLeft = new THREE.Mesh(assets.wingLeftGeo, armorMat);
-  group.add(wingRight, wingLeft);
+  addShadowMesh(new THREE.Mesh(assets.wingRightGeo, armorMat));
+  addShadowMesh(new THREE.Mesh(assets.wingLeftGeo, armorMat));
 
-  // 6 & 7. Crimson edge war-paint stripes along leading wing scythes
-  const stripeRight = new THREE.Mesh(assets.stripeRightGeo, crimsonAccentMat);
-  const stripeLeft = new THREE.Mesh(assets.stripeLeftGeo, crimsonAccentMat);
-  group.add(stripeRight, stripeLeft);
+  // 6 & 7. Weathered crimson squadron edge stripes hugging the leading scythe edges
+  addShadowMesh(new THREE.Mesh(assets.stripeRightGeo, crimsonAccentMat));
+  addShadowMesh(new THREE.Mesh(assets.stripeLeftGeo, crimsonAccentMat));
 
-  // 8. Under-chin twin blaster cannon pod + world muzzle anchor
+  // 8-13. Recessed wing-root intake cowlings, dark ducts & angled metallic louver slats
+  addShadowMesh(new THREE.Mesh(assets.intakeHousingRightGeo, darkTrimMat));
+  addShadowMesh(new THREE.Mesh(assets.intakeHousingLeftGeo, darkTrimMat));
+  addShadowMesh(new THREE.Mesh(assets.intakeRecessRightGeo, intakeRecessMat));
+  addShadowMesh(new THREE.Mesh(assets.intakeRecessLeftGeo, intakeRecessMat));
+  addShadowMesh(new THREE.Mesh(assets.intakeLouversRightGeo, turbineMetalMat));
+  addShadowMesh(new THREE.Mesh(assets.intakeLouversLeftGeo, turbineMetalMat));
+
+  // 14 & 15. Under-chin twin blaster cannon pod, twin protruding barrels + world muzzle anchor
   const blasterPod = new THREE.Mesh(assets.blasterPodGeo, darkTrimMat);
-  blasterPod.position.set(0, -0.38, -3.95);
-  group.add(blasterPod);
+  blasterPod.position.set(0, -0.38, -3.85);
+  addShadowMesh(blasterPod);
+  addShadowMesh(new THREE.Mesh(assets.blasterBarrelsGeo, turbineMetalMat));
 
   const muzzleAnchor = new THREE.Object3D();
   muzzleAnchor.position.set(0, -0.38, -5.45);
   group.add(muzzleAnchor);
 
-  // 9-14. Twin blazing fiery crimson-orange rear ion thrusters & additive plasma cones
+  // 16+. Twin metallic engine turbine shrouds + recessed fiery crimson-amber Mach plasma cones
   const plasmaCones: THREE.Mesh[] = [];
   for (const side of [-1, 1]) {
     const ex = side * 1.12;
     const ey = 0.08;
 
-    const cowl = new THREE.Mesh(assets.engineCowlGeo, darkTrimMat);
-    cowl.position.set(ex, ey, 4.15);
-    group.add(cowl);
+    const shroud = new THREE.Mesh(assets.engineShroudGeo, turbineMetalMat);
+    shroud.position.set(ex, ey, 4.18);
+    addShadowMesh(shroud);
 
-    const core = new THREE.Mesh(assets.engineCoreGeo, engineCoreMat);
-    core.position.set(ex, ey, 4.84);
-    group.add(core);
+    const innerLiner = new THREE.Mesh(assets.engineInnerLinerGeo, innerThroatMat);
+    innerLiner.position.set(ex, ey, 4.20);
+    group.add(innerLiner);
+
+    const lipRing = new THREE.Mesh(assets.engineLipRingGeo, darkTrimMat);
+    lipRing.position.set(ex, ey, 4.92);
+    addShadowMesh(lipRing);
+
+    const coreOuter = new THREE.Mesh(assets.engineCoreOuterGeo, engineCoreOuterMat);
+    coreOuter.position.set(ex, ey, 4.52);
+    group.add(coreOuter);
+
+    const coreInner = new THREE.Mesh(assets.engineCoreInnerGeo, engineCoreInnerMat);
+    coreInner.position.set(ex, ey, 4.55);
+    group.add(coreInner);
 
     const cone = new THREE.Mesh(assets.plasmaConeGeo, plasmaMat);
-    cone.position.set(ex, ey, 4.82);
+    cone.position.set(ex, ey, 4.62);
     cone.scale.set(1.0, 1.0, 4.2);
     group.add(cone);
     plasmaCones.push(cone);
   }
 
-  // 15. Translucent crimson impact-shield ellipsoid (hidden when shieldFlash <= 0)
+  // Translucent crimson Fresnel impact-shield ellipsoid (hidden when shieldFlash <= 0)
   const shieldMesh = new THREE.Mesh(assets.shieldGeo, shieldMat);
   shieldMesh.scale.set(1.12, 0.44, 1.08);
   shieldMesh.position.set(0, -0.1, -0.2);
@@ -534,20 +859,24 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
     const targetThrottle = THREE.MathUtils.clamp(throttle, 0, 1.6);
     smoothedThrottle += (targetThrottle - smoothedThrottle) * Math.min(1, safeDt * 12.0);
 
-    // Animate fiery crimson-orange thruster plumes
+    // Animate fiery crimson-amber Mach shock-diamond thruster plumes
     plasmaMat.uniforms.uThrottle.value = smoothedThrottle;
     plasmaMat.uniforms.uTime.value = time;
 
-    const flutter = 0.92 + 0.08 * Math.sin(time * 29.0);
+    const flutter = 0.93 + 0.07 * Math.sin(time * 29.0);
     const coneLength = (1.6 + smoothedThrottle * 3.8) * flutter;
-    const coneRadius = 0.78 + smoothedThrottle * 0.28;
+    const coneRadius = 0.80 + smoothedThrottle * 0.24;
     for (let i = 0; i < plasmaCones.length; i++) {
       plasmaCones[i].scale.set(coneRadius, coneRadius, coneLength);
     }
 
-    // Subtle sinister pulse on cockpit visor and engine core brightness
+    // Responsive incandescent crimson-amber engine core warmth
     const coreWarmth = THREE.MathUtils.clamp(0.55 + smoothedThrottle * 0.45, 0.4, 1.0);
-    engineCoreMat.color.setRGB(1.0, 0.38 + coreWarmth * 0.34, 0.08 + coreWarmth * 0.18);
+    engineCoreOuterMat.color.setRGB(1.0, 0.30 + coreWarmth * 0.26, 0.06 + coreWarmth * 0.12);
+    engineCoreInnerMat.color.setRGB(1.0, 0.78 + coreWarmth * 0.18, 0.48 + coreWarmth * 0.30);
+
+    // Subtle crimson interior cockpit HUD pulse on smoked canopy
+    smokedCanopyMat.emissiveIntensity = 0.48 + 0.12 * Math.sin(time * 3.4);
 
     // Translucent crimson impact-shield flash
     const flash = THREE.MathUtils.clamp(shieldFlash, 0, 1);

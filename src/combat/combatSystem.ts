@@ -16,6 +16,7 @@ import type {
   SpecialWeaponType,
 } from '../types';
 import type { SoundEngine } from '../audio/soundEngine';
+import type { HapticEvent } from '../input/haptics';
 import type { VFXSystem } from './vfx';
 
 type ProjectileKind =
@@ -105,6 +106,8 @@ interface EnemyEntity {
   limpetBeepTimer: number;
   limpetMesh: THREE.Group | null;
   paintCount: number;
+  hitRevealTimer: number;
+  damageSmokeTimer: number;
 }
 
 interface PickupEntity {
@@ -206,6 +209,7 @@ export class CombatSystem {
   private readonly vfx: VFXSystem;
   private readonly audio: SoundEngine;
   private readonly onCameraShake: (amount: number) => void;
+  private readonly onHaptic?: (event: HapticEvent) => void;
 
   private readonly combatRoot = new THREE.Group();
   private readonly enemies: EnemyEntity[] = [];
@@ -438,12 +442,14 @@ export class CombatSystem {
     vfx: VFXSystem,
     audio: SoundEngine,
     onCameraShake: (amount: number) => void,
+    onHaptic?: (event: HapticEvent) => void,
   ) {
     this.scene = scene;
     this.envMap = envMap;
     this.vfx = vfx;
     this.audio = audio;
     this.onCameraShake = onCameraShake;
+    this.onHaptic = onHaptic;
 
     this.combatRoot.name = 'CombatSystemRoot';
     this.scene.add(this.combatRoot);
@@ -782,6 +788,7 @@ export class CombatSystem {
         stunnedTimer: e.stunnedTimer,
         limpetAttached: e.limpetAttached,
         paintCount: e.paintCount,
+        hitRevealTimer: e.hitRevealTimer,
         aiState: e.aiState,
         distanceToPlayer: e.position.distanceTo(playerPos),
       });
@@ -973,15 +980,20 @@ export class CombatSystem {
       }
     }
 
-    // Laser cooling tuned so firing builds smoothly into [0.62, 0.84] vent sweet spot
-    const coolRate = player.laserOverheated
-      ? 0.3
-      : input.firePrimary
-        ? 0.08
-        : 0.38;
-    player.laserHeat = Math.max(0, player.laserHeat - coolRate * realDt);
-    if (player.laserOverheated && player.laserHeat <= 0.18) {
+    if (!tuning.mechanics.activeVent) {
+      player.laserHeat = 0;
       player.laserOverheated = false;
+    } else {
+      // Laser cooling tuned so firing builds smoothly into [0.62, 0.84] vent sweet spot
+      const coolRate = player.laserOverheated
+        ? 0.3
+        : input.firePrimary
+          ? 0.08
+          : 0.38;
+      player.laserHeat = Math.max(0, player.laserHeat - coolRate * realDt);
+      if (player.laserOverheated && player.laserHeat <= 0.18) {
+        player.laserOverheated = false;
+      }
     }
 
     // Halo-style energy shield regeneration
@@ -1140,22 +1152,27 @@ export class CombatSystem {
         player.lockProgress = Math.min(1, player.lockProgress + dt / 0.95);
 
         if (!wasLocked && player.lockProgress >= 1 && !player.isPaintingMissiles) {
-          this.audio.playLockBeep(true);
+          this.audio.playLockBeep(true, 1.0);
+          this.onHaptic?.('lockAcquired');
+          this.onCameraShake(0.09);
+          this.triggerCallout(player, 'TARGET LOCKED', 'crimson', 0.85);
           this.lockBeepTimer = 0.25;
         } else if (player.lockProgress < 1 && !player.isPaintingMissiles) {
           this.lockBeepTimer -= dt;
           if (this.lockBeepTimer <= 0) {
-            this.audio.playLockBeep(false);
-            this.lockBeepTimer = 0.19;
+            this.audio.playLockBeep(false, player.lockProgress);
+            this.onHaptic?.('lockTick');
+            this.lockBeepTimer = 0.22 - player.lockProgress * 0.13;
           }
         }
       } else {
         player.lockTargetId = bestEnemy.id;
         player.lockProgress = 0.06;
         if (!player.isPaintingMissiles) {
-          this.audio.playLockBeep(false);
+          this.audio.playLockBeep(false, player.lockProgress);
+          this.onHaptic?.('lockTick');
         }
-        this.lockBeepTimer = 0.19;
+        this.lockBeepTimer = 0.22 - player.lockProgress * 0.13;
       }
     } else {
       player.lockProgress = Math.max(0, player.lockProgress - dt * 2.4);
@@ -1222,6 +1239,7 @@ export class CombatSystem {
           if (picked) {
             player.paintedTargetIds.push(picked.id);
             this.audio.playPaintLock(player.paintedTargetIds.length);
+            this.onHaptic?.('lockAcquired');
             this.paintTimer = player.gridTimeActive ? 0.22 : 0.52;
           } else {
             this.paintTimer = 0.08;
@@ -1345,6 +1363,7 @@ export class CombatSystem {
     this.vfx.spawnImpactSparks(origin, 0xffaa33, 8);
     this.vfx.spawnMissileTrail(origin, 0xffd28a);
     this.audio.playMissileLaunch(splayIndex);
+    this.onHaptic?.('missileLaunch');
     this.onCameraShake(0.15);
   }
 
@@ -1405,6 +1424,11 @@ export class CombatSystem {
 
     const forward = this.getForwardVector(player.quaternion, this.tmpForward);
 
+    if (!tuning.mechanics.activeVent) {
+      player.laserHeat = 0;
+      player.laserOverheated = false;
+    }
+
     // Primary fire: deliberate quad wingtip plasma lasers (or Overcharged Ion-Burners!)
     if (input.firePrimary && this.primaryCooldown <= 0 && !player.laserOverheated) {
       const overcharged = player.overchargeTimer > 0;
@@ -1433,11 +1457,17 @@ export class CombatSystem {
       }
 
       this.audio.playLaser();
+      this.onHaptic?.('laser');
       this.primaryCooldown = overcharged ? 0.13 : 0.16;
-      const heatGain = overcharged ? 0.015 : 0.068;
-      player.laserHeat = Math.min(1, player.laserHeat + heatGain);
-      if (player.laserHeat >= 1) {
-        player.laserOverheated = true;
+      if (tuning.mechanics.activeVent) {
+        const heatGain = overcharged ? 0.015 : 0.068;
+        player.laserHeat = Math.min(1, player.laserHeat + heatGain);
+        if (player.laserHeat >= 1) {
+          player.laserOverheated = true;
+        }
+      } else {
+        player.laserHeat = 0;
+        player.laserOverheated = false;
       }
     }
 
@@ -1607,6 +1637,8 @@ export class CombatSystem {
         e.shield = 0;
         e.shieldFlash = 1.0;
         e.shieldRegenDelay = 8.0;
+        this.vfx.spawnImpactSparks(e.position, 0x38e8ff, 18);
+        this.onHaptic?.('shieldBreak');
       }
 
       // Deal 22 hull damage (1.6x during Grid-Time handled inside damageEnemy)
@@ -2231,6 +2263,8 @@ export class CombatSystem {
       limpetBeepTimer: 0,
       limpetMesh: null,
       paintCount: 0,
+      hitRevealTimer: 0,
+      damageSmokeTimer: 0,
     };
 
     this.enemies.push(ace);
@@ -2323,6 +2357,8 @@ export class CombatSystem {
         limpetBeepTimer: 0,
         limpetMesh: null,
         paintCount: 0,
+        hitRevealTimer: 0,
+        damageSmokeTimer: 0,
       });
     }
 
@@ -2346,6 +2382,34 @@ export class CombatSystem {
 
       // Shield flash decay, flare countermeasure cooldown & regenerating shield
       e.shieldFlash = Math.max(0, e.shieldFlash - dt * 3.0);
+      if (e.hitRevealTimer > 0) {
+        e.hitRevealTimer = Math.max(0, e.hitRevealTimer - dt);
+      }
+
+      // 3D visual hull damage smoke & flickering orange sparks
+      const hullRatio = e.hp / Math.max(1, e.maxHp);
+      if (hullRatio < 0.58) {
+        e.damageSmokeTimer -= dt;
+        if (e.damageSmokeTimer <= 0) {
+          if (hullRatio < 0.3) {
+            this.vfx.spawnMissileTrail(
+              e.position,
+              Math.random() < 0.55 ? 0xff7028 : 0x4a3d36,
+            );
+            if (Math.random() < 0.6) {
+              this.vfx.spawnImpactSparks(e.position, 0xff8c2b, 4);
+            }
+            e.damageSmokeTimer = 0.075;
+          } else {
+            this.vfx.spawnMissileTrail(e.position, 0x554840);
+            if (Math.random() < 0.45) {
+              this.vfx.spawnImpactSparks(e.position, 0xff8c2b, 3);
+            }
+            e.damageSmokeTimer = 0.18;
+          }
+        }
+      }
+
       if (e.flareCooldown > 0) {
         e.flareCooldown = Math.max(0, e.flareCooldown - dt);
       }
@@ -3069,6 +3133,7 @@ export class CombatSystem {
               this.vfx.spawnExplosion(p.position, 2.35, 0xff8c2b);
               this.vfx.spawnImpactSparks(p.position, 0xffe082, 20);
               this.audio.playMissileImpact();
+              this.onHaptic?.('missileImpact');
               this.onCameraShake(0.36);
               if (this.missileHitstopCooldown <= 0) {
                 player.hitstopTimer = Math.max(player.hitstopTimer, 0.035);
@@ -3406,11 +3471,14 @@ export class CombatSystem {
   ): void {
     if (!enemy.alive) return;
 
+    enemy.hitRevealTimer = 2.5;
+
     // 1.6x weak-point crit damage during Ship Mind Grid-Time!
     const gridCritMult = fromPlayer && player.gridTimeActive ? 1.6 : 1.0;
     let remaining = amount * gridCritMult;
     enemy.shieldRegenDelay = enemy.isAceDuel ? 5.5 : 6.5;
 
+    const prevShield = enemy.shield;
     if (enemy.shield > 0) {
       const effectiveShieldDamage = remaining * Math.max(1, shieldDamageMult);
       if (effectiveShieldDamage <= enemy.shield) {
@@ -3422,6 +3490,15 @@ export class CombatSystem {
         remaining *= 1 - usedRatio;
       }
       enemy.shieldFlash = 1.0;
+    }
+
+    const shieldJustBroke = prevShield > 0 && enemy.shield <= 0;
+    if (shieldJustBroke) {
+      this.vfx.spawnImpactSparks(enemy.position, 0x38e8ff, 18);
+      this.onHaptic?.('shieldBreak');
+      if (fromPlayer) {
+        this.triggerCallout(player, 'SHIELD BROKEN!', 'cyan', 1.2);
+      }
     }
 
     if (remaining > 0) {
@@ -3496,6 +3573,7 @@ export class CombatSystem {
           player.mindSync = Math.min(100, player.mindSync + 18);
         }
         this.audio.playHitConfirm(true);
+        this.onHaptic?.('kill');
       }
 
       // Drop rare Nanite Repair Cell (35% normally, 100% if player hull < 65)
@@ -3534,6 +3612,9 @@ export class CombatSystem {
         player.mindSync = Math.min(100, player.mindSync + 2.5);
       }
       this.audio.playHitConfirm(false);
+      if (!shieldJustBroke) {
+        this.onHaptic?.('hit');
+      }
     }
   }
 
@@ -3548,6 +3629,7 @@ export class CombatSystem {
 
     player.shieldRegenDelay = 4.2;
     player.shieldRecharging = false;
+    this.onHaptic?.('playerHit');
 
     if (player.shield > 0) {
       const absorbed = Math.min(player.shield, remaining);

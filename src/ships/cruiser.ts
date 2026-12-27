@@ -23,12 +23,18 @@ interface TaperedWedgeSpec {
   uvScale?: number;
 }
 
+/** Safely reads an optional normalMap property from procedural texture bundles. */
+function extractNormalMap(maps: object): THREE.Texture | null {
+  const candidate = (maps as { normalMap?: THREE.Texture | null }).normalMap;
+  return candidate ?? null;
+}
+
 /**
  * Builds an 8-vertex beveled dreadnought wedge block with verified outward normals
  * and world-scaled planar UVs so hull armor plates and window strips tile crisply.
  */
 function createTaperedWedgeGeometry(spec: TaperedWedgeSpec): THREE.BufferGeometry {
-  const uvScale = spec.uvScale ?? 1 / 46;
+  const uvScale = spec.uvScale ?? 1 / 44;
 
   const ftl = new THREE.Vector3(-spec.frontTopHalfW, spec.frontTopY, spec.zFront);
   const ftr = new THREE.Vector3(spec.frontTopHalfW, spec.frontTopY, spec.zFront);
@@ -79,7 +85,7 @@ function createTaperedWedgeGeometry(spec: TaperedWedgeSpec): THREE.BufferGeometr
   return geo;
 }
 
-/** Creates a soft radial glow sprite texture for navigation strobes, engines, and damage vents. */
+/** Creates a crisp radial glow sprite texture for navigation strobes, focused engines, and damage vents. */
 function createGlowSpriteTexture(inner: string, mid: string, outer: string): THREE.CanvasTexture {
   const size = 128;
   const canvas = document.createElement('canvas');
@@ -90,8 +96,8 @@ function createGlowSpriteTexture(inner: string, mid: string, outer: string): THR
     const c = size * 0.5;
     const grad = ctx.createRadialGradient(c, c, 0, c, c, c);
     grad.addColorStop(0.0, inner);
-    grad.addColorStop(0.28, mid);
-    grad.addColorStop(0.65, outer);
+    grad.addColorStop(0.24, mid);
+    grad.addColorStop(0.62, outer);
     grad.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, size, size);
@@ -101,7 +107,7 @@ function createGlowSpriteTexture(inner: string, mid: string, outer: string): THR
   return tex;
 }
 
-/** Creates an additive ion-plume shader material with crisp axial and Fresnel fade. */
+/** Creates a tight, razor-sharp electric-cyan directional ion plume shader without over-blooming. */
 function createIonPlumeMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     transparent: true,
@@ -132,18 +138,19 @@ function createIonPlumeMaterial(): THREE.ShaderMaterial {
       varying vec3 vViewDir;
 
       void main() {
-        // vUv.y = 1 at engine nozzle, 0 at exhaust tail tip
-        float axial = smoothstep(0.0, 0.92, vUv.y);
-        float coreBoost = pow(axial, 2.4);
-        float edgeFade = pow(abs(dot(normalize(vNormalView), normalize(vViewDir))), 1.15);
-        float flicker = 0.92 + 0.08 * sin(uTime * 19.0 + vUv.y * 12.0);
+        // vUv.y = 1 at recessed nozzle throat, 0 at slender exhaust tip
+        float axial = pow(smoothstep(0.0, 0.96, vUv.y), 1.35);
+        float machRing = 0.88 + 0.12 * pow(0.5 + 0.5 * cos(vUv.y * 18.0 - uTime * 14.0), 2.0);
+        float coreBoost = pow(axial, 3.0);
+        float edgeFade = pow(abs(dot(normalize(vNormalView), normalize(vViewDir))), 1.45);
+        float flicker = 0.94 + 0.06 * sin(uTime * 17.0 + vUv.y * 10.0);
 
-        vec3 outerCyan = vec3(0.14, 0.68, 1.0);
-        vec3 hotCore = vec3(0.84, 0.97, 1.0);
-        vec3 col = mix(outerCyan, hotCore, coreBoost);
+        vec3 outerBlue = vec3(0.10, 0.52, 0.92);
+        vec3 tightCore = vec3(0.76, 0.94, 1.0);
+        vec3 col = mix(outerBlue, tightCore, coreBoost * 0.82);
 
-        float alpha = axial * edgeFade * flicker * uIntensity * 0.85;
-        gl_FragColor = vec4(col * alpha * 1.4, alpha);
+        float alpha = clamp(axial * edgeFade * machRing * flicker * uIntensity * 0.62, 0.0, 0.72);
+        gl_FragColor = vec4(col * alpha * 1.15, alpha);
       }
     `,
   });
@@ -155,7 +162,7 @@ export function createStarCruiser(envMap: THREE.Texture): StarCruiserRig {
   group.position.set(0, -35, -460);
   group.rotation.set(0, 0.28, -0.04);
 
-  // --- Textures & Materials ---
+  // --- Textures & Materials (ILM practical weathered battleship slate/warm-grey plating) ---
   const hullMaps = createCruiserHullMaps();
   hullMaps.map.wrapS = THREE.RepeatWrapping;
   hullMaps.map.wrapT = THREE.RepeatWrapping;
@@ -164,338 +171,522 @@ export function createStarCruiser(envMap: THREE.Texture): StarCruiserRig {
   hullMaps.emissiveMap.wrapS = THREE.RepeatWrapping;
   hullMaps.emissiveMap.wrapT = THREE.RepeatWrapping;
 
+  const normalMap = extractNormalMap(hullMaps);
+  if (normalMap) {
+    normalMap.wrapS = THREE.RepeatWrapping;
+    normalMap.wrapT = THREE.RepeatWrapping;
+  }
+
+  const normalOrBump = normalMap
+    ? { normalMap, normalScale: new THREE.Vector2(0.92, 0.92) }
+    : { bumpMap: hullMaps.bumpMap, bumpScale: 0.52 };
+
+  const darkNormalOrBump = normalMap
+    ? { normalMap, normalScale: new THREE.Vector2(0.7, 0.7) }
+    : { bumpMap: hullMaps.bumpMap, bumpScale: 0.38 };
+
   const armorMat = new THREE.MeshStandardMaterial({
-    color: 0xd6dfe8,
+    color: 0xd0d4d8,
     map: hullMaps.map,
-    bumpMap: hullMaps.bumpMap,
-    bumpScale: 0.48,
-    emissive: new THREE.Color(0xffffff),
+    ...normalOrBump,
+    emissive: new THREE.Color(0xfff5e4),
     emissiveMap: hullMaps.emissiveMap,
-    emissiveIntensity: 1.35,
-    roughness: 0.5,
-    metalness: 0.58,
-    envMap,
-    envMapIntensity: 0.9,
-  });
-
-  const darkArmorMat = new THREE.MeshStandardMaterial({
-    color: 0x26303d,
-    bumpMap: hullMaps.bumpMap,
-    bumpScale: 0.35,
-    roughness: 0.62,
-    metalness: 0.72,
-    envMap,
-    envMapIntensity: 0.75,
-  });
-
-  const lightTrimMat = new THREE.MeshStandardMaterial({
-    color: 0xc2d0de,
-    roughness: 0.42,
-    metalness: 0.52,
-    envMap,
-    envMapIntensity: 1.0,
-  });
-
-  const navalStripeMat = new THREE.MeshStandardMaterial({
-    color: 0x2a5a8f,
-    roughness: 0.48,
-    metalness: 0.42,
+    emissiveIntensity: 0.74,
+    roughness: 0.58,
+    metalness: 0.48,
     envMap,
     envMapIntensity: 0.85,
   });
 
-  const bridgeGlowMat = new THREE.MeshBasicMaterial({
-    color: 0x62f2ff,
+  const midHullMat = new THREE.MeshStandardMaterial({
+    color: 0x8a929b,
+    map: hullMaps.map,
+    ...normalOrBump,
+    roughness: 0.62,
+    metalness: 0.56,
+    envMap,
+    envMapIntensity: 0.82,
+  });
+
+  const darkArmorMat = new THREE.MeshStandardMaterial({
+    color: 0x22272f,
+    ...darkNormalOrBump,
+    roughness: 0.66,
+    metalness: 0.72,
+    envMap,
+    envMapIntensity: 0.72,
+  });
+
+  const cowlMetalMat = new THREE.MeshStandardMaterial({
+    color: 0x171b22,
+    roughness: 0.46,
+    metalness: 0.84,
+    envMap,
+    envMapIntensity: 0.85,
+  });
+
+  const lightTrimMat = new THREE.MeshStandardMaterial({
+    color: 0xb6bec6,
+    ...darkNormalOrBump,
+    roughness: 0.5,
+    metalness: 0.54,
+    envMap,
+    envMapIntensity: 0.92,
+  });
+
+  const navalStripeMat = new THREE.MeshStandardMaterial({
+    color: 0x384b5e,
+    roughness: 0.54,
+    metalness: 0.44,
+    envMap,
+    envMapIntensity: 0.78,
+  });
+
+  // Restrained, scale-accurate illuminated bridge & bay slits (never over-bloomed)
+  const bridgeSlitMat = new THREE.MeshBasicMaterial({
+    color: 0x9ce2f2,
+  });
+
+  const trenchSlitMat = new THREE.MeshBasicMaterial({
+    color: 0xdccaa8,
   });
 
   const hangarAmberMat = new THREE.MeshBasicMaterial({
-    color: 0xffb347,
+    color: 0xd99b4e,
   });
 
   const hangarFieldMat = new THREE.MeshBasicMaterial({
-    color: 0x3ad8ff,
+    color: 0x3ea8d8,
     transparent: true,
-    opacity: 0.34,
+    opacity: 0.22,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
     side: THREE.DoubleSide,
   });
 
-  const engineCoreMat = new THREE.MeshBasicMaterial({
-    color: 0xe2fbff,
+  // Focused two-zone ion drive materials (deep electric cyan outer + tight pale focal core)
+  const engineOuterCoreMat = new THREE.MeshBasicMaterial({
+    color: 0x4fc0f5,
+  });
+  const engineInnerCoreMat = new THREE.MeshBasicMaterial({
+    color: 0xcff5ff,
   });
 
   const plumeMat = createIonPlumeMaterial();
 
-  // --- 1. Terraced Armored Wedge Dreadnought Hull (~320 units long, z = -160 .. +160) ---
-  // Main lower-mid wedge spine
+  const addOpaque = (mesh: THREE.Mesh, parent: THREE.Object3D = group): THREE.Mesh => {
+    mesh.receiveShadow = true;
+    parent.add(mesh);
+    return mesh;
+  };
+
+  // --- 1. Sleeker Multi-Tiered Armored Dreadnought Hull (~330 units long, z = -168 .. +162) ---
+  // Main lower-mid armored hull wedge
   const mainHullGeo = createTaperedWedgeGeometry({
     zFront: -158,
-    zBack: 146,
-    frontTopHalfW: 11,
-    frontBotHalfW: 8,
-    backTopHalfW: 44,
-    backBotHalfW: 36,
-    frontTopY: 5,
-    frontBotY: -5,
-    backTopY: 16,
-    backBotY: -18,
-    uvScale: 1 / 48,
+    zBack: 148,
+    frontTopHalfW: 10.5,
+    frontBotHalfW: 7.5,
+    backTopHalfW: 41,
+    backBotHalfW: 34,
+    frontTopY: 4.5,
+    frontBotY: -4.8,
+    backTopY: 13.5,
+    backBotY: -15.5,
+    uvScale: 1 / 46,
   });
-  const mainHull = new THREE.Mesh(mainHullGeo, armorMat);
-  group.add(mainHull);
+  addOpaque(new THREE.Mesh(mainHullGeo, armorMat));
+
+  // Beveled armored flank cheek skirts giving the hull layered horizontal battleship mass
+  const flankSkirtGeo = createTaperedWedgeGeometry({
+    zFront: -120,
+    zBack: 140,
+    frontTopHalfW: 14,
+    frontBotHalfW: 12.5,
+    backTopHalfW: 45,
+    backBotHalfW: 41.5,
+    frontTopY: 2.2,
+    frontBotY: -3.2,
+    backTopY: 7.5,
+    backBotY: -9.5,
+    uvScale: 1 / 42,
+  });
+  addOpaque(new THREE.Mesh(flankSkirtGeo, midHullMat));
 
   // Sculpted ventral armored keel
   const keelGeo = createTaperedWedgeGeometry({
-    zFront: -124,
-    zBack: 132,
-    frontTopHalfW: 8,
-    frontBotHalfW: 3.5,
-    backTopHalfW: 26,
-    backBotHalfW: 11,
-    frontTopY: -4,
-    frontBotY: -11,
-    backTopY: -16,
-    backBotY: -27,
-    uvScale: 1 / 44,
-  });
-  const keelMesh = new THREE.Mesh(keelGeo, darkArmorMat);
-  group.add(keelMesh);
-
-  // Upper terraced armored carapace deck (steps inward like classic orbital dreadnoughts)
-  const terrace1Geo = createTaperedWedgeGeometry({
-    zFront: -132,
-    zBack: 138,
+    zFront: -126,
+    zBack: 136,
     frontTopHalfW: 7.5,
-    frontBotHalfW: 9.5,
-    backTopHalfW: 32,
-    backBotHalfW: 37,
-    frontTopY: 11,
-    frontBotY: 5,
-    backTopY: 23,
-    backBotY: 15,
-    uvScale: 1 / 44,
+    frontBotHalfW: 3.2,
+    backTopHalfW: 24,
+    backBotHalfW: 10,
+    frontTopY: -4.2,
+    frontBotY: -9.8,
+    backTopY: -14.5,
+    backBotY: -24.5,
+    uvScale: 1 / 42,
   });
-  const terrace1 = new THREE.Mesh(terrace1Geo, armorMat);
-  group.add(terrace1);
+  addOpaque(new THREE.Mesh(keelGeo, darkArmorMat));
 
-  // Second dorsal armored deck terrace leading to citadel
+  // Upper terraced armored carapace deck (tier 1)
+  const terrace1Geo = createTaperedWedgeGeometry({
+    zFront: -136,
+    zBack: 142,
+    frontTopHalfW: 7.2,
+    frontBotHalfW: 9.2,
+    backTopHalfW: 30,
+    backBotHalfW: 35,
+    frontTopY: 9.5,
+    frontBotY: 4.2,
+    backTopY: 19.5,
+    backBotY: 13.0,
+    uvScale: 1 / 42,
+  });
+  addOpaque(new THREE.Mesh(terrace1Geo, armorMat));
+
+  // Second dorsal armored deck terrace leading to aft bridge citadel (tier 2)
   const terrace2Geo = createTaperedWedgeGeometry({
-    zFront: -78,
-    zBack: 128,
-    frontTopHalfW: 6,
-    frontBotHalfW: 8.5,
-    backTopHalfW: 21,
-    backBotHalfW: 25,
-    frontTopY: 17,
-    frontBotY: 11,
-    backTopY: 29,
-    backBotY: 22,
-    uvScale: 1 / 40,
+    zFront: -86,
+    zBack: 132,
+    frontTopHalfW: 5.8,
+    frontBotHalfW: 8.2,
+    backTopHalfW: 19.5,
+    backBotHalfW: 24,
+    frontTopY: 14.5,
+    frontBotY: 9.2,
+    backTopY: 24.5,
+    backBotY: 18.8,
+    uvScale: 1 / 38,
   });
-  const terrace2 = new THREE.Mesh(terrace2Geo, armorMat);
-  group.add(terrace2);
+  addOpaque(new THREE.Mesh(terrace2Geo, armorMat));
 
-  // Twin reinforced armored prow prongs & forward sensor trench
-  const prongGeo = createTaperedWedgeGeometry({
-    zFront: -166,
+  // Multi-stepped overlapping bow armor plates stepping down toward the split prow
+  const bowPlate1Geo = createTaperedWedgeGeometry({
+    zFront: -156,
     zBack: -96,
-    frontTopHalfW: 2.6,
-    frontBotHalfW: 2.0,
-    backTopHalfW: 6.2,
-    backBotHalfW: 5.0,
-    frontTopY: 4.5,
-    frontBotY: -3.2,
-    backTopY: 9.5,
-    backBotY: -5.5,
-    uvScale: 1 / 36,
+    frontTopHalfW: 5.4,
+    frontBotHalfW: 6.4,
+    backTopHalfW: 12.8,
+    backBotHalfW: 14.5,
+    frontTopY: 6.4,
+    frontBotY: 4.0,
+    backTopY: 12.0,
+    backBotY: 8.2,
+    uvScale: 1 / 34,
+  });
+  addOpaque(new THREE.Mesh(bowPlate1Geo, lightTrimMat));
+
+  const bowPlate2Geo = createTaperedWedgeGeometry({
+    zFront: -144,
+    zBack: -56,
+    frontTopHalfW: 3.8,
+    frontBotHalfW: 4.8,
+    backTopHalfW: 9.8,
+    backBotHalfW: 11.4,
+    frontTopY: 8.2,
+    frontBotY: 6.0,
+    backTopY: 15.8,
+    backBotY: 11.8,
+    uvScale: 1 / 32,
+  });
+  addOpaque(new THREE.Mesh(bowPlate2Geo, midHullMat));
+
+  // Twin reinforced armored prow mandibles flanking a deep dark recessed forward trench
+  const prongGeo = createTaperedWedgeGeometry({
+    zFront: -168,
+    zBack: -96,
+    frontTopHalfW: 2.3,
+    frontBotHalfW: 1.8,
+    backTopHalfW: 5.8,
+    backBotHalfW: 4.8,
+    frontTopY: 4.2,
+    frontBotY: -2.8,
+    backTopY: 8.4,
+    backBotY: -5.2,
+    uvScale: 1 / 32,
   });
   for (const side of [-1, 1]) {
     const prong = new THREE.Mesh(prongGeo, lightTrimMat);
-    prong.position.set(side * 6.8, 0.5, 0);
-    group.add(prong);
+    prong.position.set(side * 6.4, 0.4, 0);
+    addOpaque(prong);
   }
 
-  // Forward prow glowing sensor core nestled between prongs
-  const prowCore = new THREE.Mesh(new THREE.BoxGeometry(5.5, 2.4, 18), bridgeGlowMat);
-  prowCore.position.set(0, 1.0, -150);
-  group.add(prowCore);
+  // Deep dark recessed forward railgun / sensor slot between prow mandibles
+  const prowTrench = new THREE.Mesh(new THREE.BoxGeometry(7.2, 4.2, 26), darkArmorMat);
+  prowTrench.position.set(0, 0.5, -148);
+  addOpaque(prowTrench);
 
-  // Naval blue fleet livery dorsal stripes
-  const stripeGeo = new THREE.BoxGeometry(3.2, 0.6, 170);
+  const prowSlit = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.7, 14), bridgeSlitMat);
+  prowSlit.position.set(0, 0.8, -155);
+  group.add(prowSlit);
+
+  // Subtle muted naval slate tactical stripes on upper deck
+  const stripeGeo = new THREE.BoxGeometry(2.8, 0.45, 168);
   for (const side of [-1, 1]) {
     const stripe = new THREE.Mesh(stripeGeo, navalStripeMat);
-    stripe.position.set(side * 12.5, 19.6, 18);
-    stripe.rotation.y = side * -0.095;
-    stripe.rotation.x = -0.044;
-    group.add(stripe);
+    stripe.position.set(side * 12.2, 16.4, 16);
+    stripe.rotation.y = side * -0.092;
+    stripe.rotation.x = -0.036;
+    addOpaque(stripe);
   }
 
-  // --- 2. Broadside Armored Trenches & Structural Ribs ---
-  const ribGeo = new THREE.BoxGeometry(5.8, 12.5, 4.2);
-  const trenchBarGeo = new THREE.BoxGeometry(2.2, 5.2, 224);
-  const trenchLightGeo = new THREE.BoxGeometry(0.8, 1.3, 212);
+  // --- 2. Deep Recessed Broadside Mechanical Trenches (Dark Gunmetal Rib Cages) ---
+  const trenchRecessGeo = new THREE.BoxGeometry(4.4, 6.2, 236);
+  const ribGeo = new THREE.BoxGeometry(5.2, 10.2, 3.0);
+  const crossTrussGeo = new THREE.BoxGeometry(3.4, 1.4, 228);
+  const conduitGeo = new THREE.CylinderGeometry(0.55, 0.55, 224, 6);
+  conduitGeo.rotateX(Math.PI * 0.5);
+  const microSlitGeo = new THREE.BoxGeometry(0.45, 0.65, 9.5);
 
   for (const side of [-1, 1]) {
     const flankGroup = new THREE.Group();
-    // Align along the tapered hull edge from z = -125 (x ~ 13) to z = +125 (x ~ 41)
-    flankGroup.position.set(side * 26.5, 0.5, 2);
-    flankGroup.rotation.y = side * -0.112;
+    // Hug the tapered flank edge cleanly from forward bow to aft stern
+    flankGroup.position.set(side * 26.8, -0.4, 6);
+    flankGroup.rotation.y = side * -0.118;
 
-    const trenchBar = new THREE.Mesh(trenchBarGeo, darkArmorMat);
-    flankGroup.add(trenchBar);
+    const trenchRecess = new THREE.Mesh(trenchRecessGeo, darkArmorMat);
+    addOpaque(trenchRecess, flankGroup);
 
-    const trenchLight = new THREE.Mesh(trenchLightGeo, bridgeGlowMat);
-    trenchLight.position.set(side * 1.15, 0.2, 0);
-    flankGroup.add(trenchLight);
+    // Upper and lower armored trench lip rails
+    for (const ry of [-3.3, 3.3]) {
+      const lipRail = new THREE.Mesh(crossTrussGeo, lightTrimMat);
+      lipRail.position.set(side * 1.4, ry, 0);
+      addOpaque(lipRail, flankGroup);
+    }
 
-    // 11 chunky armored broadside ribs spanning the trench
-    for (let r = 0; r < 11; r++) {
-      const rib = new THREE.Mesh(ribGeo, lightTrimMat);
-      rib.position.set(side * 0.6, 0.4, -100 + r * 20);
-      flankGroup.add(rib);
+    // Twin longitudinal mechanical conduit pipes tucked inside the dark trench
+    for (const cy of [-1.2, 1.2]) {
+      const conduit = new THREE.Mesh(conduitGeo, cowlMetalMat);
+      conduit.position.set(side * 1.75, cy, 0);
+      addOpaque(conduit, flankGroup);
+    }
+
+    // 16 vertical armored gunmetal rib-cage bulkheads spanning the broadside trench
+    for (let r = 0; r < 16; r++) {
+      const zPos = -112 + r * 15;
+      const rib = new THREE.Mesh(ribGeo, r % 2 === 0 ? darkArmorMat : midHullMat);
+      rib.position.set(side * 1.1, 0, zPos);
+      addOpaque(rib, flankGroup);
+
+      // Occasional crisp subtle maintenance viewport slits recessed deep inside bays
+      if (r % 3 === 1) {
+        const slit = new THREE.Mesh(microSlitGeo, trenchSlitMat);
+        slit.position.set(side * 2.25, 0.1, zPos + 7.5);
+        flankGroup.add(slit);
+      }
     }
 
     group.add(flankGroup);
   }
 
-  // --- 3. Glowing Side & Ventral Fighter Hangar Bays ---
-  const bayRecessGeo = new THREE.BoxGeometry(8.5, 9.5, 48);
-  const bayCeilingStripGeo = new THREE.BoxGeometry(4.5, 1.2, 42);
-  const bayFieldGeo = new THREE.PlaneGeometry(44, 7.6);
-  const bayGuideGeo = new THREE.BoxGeometry(1.4, 0.8, 44);
+  // --- 3. Layered Dorsal Deck Greebles, Reactor Spines & Sensor Domes ---
+  // Longitudinal dorsal reactor cooling spine running forward of the citadel
+  const spineCore = new THREE.Mesh(new THREE.BoxGeometry(6.8, 3.2, 118), darkArmorMat);
+  spineCore.position.set(0, 20.5, -18);
+  spineCore.rotation.x = -0.042;
+  addOpaque(spineCore);
+
+  const finGeo = new THREE.BoxGeometry(9.6, 2.2, 3.6);
+  for (let f = 0; f < 10; f++) {
+    const fz = -72 + f * 12;
+    const fy = 16.4 + ((fz + 72) / 108) * 6.8;
+    const fin = new THREE.Mesh(finGeo, f % 2 === 0 ? lightTrimMat : midHullMat);
+    fin.position.set(0, fy, fz);
+    addOpaque(fin);
+  }
+
+  // Asymmetric armored equipment blisters & dorsal shield generator domes
+  const greebleSpecs: Array<{ pos: [number, number, number]; size: [number, number, number]; dark?: boolean }> = [
+    { pos: [-11.5, 16.6, -24], size: [5.5, 2.6, 18], dark: true },
+    { pos: [11.5, 16.6, -18], size: [5.5, 2.6, 22], dark: false },
+    { pos: [-16.5, 19.4, 34], size: [6.8, 3.4, 24], dark: false },
+    { pos: [16.5, 19.4, 34], size: [6.8, 3.4, 24], dark: true },
+    { pos: [-9.2, 23.6, 52], size: [5.2, 3.2, 16], dark: true },
+    { pos: [9.2, 23.6, 52], size: [5.2, 3.2, 16], dark: false },
+  ];
+  for (let i = 0; i < greebleSpecs.length; i++) {
+    const g = greebleSpecs[i];
+    const block = new THREE.Mesh(
+      new THREE.BoxGeometry(g.size[0], g.size[1], g.size[2]),
+      g.dark ? darkArmorMat : lightTrimMat
+    );
+    block.position.set(g.pos[0], g.pos[1], g.pos[2]);
+    addOpaque(block);
+  }
+
+  // Twin armored geodesic sensor / deflector domes flanking the upper superstructure
+  const sensorDomeGeo = new THREE.IcosahedronGeometry(3.4, 1);
+  const sensorPedestalGeo = new THREE.CylinderGeometry(2.0, 2.8, 3.2, 8);
+  for (const side of [-1, 1]) {
+    const ped = new THREE.Mesh(sensorPedestalGeo, darkArmorMat);
+    ped.position.set(side * 12.2, 24.5, 68);
+    addOpaque(ped);
+
+    const dome = new THREE.Mesh(sensorDomeGeo, lightTrimMat);
+    dome.position.set(side * 12.2, 27.6, 68);
+    addOpaque(dome);
+  }
+
+  // --- 4. Recessed Side & Ventral Fighter Hangar Bays ---
+  const bayRecessGeo = new THREE.BoxGeometry(8.2, 8.0, 44);
+  const bayCeilingStripGeo = new THREE.BoxGeometry(3.2, 0.85, 38);
+  const bayFieldGeo = new THREE.PlaneGeometry(40, 6.4);
+  const bayGuideGeo = new THREE.BoxGeometry(0.9, 0.55, 40);
 
   for (const side of [-1, 1]) {
     const bayGroup = new THREE.Group();
-    bayGroup.position.set(side * 33.5, -5.2, 46);
-    bayGroup.rotation.y = side * -0.11;
+    bayGroup.position.set(side * 33.8, -5.0, 46);
+    bayGroup.rotation.y = side * -0.112;
 
-    const recess = new THREE.Mesh(bayRecessGeo, darkArmorMat);
-    bayGroup.add(recess);
+    addOpaque(new THREE.Mesh(bayRecessGeo, darkArmorMat), bayGroup);
 
-    // Warm amber interior launch-deck glow
     const amberStrip = new THREE.Mesh(bayCeilingStripGeo, hangarAmberMat);
-    amberStrip.position.set(side * 1.8, 2.8, 0);
+    amberStrip.position.set(side * 1.6, 2.5, 0);
     bayGroup.add(amberStrip);
 
-    // Cyan approach guide rail along lower deck
-    const cyanGuide = new THREE.Mesh(bayGuideGeo, bridgeGlowMat);
-    cyanGuide.position.set(side * 4.1, -3.6, 0);
-    bayGroup.add(cyanGuide);
+    const guide = new THREE.Mesh(bayGuideGeo, bridgeSlitMat);
+    guide.position.set(side * 3.9, -3.1, 0);
+    bayGroup.add(guide);
 
-    // Magnetic containment field plane
     const field = new THREE.Mesh(bayFieldGeo, hangarFieldMat);
-    field.position.set(side * 4.35, 0, 0);
+    field.position.set(side * 4.15, 0, 0);
     field.rotation.y = Math.PI * 0.5;
     bayGroup.add(field);
 
     group.add(bayGroup);
   }
 
-  // Ventral fighter launch bay recess
-  const ventralBay = new THREE.Mesh(new THREE.BoxGeometry(18, 4.5, 42), darkArmorMat);
-  ventralBay.position.set(0, -21.5, 20);
-  group.add(ventralBay);
+  const ventralBay = new THREE.Mesh(new THREE.BoxGeometry(16, 4.2, 40), darkArmorMat);
+  ventralBay.position.set(0, -19.5, 22);
+  addOpaque(ventralBay);
 
-  const ventralAmber = new THREE.Mesh(new THREE.BoxGeometry(14, 1.0, 36), hangarAmberMat);
-  ventralAmber.position.set(0, -23.6, 20);
+  const ventralAmber = new THREE.Mesh(new THREE.BoxGeometry(12, 0.8, 34), hangarAmberMat);
+  ventralAmber.position.set(0, -21.4, 22);
   group.add(ventralAmber);
 
-  // --- 4. Sculpted Dorsal Bridge Superstructure Citadel & Comm Mast ---
+  // --- 5. Compact Stepped Aft Armored Bridge Citadel & Narrow Recessed Viewports ---
   const citadelGroup = new THREE.Group();
-  citadelGroup.position.set(0, 26, 86);
+  citadelGroup.position.set(0, 22, 92);
 
-  // Lower citadel block
+  // Lower citadel armored base
   const citadelBaseGeo = createTaperedWedgeGeometry({
     zFront: -34,
-    zBack: 30,
-    frontTopHalfW: 11,
-    frontBotHalfW: 15,
-    backTopHalfW: 15,
-    backBotHalfW: 19,
-    frontTopY: 13,
+    zBack: 28,
+    frontTopHalfW: 10.5,
+    frontBotHalfW: 14.5,
+    backTopHalfW: 14.5,
+    backBotHalfW: 18.5,
+    frontTopY: 11,
     frontBotY: 0,
-    backTopY: 14,
+    backTopY: 12,
     backBotY: 0,
-    uvScale: 1 / 34,
+    uvScale: 1 / 32,
   });
-  citadelGroup.add(new THREE.Mesh(citadelBaseGeo, armorMat));
+  addOpaque(new THREE.Mesh(citadelBaseGeo, armorMat), citadelGroup);
 
-  // Armored bridge neck riser + angled buttress fins
-  const neckGeo = createTaperedWedgeGeometry({
-    zFront: -14,
-    zBack: 14,
-    frontTopHalfW: 5.5,
-    frontBotHalfW: 8.0,
-    backTopHalfW: 7.5,
-    backBotHalfW: 10.5,
-    frontTopY: 28,
-    frontBotY: 12,
-    backTopY: 28,
-    backBotY: 13,
-    uvScale: 1 / 30,
-  });
-  citadelGroup.add(new THREE.Mesh(neckGeo, darkArmorMat));
-
-  // Winged command bridge head
-  const bridgeHeadGeo = createTaperedWedgeGeometry({
-    zFront: -11,
-    zBack: 12,
-    frontTopHalfW: 17,
-    frontBotHalfW: 19,
-    backTopHalfW: 15,
-    backBotHalfW: 17,
-    frontTopY: 36,
-    frontBotY: 27,
-    backTopY: 37,
-    backBotY: 27,
+  // Mid stepped superstructure deck
+  const citadelMidGeo = createTaperedWedgeGeometry({
+    zFront: -22,
+    zBack: 18,
+    frontTopHalfW: 7.5,
+    frontBotHalfW: 9.8,
+    backTopHalfW: 10.2,
+    backBotHalfW: 13.0,
+    frontTopY: 19,
+    frontBotY: 10.5,
+    backTopY: 19.5,
+    backBotY: 11.5,
     uvScale: 1 / 28,
   });
-  citadelGroup.add(new THREE.Mesh(bridgeHeadGeo, lightTrimMat));
+  addOpaque(new THREE.Mesh(citadelMidGeo, midHullMat), citadelGroup);
 
-  // Wrap-around glowing cyan command bridge windows
-  const frontBridgeWindow = new THREE.Mesh(new THREE.BoxGeometry(31, 2.3, 1.4), bridgeGlowMat);
-  frontBridgeWindow.position.set(0, 31.5, -10.8);
-  citadelGroup.add(frontBridgeWindow);
+  // Armored bridge neck riser
+  const neckGeo = createTaperedWedgeGeometry({
+    zFront: -12,
+    zBack: 11,
+    frontTopHalfW: 4.8,
+    frontBotHalfW: 6.8,
+    backTopHalfW: 6.4,
+    backBotHalfW: 8.8,
+    frontTopY: 27,
+    frontBotY: 18.5,
+    backTopY: 27,
+    backBotY: 19,
+    uvScale: 1 / 26,
+  });
+  addOpaque(new THREE.Mesh(neckGeo, darkArmorMat), citadelGroup);
 
-  const sideBridgeWindow = new THREE.Mesh(new THREE.BoxGeometry(36.8, 1.6, 12), bridgeGlowMat);
-  sideBridgeWindow.position.set(0, 31.5, -2.5);
-  citadelGroup.add(sideBridgeWindow);
+  // Wide low-slung armored command bridge head with recessed visor overhang
+  const bridgeHeadGeo = createTaperedWedgeGeometry({
+    zFront: -10.5,
+    zBack: 10.5,
+    frontTopHalfW: 15.5,
+    frontBotHalfW: 16.8,
+    backTopHalfW: 14.0,
+    backBotHalfW: 15.5,
+    frontTopY: 33.5,
+    frontBotY: 26.5,
+    backTopY: 34.2,
+    backBotY: 26.5,
+    uvScale: 1 / 26,
+  });
+  addOpaque(new THREE.Mesh(bridgeHeadGeo, lightTrimMat), citadelGroup);
 
-  // Twin angled sensor / comms masts + rotating tactical radar array
-  const mastGeo = new THREE.CylinderGeometry(0.45, 1.15, 22, 6);
+  // Overhanging armored bridge visor brow casting deep shadow over the command slits
+  const bridgeBrow = new THREE.Mesh(new THREE.BoxGeometry(33.5, 1.35, 4.2), darkArmorMat);
+  bridgeBrow.position.set(0, 31.8, -10.4);
+  addOpaque(bridgeBrow, citadelGroup);
+
+  // Crisp narrow recessed command viewport slits with dark vertical armor mullions
+  const frontBridgeSlit = new THREE.Mesh(new THREE.BoxGeometry(27.5, 0.85, 0.8), bridgeSlitMat);
+  frontBridgeSlit.position.set(0, 30.3, -10.45);
+  citadelGroup.add(frontBridgeSlit);
+
+  const sideBridgeSlit = new THREE.Mesh(new THREE.BoxGeometry(32.6, 0.72, 8.5), bridgeSlitMat);
+  sideBridgeSlit.position.set(0, 30.3, -3.5);
+  citadelGroup.add(sideBridgeSlit);
+
+  const mullionGeo = new THREE.BoxGeometry(0.95, 1.35, 1.4);
+  for (const mx of [-10.5, -5.2, 0, 5.2, 10.5]) {
+    const mullion = new THREE.Mesh(mullionGeo, darkArmorMat);
+    mullion.position.set(mx, 30.3, -10.5);
+    addOpaque(mullion, citadelGroup);
+  }
+
+  // Twin slender angled comms spires + rotating tactical radar array
+  const mastGeo = new THREE.CylinderGeometry(0.32, 0.92, 19, 6);
   for (const side of [-1, 1]) {
     const mast = new THREE.Mesh(mastGeo, darkArmorMat);
-    mast.position.set(side * 6.5, 46, 2);
-    mast.rotation.z = side * -0.14;
-    mast.rotation.x = 0.08;
-    citadelGroup.add(mast);
+    mast.position.set(side * 5.8, 42.5, 1.5);
+    mast.rotation.z = side * -0.12;
+    mast.rotation.x = 0.07;
+    addOpaque(mast, citadelGroup);
   }
 
   const radarPivot = new THREE.Group();
-  radarPivot.position.set(0, 41.5, -2);
-  const radarBar = new THREE.Mesh(new THREE.BoxGeometry(15, 1.4, 2.2), lightTrimMat);
-  radarPivot.add(radarBar);
-  const radarCore = new THREE.Mesh(new THREE.CylinderGeometry(1.8, 2.2, 4.2, 8), darkArmorMat);
-  radarCore.position.y = -2.0;
-  radarPivot.add(radarCore);
+  radarPivot.position.set(0, 38.2, -1.5);
+  addOpaque(new THREE.Mesh(new THREE.BoxGeometry(13.5, 1.1, 1.8), lightTrimMat), radarPivot);
+  const radarCore = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 1.9, 3.8, 8), darkArmorMat);
+  radarCore.position.y = -1.8;
+  addOpaque(radarCore, radarPivot);
   citadelGroup.add(radarPivot);
 
   group.add(citadelGroup);
 
-  // --- 5. Six Dorsal & Flank Defensive Turret Blisters ---
+  // --- 6. Six Dorsal & Flank Defensive Turret Blisters (API preserved for CombatSystem) ---
   const turretAnchors: THREE.Object3D[] = [];
   const turretLocalCoords: Array<[number, number, number]> = [
-    [-10.5, 13.5, -96], // Forward port dorsal
-    [10.5, 13.5, -96],  // Forward starboard dorsal
-    [-21.5, 18.8, -14], // Mid-port broadside dorsal
-    [21.5, 18.8, -14],  // Mid-starboard broadside dorsal
-    [-26.0, 23.2, 64],  // Aft port citadel flank
-    [26.0, 23.2, 64],   // Aft starboard citadel flank
+    [-10.2, 11.4, -96], // Forward port dorsal
+    [10.2, 11.4, -96],  // Forward starboard dorsal
+    [-20.8, 16.0, -14], // Mid-port broadside dorsal
+    [20.8, 16.0, -14],  // Mid-starboard broadside dorsal
+    [-25.0, 20.0, 62],  // Aft port citadel flank
+    [25.0, 20.0, 62],   // Aft starboard citadel flank
   ];
 
-  const turretDomeGeo = new THREE.CylinderGeometry(2.6, 3.8, 2.8, 8);
-  const turretBarrelGeo = new THREE.CylinderGeometry(0.32, 0.42, 6.2, 6);
+  const turretDomeGeo = new THREE.CylinderGeometry(2.4, 3.6, 2.5, 8);
+  const turretBarrelGeo = new THREE.CylinderGeometry(0.28, 0.38, 6.2, 6);
   turretBarrelGeo.rotateX(Math.PI * 0.5);
 
   for (let i = 0; i < turretLocalCoords.length; i++) {
@@ -503,91 +694,125 @@ export function createStarCruiser(envMap: THREE.Texture): StarCruiserRig {
     const turret = new THREE.Group();
     turret.position.set(tx, ty, tz);
 
-    const dome = new THREE.Mesh(turretDomeGeo, darkArmorMat);
-    turret.add(dome);
+    addOpaque(new THREE.Mesh(turretDomeGeo, darkArmorMat), turret);
 
-    for (const bSide of [-0.95, 0.95]) {
+    for (const bSide of [-0.88, 0.88]) {
       const barrel = new THREE.Mesh(turretBarrelGeo, lightTrimMat);
-      barrel.position.set(bSide, 0.6, -3.4);
-      turret.add(barrel);
+      barrel.position.set(bSide, 0.55, -3.4);
+      addOpaque(barrel, turret);
     }
 
     const muzzleAnchor = new THREE.Object3D();
-    muzzleAnchor.position.set(0, 1.4, -4.5);
+    muzzleAnchor.position.set(0, 1.3, -4.5);
     turret.add(muzzleAnchor);
     turretAnchors.push(muzzleAnchor);
 
     group.add(turret);
   }
 
-  // --- 6. Massive Rear Ion Engine Bank (6 Huge Recessed Cyan-White Ion Drives) ---
-  const sternHousing = new THREE.Mesh(new THREE.BoxGeometry(68, 28, 18), darkArmorMat);
-  sternHousing.position.set(0, -1, 145);
-  group.add(sternHousing);
+  // --- 7. Sculpted Armored Stern Engine Manifold (Dark Recessed Cowls + Focused Electric-Cyan Ion Cores) ---
+  const sternCoreBlock = new THREE.Mesh(new THREE.BoxGeometry(64, 24, 18), darkArmorMat);
+  sternCoreBlock.position.set(0, -1.2, 147);
+  addOpaque(sternCoreBlock);
+
+  // Upper & lower armored stern overhang plates framing the recessed engine bank cleanly
+  const sternOverhangTop = new THREE.Mesh(new THREE.BoxGeometry(68, 3.4, 15), midHullMat);
+  sternOverhangTop.position.set(0, 12.2, 151);
+  addOpaque(sternOverhangTop);
+
+  const sternOverhangBot = new THREE.Mesh(new THREE.BoxGeometry(60, 3.0, 14), midHullMat);
+  sternOverhangBot.position.set(0, -14.2, 150);
+  addOpaque(sternOverhangBot);
 
   const engineSpecs: Array<{ x: number; y: number; r: number; plumeLen: number }> = [
-    { x: -20, y: 5.5, r: 7.4, plumeLen: 64 },
-    { x: 0, y: 6.2, r: 8.6, plumeLen: 74 },
-    { x: 20, y: 5.5, r: 7.4, plumeLen: 64 },
-    { x: -18, y: -8.5, r: 6.6, plumeLen: 54 },
-    { x: 0, y: -9.0, r: 7.6, plumeLen: 62 },
-    { x: 18, y: -8.5, r: 6.6, plumeLen: 54 },
+    { x: -19.5, y: 4.6, r: 6.2, plumeLen: 34 },
+    { x: 0, y: 5.2, r: 7.2, plumeLen: 40 },
+    { x: 19.5, y: 4.6, r: 6.2, plumeLen: 34 },
+    { x: -17.5, y: -7.2, r: 5.5, plumeLen: 28 },
+    { x: 0, y: -7.6, r: 6.4, plumeLen: 34 },
+    { x: 17.5, y: -7.2, r: 5.5, plumeLen: 28 },
   ];
 
   const engineGlowTex = createGlowSpriteTexture(
-    'rgba(245, 254, 255, 1.0)',
-    'rgba(95, 220, 255, 0.85)',
-    'rgba(20, 115, 255, 0.22)'
+    'rgba(210, 248, 255, 0.85)',
+    'rgba(78, 196, 255, 0.48)',
+    'rgba(18, 95, 220, 0.08)'
   );
   const engineFlareSprites: Array<{ sprite: THREE.Sprite; baseScale: number }> = [];
   const enginePlumes: Array<{ mesh: THREE.Mesh; baseLen: number }> = [];
+  const innerThroatMat = new THREE.MeshStandardMaterial({
+    color: 0x10141c,
+    roughness: 0.52,
+    metalness: 0.78,
+    side: THREE.BackSide,
+  });
 
   for (let i = 0; i < engineSpecs.length; i++) {
     const spec = engineSpecs[i];
-    const nozzleGeo = new THREE.CylinderGeometry(spec.r * 1.12, spec.r * 0.96, 12, 16, 1, true);
-    nozzleGeo.rotateX(Math.PI * 0.5);
-    const nozzle = new THREE.Mesh(nozzleGeo, darkArmorMat);
-    nozzle.position.set(spec.x, spec.y, 154);
-    group.add(nozzle);
 
-    // Recessed glowing ion core disc
-    const coreGeo = new THREE.CircleGeometry(spec.r * 0.88, 16);
-    const core = new THREE.Mesh(coreGeo, engineCoreMat);
-    core.position.set(spec.x, spec.y, 155.5);
-    group.add(core);
+    // Deep dark recessed outer armored engine cowl tapering smoothly aft to z = 160.5
+    const outerCowlGeo = new THREE.CylinderGeometry(spec.r * 1.0, spec.r * 1.18, 13.5, 18, 1, true);
+    outerCowlGeo.rotateX(Math.PI * 0.5);
+    const outerCowl = new THREE.Mesh(outerCowlGeo, cowlMetalMat);
+    outerCowl.position.set(spec.x, spec.y, 154.0);
+    addOpaque(outerCowl);
 
-    // Additive engine glow flare sprite
+    // Metallic beveled exhaust lip collar flush with aft edge of cowl
+    const lipGeo = new THREE.TorusGeometry(spec.r * 1.0, spec.r * 0.11, 8, 20);
+    const lip = new THREE.Mesh(lipGeo, darkArmorMat);
+    lip.position.set(spec.x, spec.y, 160.5);
+    addOpaque(lip);
+
+    // Inner shadowed nozzle throat wall (BackSide so looking inside the cowl sees dark machined steel)
+    const innerThroatGeo = new THREE.CylinderGeometry(spec.r * 0.90, spec.r * 1.02, 12.2, 16, 1, true);
+    innerThroatGeo.rotateX(Math.PI * 0.5);
+    const innerThroat = new THREE.Mesh(innerThroatGeo, innerThroatMat);
+    innerThroat.position.set(spec.x, spec.y, 154.3);
+    group.add(innerThroat);
+
+    // Deeply recessed electric-cyan outer ion diffuser + tight hot focal core inside cowl
+    const outerCoreGeo = new THREE.CircleGeometry(spec.r * 0.68, 18);
+    const outerCore = new THREE.Mesh(outerCoreGeo, engineOuterCoreMat);
+    outerCore.position.set(spec.x, spec.y, 152.2);
+    group.add(outerCore);
+
+    const innerCoreGeo = new THREE.CircleGeometry(spec.r * 0.32, 16);
+    const innerCore = new THREE.Mesh(innerCoreGeo, engineInnerCoreMat);
+    innerCore.position.set(spec.x, spec.y, 152.5);
+    group.add(innerCore);
+
+    // Tight, understated electric-cyan nozzle glow halo (eliminates over-bloomed white marshmallows!)
     const flareMat = new THREE.SpriteMaterial({
       map: engineGlowTex,
-      color: 0x8ce8ff,
+      color: 0x62cbff,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.34,
     });
     const flare = new THREE.Sprite(flareMat);
-    flare.position.set(spec.x, spec.y, 161);
-    const baseScale = spec.r * 4.6;
+    flare.position.set(spec.x, spec.y, 158.5);
+    const baseScale = spec.r * 1.85;
     flare.scale.set(baseScale, baseScale, 1);
     group.add(flare);
     engineFlareSprites.push({ sprite: flare, baseScale });
 
-    // Additive ion exhaust plume cone extending astern (+Z)
-    const plumeGeo = new THREE.CylinderGeometry(spec.r * 0.86, spec.r * 0.14, 1, 14, 1, true);
-    plumeGeo.translate(0, -0.5, 0); // top rim at y=0, tip at y=-1
-    plumeGeo.rotateX(-Math.PI * 0.5); // rim at z=0, tip extending along +Z
+    // Slender, focused directional Mach ion plume cone extending astern (+Z)
+    const plumeGeo = new THREE.CylinderGeometry(spec.r * 0.58, spec.r * 0.06, 1, 14, 1, true);
+    plumeGeo.translate(0, -0.5, 0);
+    plumeGeo.rotateX(-Math.PI * 0.5);
     const plume = new THREE.Mesh(plumeGeo, plumeMat);
-    plume.position.set(spec.x, spec.y, 155.8);
+    plume.position.set(spec.x, spec.y, 154.5);
     plume.scale.set(1, 1, spec.plumeLen);
     group.add(plume);
     enginePlumes.push({ mesh: plume, baseLen: spec.plumeLen });
   }
 
-  // --- 7. Blinking Navigation Strobes ---
+  // --- 8. Crisp Pinpoint Aviation Navigation Strobes ---
   const strobeTex = createGlowSpriteTexture(
-    'rgba(255, 255, 255, 1.0)',
-    'rgba(255, 255, 255, 0.75)',
-    'rgba(255, 255, 255, 0.12)'
+    'rgba(255, 255, 255, 0.95)',
+    'rgba(255, 255, 255, 0.55)',
+    'rgba(255, 255, 255, 0.06)'
   );
 
   interface StrobeEntry {
@@ -598,13 +823,13 @@ export function createStarCruiser(envMap: THREE.Texture): StarCruiserRig {
   }
 
   const strobeSpecs: Array<{ pos: [number, number, number]; color: number; phase: number; period: number; scale: number }> = [
-    { pos: [-43, 8, 134], color: 0xff2b3e, phase: 0.0, period: 1.8, scale: 14 }, // Port red
-    { pos: [43, 8, 134], color: 0x2cff88, phase: 0.0, period: 1.8, scale: 14 },  // Starboard green
-    { pos: [-16, 6, -158], color: 0xff2b3e, phase: 0.9, period: 1.8, scale: 11 }, // Prow port red
-    { pos: [16, 6, -158], color: 0x2cff88, phase: 0.9, period: 1.8, scale: 11 },  // Prow starboard green
-    { pos: [-7.5, 83, 89], color: 0xffffff, phase: 0.4, period: 2.2, scale: 13 }, // Port mast white
-    { pos: [7.5, 83, 89], color: 0xffffff, phase: 1.5, period: 2.2, scale: 13 },  // Starboard mast white
-    { pos: [0, 3, -167], color: 0xffbb38, phase: 0.2, period: 1.4, scale: 12 },   // Prow beacon amber
+    { pos: [-44, 6, 134], color: 0xff3b4a, phase: 0.0, period: 1.9, scale: 6.2 },  // Port red
+    { pos: [44, 6, 134], color: 0x36e68a, phase: 0.0, period: 1.9, scale: 6.2 },   // Starboard green
+    { pos: [-15, 5, -160], color: 0xff3b4a, phase: 0.95, period: 1.9, scale: 5.2 }, // Prow port red
+    { pos: [15, 5, -160], color: 0x36e68a, phase: 0.95, period: 1.9, scale: 5.2 }, // Prow starboard green
+    { pos: [-6.8, 74, 94], color: 0xeaf4ff, phase: 0.4, period: 2.3, scale: 5.8 }, // Port mast white
+    { pos: [6.8, 74, 94], color: 0xeaf4ff, phase: 1.55, period: 2.3, scale: 5.8 }, // Starboard mast white
+    { pos: [0, 2.5, -168], color: 0xffbc52, phase: 0.2, period: 1.5, scale: 5.5 }, // Prow beacon amber
   ];
 
   const strobes: StrobeEntry[] = [];
@@ -616,7 +841,7 @@ export function createStarCruiser(envMap: THREE.Texture): StarCruiserRig {
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       transparent: true,
-      opacity: 0.95,
+      opacity: 0.78,
     });
     const sprite = new THREE.Sprite(mat);
     sprite.position.set(s.pos[0], s.pos[1], s.pos[2]);
@@ -625,7 +850,7 @@ export function createStarCruiser(envMap: THREE.Texture): StarCruiserRig {
     strobes.push({ sprite, phase: s.phase, period: s.period, baseScale: s.scale });
   }
 
-  // --- 8. Hull Damage Flicker, Plasma Fire & Smoke Glow Nodes (active when hullRatio < 0.7) ---
+  // --- 9. Hull Damage Flicker, Plasma Fire & Smoke Glow Nodes (active when hullRatio < 0.7) ---
   const fireTex = createGlowSpriteTexture(
     'rgba(255, 245, 190, 1.0)',
     'rgba(255, 110, 24, 0.85)',
@@ -647,12 +872,12 @@ export function createStarCruiser(envMap: THREE.Texture): StarCruiserRig {
   }
 
   const damageLocations: Array<{ pos: [number, number, number]; threshold: number; scale: number }> = [
-    { pos: [-16, 17, -64], threshold: 0.7, scale: 26 },
-    { pos: [24, 14, 14], threshold: 0.62, scale: 32 },
-    { pos: [-26, 6, 48], threshold: 0.54, scale: 30 },
-    { pos: [12, 24, -18], threshold: 0.46, scale: 28 },
-    { pos: [6, 42, 82], threshold: 0.36, scale: 25 },
-    { pos: [-18, 18, 108], threshold: 0.25, scale: 36 },
+    { pos: [-15, 15, -64], threshold: 0.7, scale: 25 },
+    { pos: [23, 12, 14], threshold: 0.62, scale: 30 },
+    { pos: [-25, 5, 48], threshold: 0.54, scale: 28 },
+    { pos: [12, 21, -18], threshold: 0.46, scale: 26 },
+    { pos: [5, 38, 86], threshold: 0.36, scale: 24 },
+    { pos: [-17, 15, 108], threshold: 0.25, scale: 34 },
   ];
 
   const damageNodes: DamageNode[] = [];
@@ -714,19 +939,19 @@ export function createStarCruiser(envMap: THREE.Texture): StarCruiserRig {
     // Subtle bridge tactical radar rotation
     radarPivot.rotation.y += safeDt * 0.65;
 
-    // Blinking navigation strobes (sharp aviation-style double flash)
+    // Blinking navigation strobes (crisp aviation-style double flash)
     for (let i = 0; i < strobes.length; i++) {
       const st = strobes[i];
       const cycle = ((time + st.phase) % st.period) / st.period;
       const pulse =
         cycle < 0.08
-          ? 1.0
+          ? 0.88
           : cycle > 0.15 && cycle < 0.22
-            ? 0.75
-            : 0.16;
+            ? 0.62
+            : 0.14;
       const mat = st.sprite.material as THREE.SpriteMaterial;
       mat.opacity = pulse;
-      const s = st.baseScale * (0.65 + pulse * 0.45);
+      const s = st.baseScale * (0.7 + pulse * 0.35);
       st.sprite.scale.set(s, s, 1);
     }
 
@@ -742,22 +967,22 @@ export function createStarCruiser(envMap: THREE.Texture): StarCruiserRig {
 
     for (let i = 0; i < enginePlumes.length; i++) {
       const ep = enginePlumes[i];
-      const throb = 1.0 + Math.sin(time * 7.5 + i * 1.1) * 0.06;
-      ep.mesh.scale.set(1, 1, ep.baseLen * throb * (0.8 + 0.2 * engineIntensity));
+      const throb = 1.0 + Math.sin(time * 7.5 + i * 1.1) * 0.05;
+      ep.mesh.scale.set(1, 1, ep.baseLen * throb * (0.82 + 0.18 * engineIntensity));
     }
 
     for (let i = 0; i < engineFlareSprites.length; i++) {
       const ef = engineFlareSprites[i];
-      const throb = 0.94 + Math.sin(time * 9.0 + i * 0.8) * 0.08;
-      const s = ef.baseScale * throb * (0.75 + 0.25 * engineIntensity);
+      const throb = 0.95 + Math.sin(time * 9.0 + i * 0.8) * 0.06;
+      const s = ef.baseScale * throb * (0.78 + 0.22 * engineIntensity);
       ef.sprite.scale.set(s, s, 1);
     }
 
     // Hull interior window lighting flickers slightly under severe damage
     armorMat.emissiveIntensity =
       clampedHull < 0.5
-        ? 1.35 * (0.55 + 0.45 * clampedHull * 2) * (0.85 + 0.15 * Math.sin(time * 23.0))
-        : 1.35;
+        ? 0.74 * (0.55 + 0.45 * clampedHull * 2) * (0.85 + 0.15 * Math.sin(time * 23.0))
+        : 0.74;
 
     // Progressive damage fire & billowing smoke glow when hullRatio < 0.7
     for (let i = 0; i < damageNodes.length; i++) {
@@ -778,11 +1003,10 @@ export function createStarCruiser(envMap: THREE.Texture): StarCruiserRig {
       node.smokeSprite.visible = true;
 
       const fireMat = node.fireSprite.material as THREE.SpriteMaterial;
-      fireMat.opacity = THREE.MathUtils.clamp(severity * flicker * 0.95, 0, 1);
+      fireMat.opacity = THREE.MathUtils.clamp(severity * flicker * 0.92, 0, 1);
       const fireScale = node.baseScale * (0.65 + severity * 0.65) * (0.88 + flicker * 0.22);
       node.fireSprite.scale.set(fireScale, fireScale, 1);
 
-      // Smoke drifts gently upward/aft from each breach
       const driftPhase = (time * 0.45 + node.seed) % 1.0;
       node.smokeSprite.position.set(
         node.basePos.x,

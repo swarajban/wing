@@ -18,6 +18,7 @@ import type { PWAState } from '../pwa/pwaManager';
 
 export interface HUDCallbacks {
   onStartMission: (mode: GameMode, arena: ArenaBiome) => void;
+  onSelectArena?: (arena: ArenaBiome) => void;
   onRestart: () => void;
   onNextWave: () => void;
   onToggleTuning: () => void;
@@ -47,6 +48,32 @@ const _qInvCam = new THREE.Quaternion();
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
+}
+
+function lerpRgb(
+  r1: number,
+  g1: number,
+  b1: number,
+  r2: number,
+  g2: number,
+  b2: number,
+  t: number,
+): string {
+  const k = clamp(t, 0, 1);
+  const r = Math.round(r1 + (r2 - r1) * k);
+  const g = Math.round(g1 + (g2 - g1) * k);
+  const b = Math.round(b1 + (b2 - b1) * k);
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
+function lockAcquireColor(progress: number): string {
+  const p = clamp(progress, 0, 1);
+  if (p < 0.7) {
+    // Tactical amber -> fiery orange-crimson
+    return lerpRgb(255, 176, 46, 255, 74, 66, p / 0.7);
+  }
+  // Fiery orange-crimson -> hot white-crimson nearing 100%
+  return lerpRgb(255, 74, 66, 255, 214, 220, (p - 0.7) / 0.3);
 }
 
 function formatTime(totalSeconds: number): string {
@@ -91,7 +118,7 @@ export class TacticalHUD {
   private readonly radarCanvas: HTMLCanvasElement;
   private readonly radarCtx: CanvasRenderingContext2D;
 
-  // Top-center mission strip & Ace Rival Boss Bar
+  // Top-center mission strip & Duel rival callsign
   private readonly missionStrip: HTMLElement;
   private readonly cruiserBlock: HTMLElement;
   private readonly cruiserFill: HTMLElement;
@@ -101,14 +128,6 @@ export class TacticalHUD {
   private readonly hostilesCount: HTMLElement;
   private readonly bossBlock: HTMLElement;
   private readonly bossNameEl: HTMLElement;
-  private readonly bossShieldPctEl: HTMLElement;
-  private readonly bossHullPctEl: HTMLElement;
-  private readonly bossShieldTrack: HTMLElement;
-  private readonly bossShieldTrail: HTMLElement;
-  private readonly bossShieldFill: HTMLElement;
-  private readonly bossHullTrack: HTMLElement;
-  private readonly bossHullTrail: HTMLElement;
-  private readonly bossHullFill: HTMLElement;
   private readonly sandboxBanner: HTMLElement;
   private readonly waveBadge: HTMLElement;
   private readonly scoreReadout: HTMLElement;
@@ -220,15 +239,15 @@ export class TacticalHUD {
   private lastCalloutText = '';
   private titleExplicitlyVisible = true;
 
-  // Ace Rival Boss Bar damage-chunk feedback tracking
-  private lastBossId: string | null = null;
-  private lastBossWave = -1;
+  // Duel rival callsign cache
   private lastBossName = 'VFP UNSOLICITED ADVICE // ACE';
-  private lastBossShield = -1;
-  private lastBossHull = -1;
-  private bossShieldHitTimer = 0;
-  private bossHullHitTimer = 0;
-  private bossStripFlashTimer = 0;
+
+  // Dramatic missile lock-on snap flash tracking
+  private prevPrimaryLocked = false;
+  private prevPrimaryLockTargetId: string | null = null;
+  private prevTotalPaintCount = 0;
+  private lockSnapFlashTimer = 0;
+  private lockSnapTargetId: string | null = null;
 
   // In-flight missile launch flash tracking
   private lastMissileCount = 0;
@@ -260,7 +279,7 @@ export class TacticalHUD {
     }
     this.radarCtx = rCtx;
 
-    // Mission strip & Ace Rival Boss Bar
+    // Mission strip & Duel rival telemetry
     this.missionStrip = this.q<HTMLElement>('.hud-mission-strip');
     this.cruiserBlock = this.q<HTMLElement>('.hud-cruiser-block');
     this.cruiserFill = this.q<HTMLElement>('.hud-cruiser-fill');
@@ -270,14 +289,6 @@ export class TacticalHUD {
     this.hostilesCount = this.q<HTMLElement>('.hud-hostiles-count');
     this.bossBlock = this.q<HTMLElement>('.hud-boss-block');
     this.bossNameEl = this.q<HTMLElement>('.hud-boss-name');
-    this.bossShieldPctEl = this.q<HTMLElement>('.hud-boss-shd-pct');
-    this.bossHullPctEl = this.q<HTMLElement>('.hud-boss-hull-pct');
-    this.bossShieldTrack = this.q<HTMLElement>('.hud-boss-shield-track');
-    this.bossShieldTrail = this.q<HTMLElement>('.hud-boss-shield-trail');
-    this.bossShieldFill = this.q<HTMLElement>('.hud-boss-shield-fill');
-    this.bossHullTrack = this.q<HTMLElement>('.hud-boss-hull-track');
-    this.bossHullTrail = this.q<HTMLElement>('.hud-boss-hull-trail');
-    this.bossHullFill = this.q<HTMLElement>('.hud-boss-hull-fill');
     this.sandboxBanner = this.q<HTMLElement>('.hud-sandbox-banner');
     this.waveBadge = this.q<HTMLElement>('.hud-wave-badge');
     this.scoreReadout = this.q<HTMLElement>('.hud-score-readout');
@@ -375,6 +386,7 @@ export class TacticalHUD {
       this.arenaBtns.set(arena, btn);
       btn.addEventListener('click', () => {
         this.setSelectedArena(arena);
+        this.callbacks.onSelectArena?.(arena);
       });
     }
 
@@ -524,9 +536,9 @@ export class TacticalHUD {
   ): void {
     const dt = 0.0167;
     this.animClock += dt;
-    if (this.bossShieldHitTimer > 0) this.bossShieldHitTimer = Math.max(0, this.bossShieldHitTimer - dt);
-    if (this.bossHullHitTimer > 0) this.bossHullHitTimer = Math.max(0, this.bossHullHitTimer - dt);
-    if (this.bossStripFlashTimer > 0) this.bossStripFlashTimer = Math.max(0, this.bossStripFlashTimer - dt);
+    if (this.lockSnapFlashTimer > 0) {
+      this.lockSnapFlashTimer = Math.max(0, this.lockSnapFlashTimer - dt);
+    }
     if (this.missileLaunchFlashTimer > 0) {
       this.missileLaunchFlashTimer = Math.max(0, this.missileLaunchFlashTimer - dt);
     }
@@ -590,9 +602,32 @@ export class TacticalHUD {
     this.updateVignette(player, mission, isFlight);
 
     if (!isFlight) {
+      this.prevPrimaryLocked = false;
+      this.prevPrimaryLockTargetId = null;
+      this.prevTotalPaintCount = 0;
+      this.lockSnapFlashTimer = 0;
+      this.lockSnapTargetId = null;
       this.overlayCtx.clearRect(0, 0, this.overlayW, this.overlayH);
       return;
     }
+
+    // Trigger dramatic lock-on snap flash the exact instant full lock is acquired or paint count rises
+    const primaryLocked = player.lockTargetId !== null && player.lockProgress >= 1;
+    const totalPaintCount = player.paintedTargetIds.length;
+    if (
+      primaryLocked &&
+      (!this.prevPrimaryLocked || player.lockTargetId !== this.prevPrimaryLockTargetId)
+    ) {
+      this.lockSnapFlashTimer = 0.42;
+      this.lockSnapTargetId = player.lockTargetId;
+    } else if (totalPaintCount > this.prevTotalPaintCount) {
+      this.lockSnapFlashTimer = 0.42;
+      this.lockSnapTargetId =
+        player.paintedTargetIds[totalPaintCount - 1] ?? player.lockTargetId;
+    }
+    this.prevPrimaryLocked = primaryLocked;
+    this.prevPrimaryLockTargetId = player.lockTargetId;
+    this.prevTotalPaintCount = totalPaintCount;
 
     // Update DOM telemetry, alerts & touch controls
     this.updateMissionStrip(mission, enemies);
@@ -744,12 +779,6 @@ export class TacticalHUD {
       this.hostilesBlock.style.display = isMission1 ? 'flex' : 'none';
       this.bossBlock.style.display = isDuel ? 'flex' : 'none';
       this.sandboxBanner.style.display = isSandbox ? 'flex' : 'none';
-      if (!isDuel) {
-        this.missionStrip.classList.remove('is-boss-hit');
-        this.lastBossId = null;
-        this.lastBossShield = -1;
-        this.lastBossHull = -1;
-      }
     }
 
     this.waveBadge.textContent =
@@ -762,79 +791,16 @@ export class TacticalHUD {
 
     if (mission.mode === 'duel') {
       const rival = enemies.find((e) => e.alive) ?? enemies[0] ?? null;
-      if (rival) {
-        const rawName = rival.name.trim().toUpperCase();
-        const displayName = rawName.length > 0
+      const rawName = rival ? rival.name.trim().toUpperCase() : '';
+      const displayName =
+        rawName.length > 0
           ? rawName.includes('ACE')
             ? rawName
             : `${rawName} // ACE`
           : 'VFP UNSOLICITED ADVICE // ACE';
-        if (displayName !== this.lastBossName) {
-          this.lastBossName = displayName;
-          this.bossNameEl.textContent = displayName;
-        }
-
-        const isNewRival = rival.id !== this.lastBossId || mission.waveNumber !== this.lastBossWave;
-        if (isNewRival) {
-          this.lastBossId = rival.id;
-          this.lastBossWave = mission.waveNumber;
-          this.lastBossShield = rival.shield;
-          this.lastBossHull = rival.hp;
-          this.bossShieldHitTimer = 0;
-          this.bossHullHitTimer = 0;
-          this.bossStripFlashTimer = 0;
-        } else {
-          const shieldDrop = this.lastBossShield - rival.shield;
-          const hullDrop = this.lastBossHull - rival.hp;
-          const sharpShieldDrop =
-            rival.maxShield > 0 && shieldDrop >= Math.max(3, rival.maxShield * 0.03);
-          const sharpHullDrop =
-            rival.maxHp > 0 && hullDrop >= Math.max(3, rival.maxHp * 0.03);
-
-          if (shieldDrop > 0.5) {
-            this.bossShieldHitTimer = sharpShieldDrop ? 0.24 : 0.14;
-            if (sharpShieldDrop) this.bossStripFlashTimer = 0.22;
-          }
-          if (hullDrop > 0.5) {
-            this.bossHullHitTimer = sharpHullDrop ? 0.26 : 0.14;
-            if (sharpHullDrop) this.bossStripFlashTimer = 0.24;
-          }
-          this.lastBossShield = rival.shield;
-          this.lastBossHull = rival.hp;
-        }
-
-        const sRatio =
-          rival.alive && rival.maxShield > 0 ? clamp(rival.shield / rival.maxShield, 0, 1) : 0;
-        const hRatio =
-          rival.alive && rival.maxHp > 0 ? clamp(rival.hp / rival.maxHp, 0, 1) : 0;
-        const sPct = Math.round(sRatio * 100);
-        const hPct = Math.round(hRatio * 100);
-
-        this.bossShieldFill.style.transform = `scaleX(${sRatio.toFixed(3)})`;
-        this.bossShieldTrail.style.transform = `scaleX(${sRatio.toFixed(3)})`;
-        this.bossHullFill.style.transform = `scaleX(${hRatio.toFixed(3)})`;
-        this.bossHullTrail.style.transform = `scaleX(${hRatio.toFixed(3)})`;
-
-        this.bossShieldPctEl.textContent = sRatio <= 0.005 ? 'SHD DOWN' : `SHD ${sPct}%`;
-        this.bossHullPctEl.textContent = `HULL ${hPct}%`;
-
-        this.bossShieldTrack.classList.toggle('is-hit', this.bossShieldHitTimer > 0);
-        this.bossShieldTrack.classList.toggle('is-depleted', sRatio <= 0.005);
-        this.bossHullTrack.classList.toggle('is-hit', this.bossHullHitTimer > 0);
-        this.bossHullTrack.classList.toggle('is-crit', hRatio <= 0.3);
-        this.missionStrip.classList.toggle('is-boss-hit', this.bossStripFlashTimer > 0);
-      } else {
-        this.bossShieldFill.style.transform = 'scaleX(0)';
-        this.bossShieldTrail.style.transform = 'scaleX(0)';
-        this.bossHullFill.style.transform = 'scaleX(0)';
-        this.bossHullTrail.style.transform = 'scaleX(0)';
-        this.bossShieldPctEl.textContent = 'SHD DOWN';
-        this.bossHullPctEl.textContent = 'HULL 0%';
-        this.bossShieldTrack.classList.remove('is-hit');
-        this.bossShieldTrack.classList.add('is-depleted');
-        this.bossHullTrack.classList.remove('is-hit');
-        this.bossHullTrack.classList.add('is-crit');
-        this.missionStrip.classList.toggle('is-boss-hit', this.bossStripFlashTimer > 0);
+      if (displayName !== this.lastBossName) {
+        this.lastBossName = displayName;
+        this.bossNameEl.textContent = displayName;
       }
       return;
     }
@@ -1009,9 +975,15 @@ export class TacticalHUD {
     const paintCount = player.paintedTargetIds.length;
     const isReloading = player.missileCooldown > 0.05;
     const isPainting = !isReloading && (player.isPaintingMissiles || input.holdMissile);
+    const isReadyLock =
+      player.lockTargetId !== null &&
+      player.lockProgress >= 1 &&
+      player.missileCooldown <= 0.05 &&
+      player.missileAmmo > 0;
     const missilesInFlight = missiles.length > 0 || this.missileLaunchFlashTimer > 0;
     this.touchElements.missileBtn.classList.toggle('is-painting', isPainting);
     this.touchElements.missileBtn.classList.toggle('is-locked', paintCount > 0);
+    this.touchElements.missileBtn.classList.toggle('is-ready-lock', isReadyLock);
     this.touchElements.missileBtn.classList.toggle('is-in-flight', missilesInFlight);
     this.touchElements.missileBtn.classList.toggle('is-empty', player.missileAmmo <= 0 || isReloading);
 
@@ -1022,6 +994,9 @@ export class TacticalHUD {
       this.missilePaintBadgeEl.textContent = `×${paintCount}`;
       this.missilePaintBadgeEl.classList.add('is-visible');
       this.missileHintEl.textContent = 'REL';
+    } else if (isReadyLock) {
+      this.missilePaintBadgeEl.classList.remove('is-visible');
+      this.missileHintEl.textContent = 'FOX 2';
     } else {
       this.missilePaintBadgeEl.classList.remove('is-visible');
       this.missileHintEl.textContent = isPainting ? 'SCAN' : missilesInFlight ? 'LIVE' : 'HOLD';
@@ -1032,7 +1007,10 @@ export class TacticalHUD {
     const isOvercharge = ventEnabled && player.overchargeTimer > 0.01;
     const isVentWindow = ventEnabled && player.ventWindowActive && !isOvercharge;
     this.touchElements.fireBtn.classList.toggle('is-pressed', input.firePrimary);
-    this.touchElements.fireBtn.classList.toggle('is-overheat', player.laserOverheated && !isVentWindow);
+    this.touchElements.fireBtn.classList.toggle(
+      'is-overheat',
+      ventEnabled && player.laserOverheated && !isVentWindow,
+    );
     this.touchElements.fireBtn.classList.toggle('is-vent-window', isVentWindow);
     this.touchElements.fireBtn.classList.toggle('is-overcharge', isOvercharge);
     this.fireLabelEl.textContent = isOvercharge ? 'OVRG' : isVentWindow ? 'VENT' : 'FIRE';
@@ -1299,7 +1277,11 @@ export class TacticalHUD {
       this.drawPickupMarker(ctx, pickups[i], player.position, camera, w, h);
     }
 
-    // 3. Enemy target brackets, multi-lock paint diamonds, Grid-Time weak-point rings & off-screen chevrons
+    // Center dynamic reticle position (needed for lock-on guide & convergence lines)
+    const retX = w * 0.5 + input.stickX * Math.min(34, w * 0.032);
+    const retY = h * 0.5 - input.stickY * Math.min(26, h * 0.042);
+
+    // 3. Enemy target brackets, dramatic lock-on avionics, qualitative lock/hit bars & off-screen chevrons
     for (let i = 0; i < enemies.length; i++) {
       const enemy = enemies[i];
       if (!enemy.alive) continue;
@@ -1310,6 +1292,8 @@ export class TacticalHUD {
         isLockTarget,
         isLockTarget ? player.lockProgress : 0,
         player.gridTimeActive,
+        retX,
+        retY,
         camera,
         w,
         h,
@@ -1320,10 +1304,6 @@ export class TacticalHUD {
     if (missiles.length > 0) {
       this.drawMissileMarkers(ctx, missiles, enemies, camera, w, h);
     }
-
-    // 5. Center dynamic reticle position
-    const retX = w * 0.5 + input.stickX * Math.min(34, w * 0.032);
-    const retY = h * 0.5 - input.stickY * Math.min(26, h * 0.042);
 
     // 6. Swarm Paint expanding sensor ring (behind reticle brackets)
     if (this.paintRingSmooth > 0.02) {
@@ -1572,12 +1552,89 @@ export class TacticalHUD {
     }
   }
 
+  private drawLockCornerBrackets(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    d: number,
+    arm: number,
+    color: string,
+    lineWidth: number,
+    shadowBlur: number,
+    withOuterTicks: boolean,
+  ): void {
+    const traceBrackets = (): void => {
+      ctx.beginPath();
+      // Top-left chevron
+      ctx.moveTo(x - d, y - d + arm);
+      ctx.lineTo(x - d, y - d);
+      ctx.lineTo(x - d + arm, y - d);
+      // Top-right chevron
+      ctx.moveTo(x + d - arm, y - d);
+      ctx.lineTo(x + d, y - d);
+      ctx.lineTo(x + d, y - d + arm);
+      // Bottom-right chevron
+      ctx.moveTo(x + d, y + d - arm);
+      ctx.lineTo(x + d, y + d);
+      ctx.lineTo(x + d - arm, y + d);
+      // Bottom-left chevron
+      ctx.moveTo(x - d + arm, y + d);
+      ctx.lineTo(x - d, y + d);
+      ctx.lineTo(x - d, y + d - arm);
+
+      if (withOuterTicks) {
+        const spur = 7.5;
+        // Bold diagonal outer corner ticks
+        ctx.moveTo(x - d - 1, y - d - 1);
+        ctx.lineTo(x - d - spur, y - d - spur);
+        ctx.moveTo(x + d + 1, y - d - 1);
+        ctx.lineTo(x + d + spur, y - d - spur);
+        ctx.moveTo(x + d + 1, y + d + 1);
+        ctx.lineTo(x + d + spur, y + d + spur);
+        ctx.moveTo(x - d - 1, y + d + 1);
+        ctx.lineTo(x - d - spur, y + d + spur);
+
+        // Crisp cardinal clamp ticks
+        const tick = 5.5;
+        ctx.moveTo(x, y - d - 1);
+        ctx.lineTo(x, y - d - tick);
+        ctx.moveTo(x, y + d + 1);
+        ctx.lineTo(x, y + d + tick);
+        ctx.moveTo(x - d - 1, y);
+        ctx.lineTo(x - d - tick, y);
+        ctx.moveTo(x + d + 1, y);
+        ctx.lineTo(x + d + tick, y);
+      }
+    };
+
+    ctx.save();
+    ctx.lineCap = 'square';
+    ctx.lineJoin = 'miter';
+
+    // Smoked dark contrast outline for sunlit sky readability
+    ctx.strokeStyle = 'rgba(4, 10, 20, 0.74)';
+    ctx.lineWidth = lineWidth + 2.2;
+    traceBrackets();
+    ctx.stroke();
+
+    // Vivid glowing bracket foreground
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineWidth;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = shadowBlur;
+    traceBrackets();
+    ctx.stroke();
+    ctx.restore();
+  }
+
   private drawEnemyMarker(
     ctx: CanvasRenderingContext2D,
     enemy: EnemySnapshot,
     isLockTarget: boolean,
     lockProgress: number,
     gridTimeActive: boolean,
+    retX: number,
+    retY: number,
     camera: THREE.PerspectiveCamera,
     w: number,
     h: number,
@@ -1602,7 +1659,10 @@ export class TacticalHUD {
 
     const x = p.x;
     const y = p.y;
-    const locked = isLockTarget && lockProgress >= 1;
+    const lp = clamp(lockProgress, 0, 1);
+    const locked = isLockTarget && lp >= 1;
+    const fullLocked = locked || painted;
+    const acquiring = !fullLocked && isLockTarget && lp > 0.01 && lp < 1;
     const baseColor =
       enemy.stunnedTimer > 0
         ? COLOR_CYAN
@@ -1613,10 +1673,88 @@ export class TacticalHUD {
 
     ctx.save();
 
-    // Grid-Time Golden Weak-Point Ring (glowing precision target halo!)
+    // =========================================================================
+    // 1. GUIDE / CONVERGENCE LINES FROM CENTER RETICLE TO LOCKED/TRACKING BANDIT
+    // =========================================================================
+    if (acquiring || fullLocked) {
+      const dx = x - retX;
+      const dy = y - retY;
+      const dist = Math.hypot(dx, dy);
+      if (dist > r + 28) {
+        const ux = dx / dist;
+        const uy = dy / dist;
+        const px = -uy;
+        const py = ux;
+
+        if (acquiring) {
+          // Faint animated dashed acquisition guide line from center crosshair
+          const endOffset = r + 58 - 50 * lp + 8;
+          const lineEnd = Math.max(26, dist - endOffset);
+          if (lineEnd > 32) {
+            ctx.save();
+            ctx.strokeStyle = 'rgba(255, 176, 46, 0.36)';
+            ctx.lineWidth = 1.25;
+            ctx.setLineDash([5, 5]);
+            ctx.lineDashOffset = -(this.animClock * 40);
+            ctx.beginPath();
+            ctx.moveTo(retX + ux * 25, retY + uy * 25);
+            ctx.lineTo(retX + ux * lineEnd, retY + uy * lineEnd);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.restore();
+          }
+        } else {
+          // Subtle faint crimson convergence tick lines pointing from reticle toward locked bandit
+          const startDist = 28;
+          const endDist = dist - (r + 16);
+          if (endDist > startDist + 10) {
+            ctx.save();
+            // Hairline crimson sight vector
+            ctx.strokeStyle = 'rgba(255, 59, 78, 0.24)';
+            ctx.lineWidth = 1.1;
+            ctx.beginPath();
+            ctx.moveTo(retX + ux * startDist, retY + uy * startDist);
+            ctx.lineTo(retX + ux * endDist, retY + uy * endDist);
+            ctx.stroke();
+
+            // Reticle-edge crimson pointer tick
+            ctx.strokeStyle = 'rgba(255, 59, 78, 0.65)';
+            ctx.lineWidth = 1.7;
+            ctx.beginPath();
+            ctx.moveTo(retX + ux * 28, retY + uy * 28);
+            ctx.lineTo(retX + ux * 37, retY + uy * 37);
+            ctx.stroke();
+
+            // Marching subtle crimson convergence chevron ticks along the vector
+            const span = endDist - startDist;
+            const tickCount = Math.min(4, Math.max(2, Math.floor(span / 65)));
+            ctx.strokeStyle = 'rgba(255, 78, 96, 0.48)';
+            ctx.lineWidth = 1.3;
+            for (let t = 0; t < tickCount; t++) {
+              const phase = (t / tickCount + (this.animClock * 0.9) % 1) % 1;
+              const dAlong = startDist + 14 + phase * Math.max(8, span - 24);
+              const tipX = retX + ux * dAlong;
+              const tipY = retY + uy * dAlong;
+              const tailX = tipX - ux * 6;
+              const tailY = tipY - uy * 6;
+              ctx.beginPath();
+              ctx.moveTo(tailX + px * 4.5, tailY + py * 4.5);
+              ctx.lineTo(tipX, tipY);
+              ctx.lineTo(tailX - px * 4.5, tailY - py * 4.5);
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
+        }
+      }
+    }
+
+    // =========================================================================
+    // 2. GRID-TIME GOLDEN WEAK-POINT RING
+    // =========================================================================
     if (gridTimeActive) {
       const pulse = 1 + Math.sin(this.animClock * 9) * 0.1;
-      const wr = (r * 0.62) * pulse;
+      const wr = r * 0.62 * pulse;
       ctx.save();
       ctx.strokeStyle = COLOR_GOLD;
       ctx.shadowColor = COLOR_GOLD;
@@ -1646,11 +1784,13 @@ export class TacticalHUD {
       ctx.restore();
     }
 
-    // Open tactical diamond bracket
+    // =========================================================================
+    // 3. OPEN TACTICAL DIAMOND BRACKET
+    // =========================================================================
     ctx.strokeStyle = painted ? COLOR_CYAN : locked ? COLOR_CRIMSON : baseColor;
-    ctx.lineWidth = painted || locked ? 1.85 : 1.35;
+    ctx.lineWidth = fullLocked ? 1.9 : 1.35;
     ctx.shadowColor = painted ? COLOR_CYAN : locked ? COLOR_CRIMSON : baseColor;
-    ctx.shadowBlur = painted || locked ? 10 : 4;
+    ctx.shadowBlur = fullLocked ? 10 : 4;
 
     const gap = r * 0.42;
     ctx.beginPath();
@@ -1669,70 +1809,240 @@ export class TacticalHUD {
     ctx.stroke();
     ctx.shadowBlur = 0;
 
-    // Multi-Lock Swarm Paint nested rotating lock diamonds + bold ×N badge!
-    if (painted) {
-      const rings = Math.min(enemy.paintCount, 4);
-      for (let k = 0; k < rings; k++) {
-        const dir = k % 2 === 0 ? 1 : -1;
-        const speed = 1.9 + k * 0.65;
-        const rot = Math.PI * 0.25 + dir * this.animClock * speed + k * 0.4;
-        const dr = r + 4 + k * 4.5;
-        const ringColor = k === 0 ? COLOR_CYAN : k % 2 === 1 ? COLOR_AMBER : COLOR_CYAN_HYPER;
+    // =========================================================================
+    // 4. DRAMATIC MISSILE LOCK-ON VISUALS (ACQUIRING & FULL LOCK / SWARM PAINT)
+    // =========================================================================
+    if (acquiring) {
+      const acquireCol = lockAcquireColor(lp);
+
+      // 4 bold outer corner brackets physically converging & clamping inward from r+58 -> r+8
+      const bracketDist = r + 58 - 50 * lp;
+      const arm = 12 + (1 - lp) * 4;
+      this.drawLockCornerBrackets(ctx, x, y, bracketDist, arm, acquireCol, 2.35, 10 + lp * 6, false);
+
+      // Crisp glowing circular progress ring filling 0 -> 2π around the enemy
+      const ringR = r + 6.5;
+      const startAng = -Math.PI * 0.5;
+      const endAng = startAng + lp * Math.PI * 2;
+
+      ctx.save();
+      // Smoked dark backdrop ring
+      ctx.strokeStyle = 'rgba(4, 10, 20, 0.58)';
+      ctx.lineWidth = 4.2;
+      ctx.beginPath();
+      ctx.arc(x, y, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Faint amber base ring track
+      ctx.strokeStyle = 'rgba(255, 176, 46, 0.22)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(x, y, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Glowing progress arc shifting amber -> hot white-crimson
+      ctx.strokeStyle = acquireCol;
+      ctx.shadowColor = lp > 0.7 ? COLOR_CRIMSON : COLOR_AMBER;
+      ctx.shadowBlur = 10 + lp * 10;
+      ctx.lineWidth = 2.7;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(x, y, ringR, startAng, endAng);
+      ctx.stroke();
+
+      // Hot leading spark dot at the tip of the lock ring
+      const tipX = x + Math.cos(endAng) * ringR;
+      const tipY = y + Math.sin(endAng) * ringR;
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(tipX, tipY, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else if (fullLocked) {
+      const isSnapTarget =
+        this.lockSnapFlashTimer > 0 &&
+        (this.lockSnapTargetId === enemy.id || this.lockSnapTargetId === null);
+
+      // Blinding white-crimson expanding shock-ring + snappy cross-flash on lock acquisition!
+      if (isSnapTarget) {
+        const normFade = clamp(this.lockSnapFlashTimer / 0.42, 0, 1);
+        const expandT = 1 - normFade;
+        const shockR = r + 4 + expandT * 66;
 
         ctx.save();
-        ctx.translate(x, y);
-        ctx.rotate(rot);
-        ctx.strokeStyle = ringColor;
-        ctx.lineWidth = k === 0 ? 1.9 : 1.3;
-        ctx.shadowColor = ringColor;
-        ctx.shadowBlur = k === 0 ? 10 : 5;
-        ctx.strokeRect(-dr * 0.72, -dr * 0.72, dr * 1.44, dr * 1.44);
+        // Outer crimson shockwave
+        ctx.strokeStyle = `rgba(255, 59, 78, ${(normFade * 0.96).toFixed(3)})`;
+        ctx.shadowColor = COLOR_CRIMSON;
+        ctx.shadowBlur = 22;
+        ctx.lineWidth = 4.6 * normFade + 1.2;
+        ctx.beginPath();
+        ctx.arc(x, y, shockR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Blinding white-hot core ring
+        ctx.strokeStyle = `rgba(255, 255, 255, ${(normFade * 0.95).toFixed(3)})`;
+        ctx.shadowColor = '#ffffff';
+        ctx.shadowBlur = 14;
+        ctx.lineWidth = 2.1 * normFade + 0.5;
+        ctx.beginPath();
+        ctx.arc(x, y, shockR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Secondary tight recoil ring
+        ctx.strokeStyle = `rgba(255, 224, 228, ${(normFade * 0.72).toFixed(3)})`;
+        ctx.lineWidth = 1.6 * normFade;
+        ctx.beginPath();
+        ctx.arc(x, y, r + 3 + expandT * 24, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Snappy white-crimson cross-flash centered right on the enemy!
+        const flashAlpha = clamp((normFade - 0.18) / 0.82, 0, 1);
+        if (flashAlpha > 0.02) {
+          const crossLen = (r + 38) * (0.35 + 0.65 * flashAlpha);
+          const diagLen = crossLen * 0.55;
+          ctx.strokeStyle = `rgba(255, 59, 78, ${(flashAlpha * 0.9).toFixed(3)})`;
+          ctx.lineWidth = 4.2 * flashAlpha + 1;
+          ctx.shadowColor = COLOR_CRIMSON;
+          ctx.shadowBlur = 18;
+          ctx.beginPath();
+          ctx.moveTo(x - crossLen, y);
+          ctx.lineTo(x + crossLen, y);
+          ctx.moveTo(x, y - crossLen);
+          ctx.lineTo(x, y + crossLen);
+          ctx.stroke();
+
+          ctx.strokeStyle = `rgba(255, 255, 255, ${flashAlpha.toFixed(3)})`;
+          ctx.lineWidth = 2.2 * flashAlpha + 0.6;
+          ctx.beginPath();
+          ctx.moveTo(x - crossLen * 0.85, y);
+          ctx.lineTo(x + crossLen * 0.85, y);
+          ctx.moveTo(x, y - crossLen * 0.85);
+          ctx.lineTo(x, y + crossLen * 0.85);
+          ctx.moveTo(x - diagLen, y - diagLen);
+          ctx.lineTo(x + diagLen, y + diagLen);
+          ctx.moveTo(x + diagLen, y - diagLen);
+          ctx.lineTo(x - diagLen, y + diagLen);
+          ctx.stroke();
+
+          ctx.fillStyle = `rgba(255, 255, 255, ${(flashAlpha * 0.9).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(x, y, 5.5 * flashAlpha, 0, Math.PI * 2);
+          ctx.fill();
+        }
         ctx.restore();
       }
 
-      // Bold ×N badge right beside top-right of bracket
-      const badgeX = x + r + 15;
-      const badgeY = y - r * 0.55;
+      // 4 SOLID CRIMSON corner chevrons clamped tight around the enemy with bold outer tick marks!
+      const clampSnap = isSnapTarget ? Math.max(0, (this.lockSnapFlashTimer - 0.28) * 24) : 0;
+      const clampedDist = r + 8 - Math.min(3.5, clampSnap);
+      const pulseGlow = 12 + 5 * Math.sin(this.animClock * 14);
+      this.drawLockCornerBrackets(
+        ctx,
+        x,
+        y,
+        clampedDist,
+        10.5,
+        COLOR_CRIMSON,
+        2.6,
+        pulseGlow,
+        true,
+      );
+
+      // Tight inner crimson lock-confirmation ring
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255, 59, 78, 0.72)';
+      ctx.shadowColor = COLOR_CRIMSON;
+      ctx.shadowBlur = 10;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(x, y, r + 4.5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+
+      // Multi-Lock Swarm Paint nested rotating lock diamonds + bold ×N badge!
+      if (painted) {
+        const rings = Math.min(enemy.paintCount, 4);
+        for (let k = 0; k < rings; k++) {
+          const dir = k % 2 === 0 ? 1 : -1;
+          const speed = 1.9 + k * 0.65;
+          const rot = Math.PI * 0.25 + dir * this.animClock * speed + k * 0.4;
+          const dr = r + 4 + k * 4.5;
+          const ringColor = k === 0 ? COLOR_CYAN : k % 2 === 1 ? COLOR_AMBER : COLOR_CYAN_HYPER;
+
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.rotate(rot);
+          ctx.strokeStyle = ringColor;
+          ctx.lineWidth = k === 0 ? 1.8 : 1.25;
+          ctx.shadowColor = ringColor;
+          ctx.shadowBlur = k === 0 ? 9 : 4;
+          ctx.strokeRect(-dr * 0.72, -dr * 0.72, dr * 1.44, dr * 1.44);
+          ctx.restore();
+        }
+
+        // Bold ×N badge right beside top-right of clamped bracket
+        const badgeX = x + r + 20;
+        const badgeY = y - r * 0.55;
+        this.drawPillBadge(
+          ctx,
+          badgeX,
+          badgeY,
+          `×${enemy.paintCount}`,
+          enemy.paintCount >= 3 ? COLOR_AMBER : COLOR_CYAN_HYPER,
+          enemy.paintCount >= 3 ? 'rgba(255, 176, 46, 0.88)' : 'rgba(56, 232, 255, 0.92)',
+          '700 11.5px "JetBrains Mono", monospace',
+          5.5,
+          17,
+        );
+      }
+    }
+
+    // =========================================================================
+    // 5. ABOVE-TARGET BADGES: CALLSIGN/DIST + LOCKING/FOX 2 + STATUS MICRO-TAGS
+    // =========================================================================
+    const lockBadgeShown = acquiring || fullLocked;
+
+    if (acquiring) {
+      const lockPct = Math.min(99, Math.max(1, Math.round(lp * 100)));
+      const acquireCol = lockAcquireColor(lp);
       this.drawPillBadge(
         ctx,
-        badgeX,
-        badgeY,
-        `×${enemy.paintCount}`,
-        enemy.paintCount >= 3 ? COLOR_AMBER : COLOR_CYAN_HYPER,
-        enemy.paintCount >= 3 ? 'rgba(255, 176, 46, 0.85)' : 'rgba(56, 232, 255, 0.9)',
-        '700 11.5px "JetBrains Mono", monospace',
-        5.5,
-        17,
+        x,
+        y - r - 28,
+        `LOCKING ${lockPct}%`,
+        acquireCol,
+        acquireCol,
+        '700 9.5px "JetBrains Mono", monospace',
+        6,
+        15,
       );
-    } else if (isLockTarget && lockProgress > 0.01) {
-      // Single-target primary lock diamond
-      const lp = clamp(lockProgress, 0, 1);
-      const lockR = locked ? r + 5 : r + 24 * (1 - lp) + 4;
-      const rot = locked ? Math.PI * 0.25 : (1 - lp) * Math.PI * 1.4 + this.animClock * 1.6;
-      const lockColor = locked ? COLOR_CRIMSON : COLOR_AMBER;
-
+    } else if (fullLocked) {
+      const pulse = Math.sin(this.animClock * 18) > 0;
       ctx.save();
-      ctx.translate(x, y);
-      ctx.rotate(rot);
-      ctx.strokeStyle = lockColor;
-      ctx.lineWidth = locked ? 2 : 1.5;
-      ctx.shadowColor = lockColor;
-      ctx.shadowBlur = locked ? 12 : 6;
-      if (!locked) {
-        ctx.setLineDash([6, 4]);
-      }
-      ctx.strokeRect(-lockR * 0.72, -lockR * 0.72, lockR * 1.44, lockR * 1.44);
-      ctx.setLineDash([]);
+      ctx.shadowColor = COLOR_CRIMSON;
+      ctx.shadowBlur = pulse ? 14 : 7;
+      this.drawPillBadge(
+        ctx,
+        x,
+        y - r - 29,
+        'LOCKED // FOX 2',
+        pulse ? '#ffffff' : '#ffccd2',
+        pulse ? '#ffffff' : COLOR_CRIMSON,
+        '700 10px "Rajdhani", sans-serif',
+        7.5,
+        16,
+      );
       ctx.restore();
     }
 
-    // Status micro-tags (EMP STUN / LIMPET / WEAK PT)
+    // Status micro-tags (EMP STUN / LIMPET / WEAK PT) stacked cleanly above lock badge
+    const statusY = lockBadgeShown ? y - r - 47 : y - r - 27;
     if (enemy.limpetAttached) {
       const flash = Math.sin(this.animClock * 18) > 0;
       this.drawPillBadge(
         ctx,
         x,
-        y - r - 27,
+        statusY,
         'LIMPET ARMED',
         flash ? '#ffffff' : COLOR_AMBER,
         flash ? COLOR_CRIMSON : COLOR_AMBER,
@@ -1744,7 +2054,7 @@ export class TacticalHUD {
       this.drawPillBadge(
         ctx,
         x,
-        y - r - 27,
+        statusY,
         'EMP STUN',
         COLOR_CYAN_HYPER,
         COLOR_CYAN,
@@ -1756,7 +2066,7 @@ export class TacticalHUD {
       ctx.font = '700 9px "Rajdhani", sans-serif';
       ctx.fillStyle = COLOR_GOLD;
       ctx.textAlign = 'center';
-      ctx.fillText('WEAK POINT', x, y - r - 22);
+      ctx.fillText('WEAK POINT', x, statusY + 4);
     }
 
     // Callsign + distance label with crisp smoked backing pill
@@ -1769,27 +2079,86 @@ export class TacticalHUD {
     ctx.fillStyle = 'rgba(238, 246, 255, 0.96)';
     ctx.fillText(tagText, x, y - r - 7);
 
-    // Micro shield & hull bars below diamond
-    const barW = 34;
-    const bx = x - barW * 0.5;
-    const by = y + r + 5;
+    // =========================================================================
+    // 6. QUALITATIVE SHIELD & HULL REVEAL (ONLY ON LOCK OR HIT — NEVER NUMERIC!)
+    // =========================================================================
+    const isLockedOrPainted = (isLockTarget && lp >= 0.35) || painted;
+    const showHealthReveal = isLockedOrPainted || enemy.hitRevealTimer > 0;
+    if (showHealthReveal) {
+      const revealAlpha = isLockedOrPainted ? 1.0 : clamp(enemy.hitRevealTimer / 0.65, 0, 1);
+      if (revealAlpha > 0.02) {
+        ctx.save();
+        ctx.globalAlpha = revealAlpha;
 
-    if (enemy.maxShield > 0) {
-      const sRatio = clamp(enemy.shield / enemy.maxShield, 0, 1);
-      ctx.fillStyle = 'rgba(6, 12, 22, 0.7)';
-      ctx.fillRect(bx, by, barW, 2.5);
-      if (sRatio > 0) {
-        ctx.fillStyle = COLOR_CYAN;
-        ctx.fillRect(bx, by, barW * sRatio, 2.5);
+        const barW = 42;
+        const bx = x - barW * 0.5;
+        let curY = y + r + (fullLocked ? 14 : 7);
+
+        // Shield bar (electric cyan while shield > 0; crisp amber SHD DOWN micro-tag when broken)
+        if (enemy.maxShield > 0) {
+          if (enemy.shield > 0) {
+            const sRatio = clamp(enemy.shield / enemy.maxShield, 0, 1);
+            ctx.fillStyle = 'rgba(4, 10, 20, 0.8)';
+            ctx.fillRect(bx - 1, curY - 1, barW + 2, 5);
+            ctx.fillStyle = 'rgba(56, 232, 255, 0.16)';
+            ctx.fillRect(bx, curY, barW, 3);
+            ctx.fillStyle = COLOR_CYAN;
+            ctx.shadowColor = COLOR_CYAN;
+            ctx.shadowBlur = 6;
+            ctx.fillRect(bx, curY, barW * sRatio, 3);
+            ctx.shadowBlur = 0;
+            curY += 6;
+          } else {
+            ctx.font = '700 8px "JetBrains Mono", monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            const shdTag = 'SHD DOWN';
+            const shdW = ctx.measureText(shdTag).width + 8;
+            ctx.fillStyle = 'rgba(18, 10, 4, 0.82)';
+            ctx.fillRect(x - shdW * 0.5, curY - 1, shdW, 11);
+            ctx.fillStyle = COLOR_AMBER;
+            ctx.fillText(shdTag, x, curY + 4.5);
+            curY += 12.5;
+          }
+        }
+
+        // Sleek unlabeled hull integrity bar shifting emerald -> amber -> crimson
+        const hRatio = enemy.maxHp > 0 ? clamp(enemy.hp / enemy.maxHp, 0, 1) : 0;
+        const hullColor =
+          hRatio >= 0.65 ? COLOR_EMERALD : hRatio >= 0.3 ? COLOR_AMBER : COLOR_CRIMSON;
+        ctx.fillStyle = 'rgba(4, 10, 20, 0.82)';
+        ctx.fillRect(bx - 1, curY - 1, barW + 2, 5.5);
+        ctx.fillStyle = 'rgba(238, 246, 255, 0.14)';
+        ctx.fillRect(bx, curY, barW, 3.5);
+        ctx.fillStyle = hullColor;
+        ctx.shadowColor = hullColor;
+        ctx.shadowBlur = 6;
+        ctx.fillRect(bx, curY, barW * hRatio, 3.5);
+        ctx.shadowBlur = 0;
+        curY += 6.5;
+
+        // Tiny qualitative hull state micro-tag ONLY when damaged (never exact % or HP!)
+        if (hRatio < 0.65) {
+          const isCritical = hRatio < 0.3;
+          const stateText = isCritical ? 'CRITICAL' : 'DAMAGED';
+          const critPulse = isCritical && Math.sin(this.animClock * 16) > 0;
+          ctx.font = '700 8px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          const stW = ctx.measureText(stateText).width + 8;
+          ctx.fillStyle = 'rgba(8, 8, 16, 0.82)';
+          ctx.fillRect(x - stW * 0.5, curY, stW, 11);
+          ctx.fillStyle = isCritical
+            ? critPulse
+              ? '#ffffff'
+              : COLOR_CRIMSON
+            : COLOR_AMBER;
+          ctx.fillText(stateText, x, curY + 5.5);
+        }
+
+        ctx.restore();
       }
     }
-
-    const hRatio = enemy.maxHp > 0 ? clamp(enemy.hp / enemy.maxHp, 0, 1) : 0;
-    const hy = enemy.maxShield > 0 ? by + 4 : by;
-    ctx.fillStyle = 'rgba(6, 12, 22, 0.7)';
-    ctx.fillRect(bx, hy, barW, 3);
-    ctx.fillStyle = hRatio > 0.35 ? baseColor : COLOR_CRIMSON;
-    ctx.fillRect(bx, hy, barW * hRatio, 3);
 
     ctx.restore();
   }
@@ -2146,11 +2515,12 @@ export class TacticalHUD {
     // Open aerospace bracket crosshair
     const br = isOvercharge ? 19.5 : 18;
     const arm = isOvercharge ? 7 : 6;
+    const isOverheated = ventEnabled && player.laserOverheated && !isVentWindow;
     const bracketColor = isOvercharge
       ? COLOR_CYAN_HYPER
       : isVentJam
         ? COLOR_AMBER
-        : player.laserOverheated && !isVentWindow
+        : isOverheated
           ? COLOR_CRIMSON
           : hasKill
             ? COLOR_CRIMSON
@@ -2177,7 +2547,7 @@ export class TacticalHUD {
     // Fine center pip
     ctx.fillStyle = isOvercharge
       ? COLOR_CYAN_HYPER
-      : player.laserOverheated && !isVentWindow
+      : isOverheated
         ? COLOR_CRIMSON
         : player.gridTimeActive
           ? COLOR_GOLD
@@ -2186,105 +2556,108 @@ export class TacticalHUD {
     ctx.arc(0, 0, isOvercharge ? 2.3 : 1.85, 0, Math.PI * 2);
     ctx.fill();
 
-    // =========================================================================
-    // CURVED LASER HEAT ARC (with Active Thermal Vent sweet-spot when enabled)
-    // =========================================================================
     const arcR = 27.5;
-    const arcStart = -Math.PI * 0.32; // heat = 1.0 (top-right)
-    const arcEnd = Math.PI * 0.44;    // heat = 0.0 (bottom-right)
-    const arcSpan = arcEnd - arcStart;
-    const angleForHeat = (t: number): number => arcEnd - arcSpan * clamp(t, 0, 1);
 
-    // Smoked dark backdrop track for high contrast over sunlit skies
-    ctx.strokeStyle = 'rgba(4, 10, 20, 0.62)';
-    ctx.lineWidth = 5;
-    ctx.lineCap = 'butt';
-    ctx.beginPath();
-    ctx.arc(0, 0, arcR, arcStart, arcEnd);
-    ctx.stroke();
+    // =========================================================================
+    // CURVED LASER HEAT ARC (ONLY drawn when Active Thermal Vent is ON)
+    // =========================================================================
+    if (ventEnabled) {
+      const arcStart = -Math.PI * 0.32; // heat = 1.0 (top-right)
+      const arcEnd = Math.PI * 0.44;    // heat = 0.0 (bottom-right)
+      const arcSpan = arcEnd - arcStart;
+      const angleForHeat = (t: number): number => arcEnd - arcSpan * clamp(t, 0, 1);
 
-    // Track base stroke
-    ctx.strokeStyle = 'rgba(238, 246, 255, 0.18)';
-    ctx.lineWidth = 2.2;
-    ctx.beginPath();
-    ctx.arc(0, 0, arcR, arcStart, arcEnd);
-    ctx.stroke();
-
-    if (isOvercharge) {
-      // Shrinking hyper-cyan OVERCHARGE arc!
-      const ovRatio = clamp(player.overchargeTimer / Math.max(0.5, this.maxOverchargeSeen), 0, 1);
-      ctx.strokeStyle = COLOR_CYAN_HYPER;
-      ctx.shadowColor = COLOR_CYAN;
-      ctx.shadowBlur = 14;
-      ctx.lineWidth = 3.6;
-      ctx.lineCap = 'round';
+      // Smoked dark backdrop track for high contrast over sunlit skies
+      ctx.strokeStyle = 'rgba(4, 10, 20, 0.62)';
+      ctx.lineWidth = 5;
+      ctx.lineCap = 'butt';
       ctx.beginPath();
-      ctx.arc(0, 0, arcR, angleForHeat(ovRatio), arcEnd);
+      ctx.arc(0, 0, arcR, arcStart, arcEnd);
       ctx.stroke();
-      ctx.shadowBlur = 0;
-    } else {
-      const heat = clamp(player.laserHeat, 0, 1);
-      const showSweetSpot = ventEnabled && (heat > 0.35 || isVentWindow);
 
-      // Highlight [ventZoneMin..ventZoneMax] cyan sweet-spot notch on the arc!
-      if (showSweetSpot && player.ventZoneMax > player.ventZoneMin) {
-        const zTop = angleForHeat(player.ventZoneMax);
-        const zBot = angleForHeat(player.ventZoneMin);
-        const ventPulse = 0.72 + 0.28 * Math.sin(this.animClock * 18);
+      // Track base stroke
+      ctx.strokeStyle = 'rgba(238, 246, 255, 0.18)';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(0, 0, arcR, arcStart, arcEnd);
+      ctx.stroke();
 
-        ctx.save();
-        ctx.strokeStyle = isVentWindow ? COLOR_CYAN_HYPER : 'rgba(56, 232, 255, 0.82)';
+      if (isOvercharge) {
+        // Shrinking hyper-cyan OVERCHARGE arc!
+        const ovRatio = clamp(player.overchargeTimer / Math.max(0.5, this.maxOverchargeSeen), 0, 1);
+        ctx.strokeStyle = COLOR_CYAN_HYPER;
         ctx.shadowColor = COLOR_CYAN;
-        ctx.shadowBlur = isVentWindow ? 14 : 6;
-        ctx.lineWidth = isVentWindow ? 4.4 + ventPulse * 1.6 : 3.4;
-        ctx.beginPath();
-        ctx.arc(0, 0, arcR, zTop, zBot);
-        ctx.stroke();
-
-        // Crisp radial notch boundary ticks
-        ctx.lineWidth = 1.4;
-        ctx.strokeStyle = isVentWindow ? '#ffffff' : COLOR_CYAN;
-        for (const a of [zTop, zBot]) {
-          ctx.beginPath();
-          ctx.moveTo(Math.cos(a) * (arcR - 4.5), Math.sin(a) * (arcR - 4.5));
-          ctx.lineTo(Math.cos(a) * (arcR + 4.5), Math.sin(a) * (arcR + 4.5));
-          ctx.stroke();
-        }
-        ctx.restore();
-      }
-
-      // Active thermal fill
-      if (heat > 0.01) {
-        const heatAngle = angleForHeat(heat);
-        const heatColor = isVentJam
-          ? COLOR_AMBER
-          : isVentWindow
-            ? COLOR_CYAN_HYPER
-            : player.laserOverheated
-              ? COLOR_CRIMSON
-              : heat > 0.72
-                ? COLOR_AMBER
-                : COLOR_CYAN;
-
-        ctx.strokeStyle = heatColor;
-        ctx.shadowColor = heatColor;
-        ctx.shadowBlur = isVentWindow ? 10 : 6;
-        ctx.lineWidth = 2.6;
+        ctx.shadowBlur = 14;
+        ctx.lineWidth = 3.6;
         ctx.lineCap = 'round';
         ctx.beginPath();
-        ctx.arc(0, 0, arcR, heatAngle, arcEnd);
+        ctx.arc(0, 0, arcR, angleForHeat(ovRatio), arcEnd);
         ctx.stroke();
-
-        // Bright heat needle pip so player can time the Gears-style sweet-spot tap!
-        if (showSweetSpot) {
-          const px = Math.cos(heatAngle) * arcR;
-          const py = Math.sin(heatAngle) * arcR;
-          ctx.fillStyle = '#ffffff';
-          ctx.beginPath();
-          ctx.arc(px, py, isVentWindow ? 3.2 : 2.3, 0, Math.PI * 2);
-          ctx.fill();
-        }
         ctx.shadowBlur = 0;
+      } else {
+        const heat = clamp(player.laserHeat, 0, 1);
+        const showSweetSpot = heat > 0.35 || isVentWindow;
+
+        // Highlight [ventZoneMin..ventZoneMax] cyan sweet-spot notch on the arc!
+        if (showSweetSpot && player.ventZoneMax > player.ventZoneMin) {
+          const zTop = angleForHeat(player.ventZoneMax);
+          const zBot = angleForHeat(player.ventZoneMin);
+          const ventPulse = 0.72 + 0.28 * Math.sin(this.animClock * 18);
+
+          ctx.save();
+          ctx.strokeStyle = isVentWindow ? COLOR_CYAN_HYPER : 'rgba(56, 232, 255, 0.82)';
+          ctx.shadowColor = COLOR_CYAN;
+          ctx.shadowBlur = isVentWindow ? 14 : 6;
+          ctx.lineWidth = isVentWindow ? 4.4 + ventPulse * 1.6 : 3.4;
+          ctx.beginPath();
+          ctx.arc(0, 0, arcR, zTop, zBot);
+          ctx.stroke();
+
+          // Crisp radial notch boundary ticks
+          ctx.lineWidth = 1.4;
+          ctx.strokeStyle = isVentWindow ? '#ffffff' : COLOR_CYAN;
+          for (const a of [zTop, zBot]) {
+            ctx.beginPath();
+            ctx.moveTo(Math.cos(a) * (arcR - 4.5), Math.sin(a) * (arcR - 4.5));
+            ctx.lineTo(Math.cos(a) * (arcR + 4.5), Math.sin(a) * (arcR + 4.5));
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+
+        // Active thermal fill
+        if (heat > 0.01) {
+          const heatAngle = angleForHeat(heat);
+          const heatColor = isVentJam
+            ? COLOR_AMBER
+            : isVentWindow
+              ? COLOR_CYAN_HYPER
+              : player.laserOverheated
+                ? COLOR_CRIMSON
+                : heat > 0.72
+                  ? COLOR_AMBER
+                  : COLOR_CYAN;
+
+          ctx.strokeStyle = heatColor;
+          ctx.shadowColor = heatColor;
+          ctx.shadowBlur = isVentWindow ? 10 : 6;
+          ctx.lineWidth = 2.6;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.arc(0, 0, arcR, heatAngle, arcEnd);
+          ctx.stroke();
+
+          // Bright heat needle pip so player can time the Gears-style sweet-spot tap!
+          if (showSweetSpot) {
+            const px = Math.cos(heatAngle) * arcR;
+            const py = Math.sin(heatAngle) * arcR;
+            ctx.fillStyle = '#ffffff';
+            ctx.beginPath();
+            ctx.arc(px, py, isVentWindow ? 3.2 : 2.3, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.shadowBlur = 0;
+        }
       }
     }
 
@@ -2359,7 +2732,7 @@ export class TacticalHUD {
         8,
         16,
       );
-    } else if (player.laserOverheated) {
+    } else if (ventEnabled && player.laserOverheated) {
       this.drawPillBadge(
         ctx,
         0,
@@ -2542,24 +2915,7 @@ export class TacticalHUD {
             </div>
 
             <div class="hud-boss-block" style="display:none">
-              <div class="hud-boss-header">
-                <span class="hud-boss-name">VFP UNSOLICITED ADVICE // ACE</span>
-                <span class="hud-boss-readout hud-mono">
-                  <span class="hud-boss-shd-pct">SHD 100%</span>
-                  <span class="hud-boss-sep">·</span>
-                  <span class="hud-boss-hull-pct">HULL 100%</span>
-                </span>
-              </div>
-              <div class="hud-boss-bars">
-                <div class="hud-bar-track hud-boss-shield-track">
-                  <div class="hud-bar-fill hud-boss-trail hud-boss-shield-trail"></div>
-                  <div class="hud-bar-fill hud-boss-shield-fill"></div>
-                </div>
-                <div class="hud-bar-track hud-boss-hull-track">
-                  <div class="hud-bar-fill hud-boss-trail hud-boss-hull-trail"></div>
-                  <div class="hud-bar-fill hud-boss-hull-fill"></div>
-                </div>
-              </div>
+              <span class="hud-boss-name">VFP UNSOLICITED ADVICE // ACE</span>
             </div>
 
             <div class="hud-sandbox-banner" style="display:none">

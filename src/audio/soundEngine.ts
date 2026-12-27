@@ -424,47 +424,135 @@ export class SoundEngine {
     harmonic.stop(now + 0.32);
   }
 
-  public playLockBeep(locked: boolean): void {
+  public playLockBeep(locked: boolean, progress = 0.5): void {
     const ready = this.ensureReady();
     if (!ready) return;
     const { ctx, dest, now } = ready;
 
     if (!locked) {
-      // Crisp avionics chirp while acquiring lock
+      // Tense Top-Gun / Ace Combat radar chirp climbing 560 Hz -> 1360 Hz with lock progress
+      const p = Math.max(0, Math.min(1, progress));
+      const baseFreq = 560 + p * 800;
+
       const osc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
       const gain = ctx.createGain();
       osc.type = 'triangle';
-      osc.frequency.setValueAtTime(1440, now);
-      osc.frequency.setValueAtTime(1580, now + 0.02);
+      osc.frequency.setValueAtTime(baseFreq, now);
+      osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.075, now + 0.024);
 
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(baseFreq * 1.15, now);
+      filter.Q.value = 1.8;
+
+      const peak = 0.09 + p * 0.055;
       gain.gain.setValueAtTime(0.001, now);
-      gain.gain.linearRampToValueAtTime(0.08, now + 0.004);
-      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.052);
+      gain.gain.linearRampToValueAtTime(peak, now + 0.004);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.056);
 
-      osc.connect(gain);
+      osc.connect(filter);
+      filter.connect(gain);
       gain.connect(dest);
       osc.start(now);
-      osc.stop(now + 0.058);
+      osc.stop(now + 0.062);
+
+      // Subtle secondary harmonic radar growl that intensifies as lock closes in
+      const growl = ctx.createOscillator();
+      const growlFilter = ctx.createBiquadFilter();
+      const growlGain = ctx.createGain();
+      growl.type = 'sawtooth';
+      growl.frequency.setValueAtTime(baseFreq * 0.5, now);
+      growl.frequency.linearRampToValueAtTime(baseFreq * 0.525, now + 0.048);
+
+      growlFilter.type = 'lowpass';
+      growlFilter.frequency.setValueAtTime(900 + p * 1400, now);
+      growlFilter.Q.value = 2.6;
+
+      growlGain.gain.setValueAtTime(0.001, now);
+      growlGain.gain.linearRampToValueAtTime(0.032 + p * 0.035, now + 0.006);
+      growlGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.058);
+
+      growl.connect(growlFilter);
+      growlFilter.connect(growlGain);
+      growlGain.connect(dest);
+      growl.start(now);
+      growl.stop(now + 0.064);
       return;
     }
 
-    // Solid double-tone lock confirmation chime
-    const tones = [1320, 1980];
-    for (let i = 0; i < tones.length; i++) {
-      const start = now + i * 0.068;
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(tones[i], start);
+    // LOCK ACQUIRED! High-voltage radar clamp mechanical clack
+    const clack = ctx.createOscillator();
+    const clackBp = ctx.createBiquadFilter();
+    const clackGain = ctx.createGain();
+    clack.type = 'square';
+    clack.frequency.setValueAtTime(1520, now);
+    clack.frequency.exponentialRampToValueAtTime(420, now + 0.026);
+    clackBp.type = 'bandpass';
+    clackBp.frequency.value = 1850;
+    clackBp.Q.value = 2.4;
+    clackGain.gain.setValueAtTime(0.001, now);
+    clackGain.gain.linearRampToValueAtTime(0.22, now + 0.003);
+    clackGain.gain.exponentialRampToValueAtTime(0.001, now + 0.034);
+    clack.connect(clackBp);
+    clackBp.connect(clackGain);
+    clackGain.connect(dest);
+    clack.start(now);
+    clack.stop(now + 0.04);
 
-      gain.gain.setValueAtTime(0.001, start);
-      gain.gain.linearRampToValueAtTime(0.13, start + 0.006);
-      gain.gain.exponentialRampToValueAtTime(0.0008, start + 0.095);
+    if (this.noiseBuffer) {
+      const snap = ctx.createBufferSource();
+      snap.buffer = this.noiseBuffer;
+      const snapHp = ctx.createBiquadFilter();
+      snapHp.type = 'highpass';
+      snapHp.frequency.value = 2200;
+      const snapGain = ctx.createGain();
+      snapGain.gain.setValueAtTime(0.14, now);
+      snapGain.gain.exponentialRampToValueAtTime(0.001, now + 0.028);
+      snap.connect(snapHp);
+      snapHp.connect(snapGain);
+      snapGain.connect(dest);
+      snap.start(now, Math.random() * 0.5);
+      snap.stop(now + 0.034);
+    }
 
-      osc.connect(gain);
-      gain.connect(dest);
-      osc.start(start);
-      osc.stop(start + 0.105);
+    // Iconic piercing twin-harmonic 1180Hz / 1770Hz double-pulse LOCK TONE
+    const pulses: Array<[number, number]> = [
+      [0.014, 0.088],
+      [0.112, 0.165],
+    ];
+    for (let i = 0; i < pulses.length; i++) {
+      const start = now + pulses[i][0];
+      const dur = pulses[i][1];
+
+      // Fundamental 1180 Hz lock tone
+      const oscA = ctx.createOscillator();
+      const lpA = ctx.createBiquadFilter();
+      const gainA = ctx.createGain();
+      oscA.type = 'sawtooth';
+      oscA.frequency.setValueAtTime(1180, start);
+      lpA.type = 'lowpass';
+      lpA.frequency.value = 3200;
+      gainA.gain.setValueAtTime(0.001, start);
+      gainA.gain.linearRampToValueAtTime(i === 1 ? 0.155 : 0.135, start + 0.005);
+      gainA.gain.exponentialRampToValueAtTime(0.0008, start + dur);
+      oscA.connect(lpA);
+      lpA.connect(gainA);
+      gainA.connect(dest);
+      oscA.start(start);
+      oscA.stop(start + dur + 0.012);
+
+      // Piercing fifth-harmonic 1770 Hz twin chime
+      const oscB = ctx.createOscillator();
+      const gainB = ctx.createGain();
+      oscB.type = 'sine';
+      oscB.frequency.setValueAtTime(1770, start);
+      gainB.gain.setValueAtTime(0.001, start);
+      gainB.gain.linearRampToValueAtTime(i === 1 ? 0.145 : 0.12, start + 0.005);
+      gainB.gain.exponentialRampToValueAtTime(0.0008, start + dur);
+      oscB.connect(gainB);
+      gainB.connect(dest);
+      oscB.start(start);
+      oscB.stop(start + dur + 0.012);
     }
   }
 

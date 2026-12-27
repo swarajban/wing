@@ -11,7 +11,13 @@ export const DEFAULT_MECHANICS: MechanicsToggles = {
 
 type PresetFields = Omit<
   FlightTuning,
-  'arena' | 'invertY' | 'sFoilAutoOpen' | 'graphicsQuality' | 'audioEnabled' | 'mechanics'
+  | 'arena'
+  | 'invertY'
+  | 'sFoilAutoOpen'
+  | 'graphicsQuality'
+  | 'audioEnabled'
+  | 'hapticsEnabled'
+  | 'mechanics'
 >;
 
 export const FLIGHT_PRESETS: Record<FlightPresetId, PresetFields> = {
@@ -89,6 +95,7 @@ export function createDefaultTuning(): FlightTuning {
     sFoilAutoOpen: true,
     graphicsQuality: 'high',
     audioEnabled: true,
+    hapticsEnabled: true,
     mechanics: { ...DEFAULT_MECHANICS },
   };
 }

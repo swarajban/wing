@@ -95,6 +95,12 @@ function transformGeo(
   return geo;
 }
 
+function setShadowFlags(mesh: THREE.Mesh, cast = true, receive = true): THREE.Mesh {
+  mesh.castShadow = cast;
+  mesh.receiveShadow = receive;
+  return mesh;
+}
+
 interface LoftSection {
   z: number;
   /** Counter-clockwise XY points when viewed from +Z looking toward -Z */
@@ -192,7 +198,14 @@ function createLoftedHull(
       const jNext = (j + 1) % ringCount;
       const p0: [number, number, number] = [first.ring[j][0], first.ring[j][1], first.z];
       const p1: [number, number, number] = [first.ring[jNext][0], first.ring[jNext][1], first.z];
-      pushTri(center, p1, p0, [0.5, 0.5], [0.5 + p1[0] * 0.2, 0.5 + p1[1] * 0.2], [0.5 + p0[0] * 0.2, 0.5 + p0[1] * 0.2]);
+      pushTri(
+        center,
+        p1,
+        p0,
+        [0.5, 0.5],
+        [0.5 + p1[0] * 0.2, 0.5 + p1[1] * 0.2],
+        [0.5 + p0[0] * 0.2, 0.5 + p0[1] * 0.2],
+      );
     }
   }
 
@@ -206,7 +219,14 @@ function createLoftedHull(
       const jNext = (j + 1) % ringCount;
       const p0: [number, number, number] = [last.ring[j][0], last.ring[j][1], last.z];
       const p1: [number, number, number] = [last.ring[jNext][0], last.ring[jNext][1], last.z];
-      pushTri(center, p0, p1, [0.5, 0.5], [0.5 + p0[0] * 0.2, 0.5 + p0[1] * 0.2], [0.5 + p1[0] * 0.2, 0.5 + p1[1] * 0.2]);
+      pushTri(
+        center,
+        p0,
+        p1,
+        [0.5, 0.5],
+        [0.5 + p0[0] * 0.2, 0.5 + p0[1] * 0.2],
+        [0.5 + p1[0] * 0.2, 0.5 + p1[1] * 0.2],
+      );
     }
   }
 
@@ -254,7 +274,6 @@ function createMuzzleFlashTexture(): THREE.CanvasTexture {
   const cx = size * 0.5;
   const cy = size * 0.5;
 
-  // Radial plasma bloom
   const rad = ctx.createRadialGradient(cx, cy, 0, cx, cy, size * 0.48);
   rad.addColorStop(0.0, 'rgba(255,255,255,1.0)');
   rad.addColorStop(0.22, 'rgba(175,248,255,0.95)');
@@ -263,7 +282,6 @@ function createMuzzleFlashTexture(): THREE.CanvasTexture {
   ctx.fillStyle = rad;
   ctx.fillRect(0, 0, size, size);
 
-  // Crisp 4-point laser cross flare
   ctx.save();
   ctx.translate(cx, cy);
   for (let i = 0; i < 2; i++) {
@@ -286,7 +304,9 @@ function createMuzzleFlashTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Custom GLSL ShaderMaterial for electric-cyan Mach shock-diamond afterburner plumes.
+ * Custom GLSL ShaderMaterial for photographic translucent Mach shock-diamond exhaust plumes:
+ * wispy pale-blue outer supersonic sheath + 3 crisp internal bright cyan shock diamonds
+ * with controlled HDR output so the dark metallic nozzle lips stay razor-sharp under bloom.
  */
 function createPlumeShaderMaterial(seed: number): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -313,10 +333,13 @@ function createPlumeShaderMaterial(seed: number): THREE.ShaderMaterial {
         vUv = uv;
         vec3 pos = position;
 
-        // Subtle high-frequency jet exhaust flutter along the plume tail
+        // Subtle high-frequency supersonic shear flutter along plume tail
         float t = uv.y;
-        float wave = sin(t * 16.0 - uTime * 42.0 + uSeed) * 0.032 + cos(t * 27.0 - uTime * 65.0 + uSeed * 2.1) * 0.018;
-        float flare = 1.0 + wave * smoothstep(0.05, 0.85, t) * (0.7 + uThrottle * 0.6 + uBoost * 0.8);
+        float wave = sin(t * 19.0 - uTime * 46.0 + uSeed) * 0.028
+                   + cos(t * 31.0 - uTime * 68.0 + uSeed * 1.9) * 0.015;
+        // Slight Mach pinch right behind nozzle mouth, then smooth expansion & taper
+        float pinch = 1.0 - 0.14 * exp(-pow((t - 0.14) * 9.0, 2.0));
+        float flare = pinch * (1.0 + wave * smoothstep(0.06, 0.85, t) * (0.65 + uThrottle * 0.45 + uBoost * 0.65));
         pos.xy *= flare;
 
         vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
@@ -335,40 +358,50 @@ function createPlumeShaderMaterial(seed: number): THREE.ShaderMaterial {
       uniform float uSeed;
 
       void main() {
-        float t = clamp(vUv.y, 0.0, 1.0); // 0 = nozzle exit, 1 = tail tip
+        float t = clamp(vUv.y, 0.0, 1.0); // 0 = recessed inside nozzle exit, 1 = wispy tail tip
 
-        // Soft cylindrical edge falloff so plume has no harsh polygon silhouette
-        float facing = abs(dot(normalize(vNormal), normalize(vViewDir)));
-        float coreFalloff = pow(facing, 0.9);
-        float hotCore = pow(facing, 2.6);
+        // Smooth cylindrical falloff tuned so plumes & Mach shock diamonds read cleanly from BOTH
+        // 3/4 hero angles and directly behind in chase camera
+        float facing = clamp(abs(dot(normalize(vNormal), normalize(vViewDir))), 0.0, 1.0);
+        float outerSheath = mix(0.32, 1.0, pow(facing, 0.92));
+        float innerAxis = mix(0.26, 1.0, pow(facing, 1.85));
 
-        // Animated Mach shock-diamond standing pressure rings
-        float shockFreq = mix(22.0, 32.0, uBoost);
-        float shockWave = 0.5 + 0.5 * cos(t * shockFreq - uTime * 34.0 + uSeed);
-        float machDiamonds = pow(shockWave, 3.4) * smoothstep(0.02, 0.14, t) * smoothstep(0.95, 0.18, t);
+        // Subtle animated wispy gas filaments streaming down the exhaust cone
+        float angle = vUv.x * 6.2831853;
+        float wisp = 0.78 + 0.22 * sin(angle * 5.0 + t * 14.0 - uTime * 28.0 + uSeed)
+                          * cos(angle * 3.0 - t * 9.0 + uTime * 20.0);
 
-        // High-frequency plasma flicker
-        float flicker = 0.88 + 0.12 * sin(uTime * 54.0 + uSeed * 7.3 + t * 9.0);
+        // 3 crisp discrete internal Mach shock diamonds along the exhaust stream
+        float jitter = sin(uTime * 38.0 + uSeed * 4.1) * 0.012;
+        float d1 = exp(-pow((t - (0.14 + jitter)) / 0.055, 2.0));
+        float d2 = exp(-pow((t - (0.37 - jitter)) / 0.072, 2.0)) * 0.78;
+        float d3 = exp(-pow((t - (0.62 + jitter * 0.7)) / 0.088, 2.0)) * 0.52;
+        float shockDiamonds = (d1 + d2 + d3) * innerAxis * (0.92 + uBoost * 0.65);
 
-        // Axial fade: hot mouth, smooth tapered trail
-        float throat = exp(-t * 6.5);
-        float trail = pow(max(1.0 - t, 0.0), 1.55);
+        // Smooth entry fade inside nozzle lip + gradual translucent tail dissipation
+        float entryMask = smoothstep(0.0, 0.05, t);
+        float tailFade = pow(max(1.0 - t, 0.0), 1.45) * smoothstep(1.0, 0.76, t);
+        float throatGlow = exp(-t * 8.5) * innerAxis * 0.48;
 
-        float intensity = (trail * 0.72 + throat * 1.15 + machDiamonds * (0.85 + uBoost * 0.75))
-          * coreFalloff * flicker * (0.45 + uThrottle * 0.62 + uBoost * 0.45);
+        float flicker = 0.92 + 0.08 * sin(uTime * 52.0 + uSeed * 6.7 + t * 8.0);
+        float power = (0.58 + uThrottle * 0.48 + uBoost * 0.38) * flicker;
 
-        // Electric cyan core -> deep plasma blue outer sheath -> incandescent white throat & diamonds
-        vec3 outerBlue = vec3(0.04, 0.44, 1.0);
-        vec3 midCyan = vec3(0.18, 0.86, 1.0);
-        vec3 whiteHot = vec3(0.88, 0.99, 1.0);
+        // Translucent pale-blue/ice-cyan sheath -> bright electric-cyan shock cores
+        vec3 paleBlueSheath = vec3(0.24, 0.60, 0.98);
+        vec3 electricCyan = vec3(0.32, 0.88, 1.0);
+        vec3 shockWhite = vec3(0.86, 0.98, 1.0);
 
-        vec3 col = mix(outerBlue, midCyan, clamp(hotCore * 1.15 + (1.0 - t) * 0.4, 0.0, 1.0));
-        float whiteFactor = clamp((throat * 0.95 + machDiamonds * 0.85) * hotCore + uBoost * 0.25 * (1.0 - t), 0.0, 1.0);
-        col = mix(col, whiteHot, whiteFactor);
+        float sheathDensity = tailFade * outerSheath * wisp * 0.58 * entryMask;
+        float coreDensity = (throatGlow + shockDiamonds * 0.95) * entryMask;
 
-        float alpha = clamp(intensity * 1.15, 0.0, 1.0) * smoothstep(1.0, 0.82, t);
+        vec3 col = paleBlueSheath * sheathDensity * 1.05
+                 + mix(electricCyan, shockWhite, clamp(shockDiamonds * 0.9 + throatGlow * 0.5, 0.0, 1.0)) * coreDensity * 1.25;
+
+        col *= power;
+
+        float alpha = clamp((sheathDensity * 0.9 + coreDensity * 0.98) * power, 0.0, 0.86);
         if (alpha < 0.004) discard;
-        gl_FragColor = vec4(col * intensity * 1.35, alpha);
+        gl_FragColor = vec4(col, alpha);
       }
     `,
   });
@@ -414,7 +447,6 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
       uniform float uFlash;
       uniform float uRecharge;
 
-      // Exact 2D hexagonal tiling distance to nearest cell border
       float hexEdge(vec2 p) {
         vec2 r = vec2(1.0, 1.7320508);
         vec2 h = r * 0.5;
@@ -447,12 +479,10 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
 
         float hex = triplanarHex(vUnitPos, vLocalNormal, 11.5);
 
-        // Impact ripple wave propagating across hull during shieldFlash
         float rippleWave = 0.5 + 0.5 * sin(length(vUnitPos.xy) * 10.0 - vUnitPos.z * 7.5 - uTime * 20.0);
         float rippleBand = pow(rippleWave, 2.2);
         float flashEnergy = uFlash * (0.28 + 0.72 * rippleBand) * (0.35 + hex * 1.25 + fresnel * 1.15);
 
-        // Soft pulsing cyan recharge scan wave sweeping along the fuselage
         float scan = 0.5 + 0.5 * sin(vUnitPos.z * 5.2 + uTime * 4.8);
         float pulse = 0.55 + 0.45 * sin(uTime * 3.4);
         float rechargeEnergy = uRecharge * (0.14 + 0.24 * scan) * pulse * (0.22 + hex * 0.95 + fresnel * 0.85);
@@ -471,123 +501,142 @@ function createHexShieldMaterial(): THREE.ShaderMaterial {
 }
 
 /**
- * Builds the VX-9 Valkyrie hero interceptor rig:
- * - Sculpted chisel-nose fuselage + crimson flank stripes
- * - Faceted dark-tinted glass cockpit canopy with titanium frame & warm-amber console
- * - Exposed recessed dorsal mechanical spine bay (hero chase-cam detail)
- * - Four articulated swept split-delta S-foil wings with inner actuators & twin-collar wingtip laser cannons
- * - Twin canted dorsal & ventral stabilizer fins
- * - Four tightly clustered burnt-titanium afterburner nozzles with custom GLSL Mach shock-diamond plumes
+ * Builds the VX-9 Valkyrie practical studio-model hero interceptor rig:
+ * - Multi-tone weathered brushed titanium hull with Sobel tangent-space normal maps & real-time self-shadowing
+ * - Chipped faded crimson-orange squadron markings on nose cheeks & outer wingtips
+ * - Sculpted faceted dark smoked glass cockpit canopy with thick weathered titanium struts & pilot interior
+ * - Deep exposed dorsal mechanical spine trench with circular turbine vent rings & twin coolant manifolds
+ * - Four articulated swept split-delta S-foils packed with recessed inboard weapon/hydraulic bays & twin-collar cannons
+ * - Twin canted dorsal & ventral beveled stabilizer fins
+ * - Four stepped scorched gunmetal-titanium ribbed engine nacelles with recessed dark bells,
+ *   tight electric-cyan turbine cores & translucent Mach shock-diamond GLSL plumes
  * - Halo-style hexagonal energy shield shell
  */
 export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   const group = new THREE.Group();
   group.name = 'VX9_Valkyrie';
 
-  // --- Shared PBR Material Library ---
+  // --- Shared IMAX-Grade PBR Material Library ---
   const hullMaps = createHullPBRMaps({
-    baseHex: '#9da4ab',
-    darkHex: '#3e454d',
-    accentHex: '#bf422b',
-    grime: 0.74,
+    baseHex: '#a5abb1',
+    darkHex: '#434a52',
+    accentHex: '#b54534',
+    grime: 0.78,
+    mode: 'hull',
   });
+
+  // Dedicated weathered chipped crimson-orange squadron paint PBR maps (matte paint + raw silver edge chips)
+  const accentMaps = createHullPBRMaps({
+    baseHex: '#b54534',
+    darkHex: '#8d3426',
+    accentHex: '#b54534',
+    grime: 0.8,
+    mode: 'accent',
+  });
+
+  const normalScaleArmor = new THREE.Vector2(1.15, 1.15);
 
   const hullMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: hullMaps.map,
-    bumpMap: hullMaps.bumpMap,
-    bumpScale: 0.032,
+    normalMap: hullMaps.normalMap,
+    normalScale: normalScaleArmor,
     roughnessMap: hullMaps.roughnessMap,
     roughness: 1.0,
     metalnessMap: hullMaps.metalnessMap,
     metalness: 1.0,
     envMap,
-    envMapIntensity: 1.25,
+    envMapIntensity: 0.92,
   });
 
-  // Weathered crimson-orange squadron markings sharing hull wear maps
+  // Weathered chipped faded crimson-orange squadron markings (#b54534)
   const accentMat = new THREE.MeshStandardMaterial({
-    color: 0xc8432b,
-    bumpMap: hullMaps.bumpMap,
-    bumpScale: 0.022,
-    roughnessMap: hullMaps.roughnessMap,
-    roughness: 0.88,
-    metalness: 0.24,
+    color: 0xffffff,
+    map: accentMaps.map,
+    normalMap: accentMaps.normalMap,
+    normalScale: new THREE.Vector2(1.1, 1.1),
+    roughnessMap: accentMaps.roughnessMap,
+    roughness: 1.0,
+    metalnessMap: accentMaps.metalnessMap,
+    metalness: 1.0,
     envMap,
-    envMapIntensity: 0.95,
+    envMapIntensity: 0.85,
   });
 
-  // Dark weathered gunmetal armor, recessed vents, wing-root hinge drums & spine floor
+  // Dark oil-washed gunmetal armor, inboard cannon breeches, recessed vents & spine bay floor
   const darkMetalMat = new THREE.MeshStandardMaterial({
-    color: 0x343a42,
-    bumpMap: hullMaps.bumpMap,
-    bumpScale: 0.028,
+    color: 0x363c44,
+    normalMap: hullMaps.normalMap,
+    normalScale: normalScaleArmor,
     roughnessMap: hullMaps.roughnessMap,
-    roughness: 0.72,
-    metalness: 0.82,
-    envMap,
-    envMapIntensity: 1.15,
-  });
-
-  // High-metalness machined titanium/steel conduits & actuators (dorsal spine & wing split gap)
-  const greebleMetalMat = new THREE.MeshStandardMaterial({
-    color: 0x8a939e,
-    bumpMap: hullMaps.bumpMap,
-    bumpScale: 0.018,
-    roughness: 0.34,
-    metalness: 0.92,
-    envMap,
-    envMapIntensity: 1.5,
-  });
-
-  // Armored titanium cockpit canopy frame struts
-  const frameMat = new THREE.MeshStandardMaterial({
-    color: 0x767e87,
-    bumpMap: hullMaps.bumpMap,
-    bumpScale: 0.018,
-    roughness: 0.42,
+    roughness: 0.78,
     metalness: 0.84,
     envMap,
-    envMapIntensity: 1.35,
+    envMapIntensity: 0.96,
   });
 
-  // Dark-tinted faceted cockpit glass canopy
-  const glassMat = new THREE.MeshPhysicalMaterial({
-    color: 0x0d1722,
-    metalness: 0.2,
-    roughness: 0.08,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.05,
+  // Machined brushed titanium/steel hydraulic rods, braided conduits, turbine rings & actuator collars
+  const greebleMetalMat = new THREE.MeshStandardMaterial({
+    color: 0x8f97a1,
+    normalMap: hullMaps.normalMap,
+    normalScale: new THREE.Vector2(1.0, 1.0),
+    roughnessMap: hullMaps.roughnessMap,
+    roughness: 0.46,
+    metalness: 0.88,
     envMap,
-    envMapIntensity: 2.4,
-    transparent: true,
-    opacity: 0.84,
+    envMapIntensity: 1.08,
   });
 
-  // Warm-amber cockpit instrument console glow
+  // Thick weathered titanium cockpit canopy frame struts
+  const frameMat = new THREE.MeshStandardMaterial({
+    color: 0x8e959d,
+    normalMap: hullMaps.normalMap,
+    normalScale: normalScaleArmor,
+    roughnessMap: hullMaps.roughnessMap,
+    roughness: 0.56,
+    metalness: 0.8,
+    envMap,
+    envMapIntensity: 0.98,
+  });
+
+  // Sculpted angular dark smoked glass cockpit canopy panes
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: 0x0a131c,
+    metalness: 0.16,
+    roughness: 0.06,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.04,
+    envMap,
+    envMapIntensity: 2.6,
+    transparent: true,
+    opacity: 0.86,
+  });
+
+  // Subtle warm-amber cockpit console & diagnostic micro-LED material
   const amberGlowMat = new THREE.MeshStandardMaterial({
-    color: 0xffb35c,
-    emissive: 0xff8c24,
-    emissiveIntensity: 1.8,
-    roughness: 0.3,
+    color: 0xffbc68,
+    emissive: 0xff8a24,
+    emissiveIntensity: 1.15,
+    roughness: 0.35,
     metalness: 0.1,
   });
 
-  // Tiny cyan telemetry LEDs in the dorsal spine bay
+  // Restrained pinpoint cyan diagnostic micro-LEDs in the dorsal spine bay
   const statusCyanMat = new THREE.MeshStandardMaterial({
-    color: 0x88f4ff,
-    emissive: 0x26d8ff,
-    emissiveIntensity: 2.0,
-    roughness: 0.2,
+    color: 0x8cf4ff,
+    emissive: 0x2fd8ff,
+    emissiveIntensity: 1.25,
+    roughness: 0.25,
     metalness: 0.1,
   });
 
   // Laser cannon barrel material (subtly warms emissive when laserHeat rises)
   const barrelMat = new THREE.MeshStandardMaterial({
-    color: 0x5c646f,
-    bumpMap: hullMaps.bumpMap,
-    bumpScale: 0.016,
-    roughness: 0.36,
+    color: 0x4f5660,
+    normalMap: hullMaps.normalMap,
+    normalScale: new THREE.Vector2(1.05, 1.05),
+    roughnessMap: hullMaps.roughnessMap,
+    roughness: 0.42,
     metalness: 0.9,
     emissive: new THREE.Color(0xff4a18),
     emissiveIntensity: 0.0,
@@ -595,24 +644,34 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     envMapIntensity: 1.35,
   });
 
-  // Heat-blued burnt-titanium outer engine nozzle cowls
+  // Heat-blued dark scorched gunmetal-titanium outer engine nozzle cowls
   const nozzleOuterMat = new THREE.MeshStandardMaterial({
-    color: 0x2a303c,
-    bumpMap: hullMaps.bumpMap,
-    bumpScale: 0.025,
+    color: 0x3b424c,
+    normalMap: hullMaps.normalMap,
+    normalScale: new THREE.Vector2(1.2, 1.2),
+    roughnessMap: hullMaps.roughnessMap,
     roughness: 0.32,
-    metalness: 0.92,
+    metalness: 0.88,
     envMap,
-    envMapIntensity: 1.6,
+    envMapIntensity: 1.55,
   });
 
-  // Incandescent electric-cyan inner turbine core
+  // Deeply recessed matte-charcoal scorched interior nozzle bell liner (frames cyan core crisply!)
+  const nozzleInnerWallMat = new THREE.MeshStandardMaterial({
+    color: 0x151920,
+    roughness: 0.66,
+    metalness: 0.74,
+    envMap,
+    envMapIntensity: 0.55,
+  });
+
+  // Controlled incandescent electric-cyan inner turbine core (tight jewel-like glow without blowing out rim)
   const nozzleCoreMat = new THREE.MeshStandardMaterial({
-    color: 0xdffcff,
-    emissive: 0x35d8ff,
-    emissiveIntensity: 2.8,
-    roughness: 0.15,
-    metalness: 0.1,
+    color: 0x8aefff,
+    emissive: 0x38d9ff,
+    emissiveIntensity: 1.45,
+    roughness: 0.2,
+    metalness: 0.08,
   });
 
   // =========================================================================
@@ -620,22 +679,14 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   // =========================================================================
   const hullGeos: THREE.BufferGeometry[] = [];
 
-  // Primary multi-section sculpted fuselage from chisel nose (-6.2) to rear engine bulkhead (+4.85)
   const mainBodyGeo = createLoftedHull(
     [
-      // Chisel nose tip transition
       { z: -5.65, ring: octRing(0.32, 0.2, 0.2, 0.2, 0.06, -0.08, -0.22) },
-      // Forward tapered nose
       { z: -4.2, ring: octRing(0.62, 0.38, 0.36, 0.42, 0.14, -0.18, -0.44) },
-      // Pre-cockpit nose shoulder
       { z: -2.65, ring: octRing(0.95, 0.56, 0.52, 0.62, 0.22, -0.26, -0.58) },
-      // Mid-cockpit muscular cheek strakes
       { z: -0.7, ring: octRing(1.22, 0.72, 0.68, 0.68, 0.28, -0.32, -0.68) },
-      // Aft cockpit / wing-root fuselage waist
       { z: 0.75, ring: octRing(1.32, 0.86, 0.76, 0.76, 0.34, -0.36, -0.74) },
-      // Aft spine fuselage body
       { z: 3.35, ring: octRing(1.36, 0.98, 0.84, 0.84, 0.38, -0.42, -0.82) },
-      // Rear quad-engine housing flare
       { z: 4.82, ring: octRing(1.24, 0.88, 0.86, 0.94, 0.48, -0.48, -0.92) },
     ],
     true,
@@ -659,7 +710,7 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
 
       const railGeo = scaleUVs(
         new THREE.ExtrudeGeometry(railShape, {
-          depth: 3.95,
+          depth: 3.98,
           bevelEnabled: true,
           bevelThickness: 0.05,
           bevelSize: 0.04,
@@ -668,7 +719,7 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
         0.32,
         0.32,
       );
-      hullGeos.push(transformGeo(railGeo, [0.52, 0.66, 0.56]));
+      hullGeos.push(transformGeo(railGeo, [0.52, 0.66, 0.54]));
     } else {
       const leftShape = new THREE.Shape();
       leftShape.moveTo(0, 0);
@@ -681,7 +732,7 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
 
       const lGeo = scaleUVs(
         new THREE.ExtrudeGeometry(leftShape, {
-          depth: 3.95,
+          depth: 3.98,
           bevelEnabled: true,
           bevelThickness: 0.05,
           bevelSize: 0.04,
@@ -690,42 +741,54 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
         0.32,
         0.32,
       );
-      hullGeos.push(transformGeo(lGeo, [-0.52, 0.66, 0.56]));
+      hullGeos.push(transformGeo(lGeo, [-0.52, 0.66, 0.54]));
     }
 
-    // Armored forward nose cheek strakes (giving the crisp faceted stealth chine)
+    // Armored forward nose cheek strakes (faceted stealth chine)
     const strake = scaleUVs(new THREE.BoxGeometry(0.18, 0.32, 3.65), 0.5, 0.5);
     hullGeos.push(transformGeo(strake, [side * 0.82, -0.02, -2.6], [0, side * -0.17, side * 0.12]));
+
+    // Sculpted rear engine nacelle shoulder fairings tying fuselage cleanly into the 4 nozzles
+    const shoulderFairing = scaleUVs(new THREE.BoxGeometry(0.38, 0.42, 1.32), 0.4, 0.4);
+    hullGeos.push(transformGeo(shoulderFairing, [side * 1.04, 0.42, 4.18], [0, side * 0.08, side * -0.22]));
   }
 
-  // Forward armored nose deck ridge plate
+  // Forward armored nose deck ridge plate + twin sensor panel blisters
   const noseDeck = scaleUVs(new THREE.BoxGeometry(0.48, 0.12, 2.75), 0.4, 0.4);
   hullGeos.push(transformGeo(noseDeck, [0, 0.46, -4.08], [0.135, 0, 0]));
+  hullGeos.push(transformGeo(scaleUVs(new THREE.BoxGeometry(0.32, 0.06, 0.68), 0.5, 0.5), [0, 0.57, -3.15], [0.12, 0, 0]));
 
-  const fuselageMesh = new THREE.Mesh(mergeGeometries(hullGeos), hullMat);
+  const fuselageMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(hullGeos), hullMat), true, true);
   fuselageMesh.name = 'Fuselage_Armor';
   group.add(fuselageMesh);
 
   // =========================================================================
-  // 2. CRIMSON-ORANGE FUSELAGE FLANK SQUADRON STRIPES
+  // 2. CHIPPED CRIMSON-ORANGE FUSELAGE NOSE-CHEEK SQUADRON STRIPES
   // =========================================================================
   const flankAccentGeos: THREE.BufferGeometry[] = [];
   for (const side of [-1, 1] as const) {
-    // Tapered diagonal crimson-orange stripe along both side cheeks matching concept art
-    const stripe = new THREE.BoxGeometry(0.05, 0.22, 3.45);
+    // Tapered weathered crimson racing stripe running along both fuselage nose cheeks
+    const stripe = scaleUVs(new THREE.BoxGeometry(0.042, 0.24, 3.55), 0.5, 0.65);
     flankAccentGeos.push(
-      transformGeo(stripe, [side * 0.91, 0.03, -2.45], [-0.045, side * -0.17, side * 0.12]),
+      transformGeo(stripe, [side * 0.915, 0.03, -2.42], [-0.045, side * -0.17, side * 0.12]),
     );
-    // Secondary rear flank hash block near wing intake
-    const hashBar = new THREE.BoxGeometry(0.06, 0.18, 0.62);
-    flankAccentGeos.push(transformGeo(hashBar, [side * 1.24, 0.08, 0.15], [0, side * -0.05, 0]));
+    // Forward nose-top crimson hash patch (visible in reference art ahead of cockpit!)
+    const nosePatch = scaleUVs(new THREE.BoxGeometry(0.16, 0.018, 0.44), 0.6, 0.6);
+    flankAccentGeos.push(transformGeo(nosePatch, [side * 0.2, 0.51, -3.88], [0.135, 0, side * -0.12]));
+    // Secondary aft flank squadron hash block ahead of wing-root turbine drum
+    const hashBar = scaleUVs(new THREE.BoxGeometry(0.05, 0.2, 0.56), 0.5, 0.5);
+    flankAccentGeos.push(transformGeo(hashBar, [side * 1.245, 0.06, 0.18], [0, side * -0.05, 0]));
   }
-  const flankAccentMesh = new THREE.Mesh(mergeGeometries(flankAccentGeos), accentMat);
+  const flankAccentMesh = setShadowFlags(
+    new THREE.Mesh(mergeGeometries(flankAccentGeos), accentMat),
+    false,
+    true,
+  );
   flankAccentMesh.name = 'Fuselage_SquadronStripes';
   group.add(flankAccentMesh);
 
   // =========================================================================
-  // 3. DARK GUNMETAL CHISEL NOSE CAP, CHIN INTAKES, WING-ROOT HINGE DRUMS & SPINE FLOOR
+  // 3. DARK GUNMETAL CHISEL NOSE CAP, HINGE DRUMS, VENTRAL BAY & SPINE TRENCH
   // =========================================================================
   const darkGeos: THREE.BufferGeometry[] = [];
 
@@ -742,46 +805,50 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   );
   darkGeos.push(noseCap);
 
-  // Recessed chin sensor scoop & side intake vents
+  // Recessed chin sensor scoop & side cheek intake louver vents
   darkGeos.push(transformGeo(new THREE.BoxGeometry(0.42, 0.16, 1.35), [0, -0.44, -4.15], [-0.14, 0, 0]));
   for (const side of [-1, 1] as const) {
-    // Forward recessed chin/cheek louver vents
     darkGeos.push(
-      transformGeo(new THREE.BoxGeometry(0.14, 0.18, 1.1), [side * 0.54, -0.22, -4.35], [0, side * -0.18, 0]),
+      transformGeo(new THREE.BoxGeometry(0.14, 0.18, 1.12), [side * 0.54, -0.22, -4.35], [0, side * -0.18, 0]),
     );
 
     // Muscular ribbed cylindrical wing-root turbine / S-foil hinge housings (matching concept art!)
     darkGeos.push(
-      transformGeo(new THREE.CylinderGeometry(0.56, 0.62, 2.95, 16), [side * 1.48, 0.0, 2.55], [Math.PI * 0.5, 0, 0]),
+      transformGeo(new THREE.CylinderGeometry(0.56, 0.62, 2.95, 18), [side * 1.48, 0.0, 2.55], [Math.PI * 0.5, 0, 0]),
     );
-    // Forward intake ring lip on hinge housing
+    // Forward beveled intake ring lip on hinge drum
     darkGeos.push(
-      transformGeo(new THREE.CylinderGeometry(0.48, 0.58, 0.42, 16), [side * 1.48, 0.0, 0.92], [Math.PI * 0.5, 0, 0]),
+      transformGeo(new THREE.CylinderGeometry(0.46, 0.58, 0.44, 18), [side * 1.48, 0.0, 0.92], [Math.PI * 0.5, 0, 0]),
     );
-    // Rear tapered bearing cap on hinge housing
+    // Rear tapered bearing cap on hinge drum
     darkGeos.push(
-      transformGeo(new THREE.CylinderGeometry(0.6, 0.42, 0.52, 16), [side * 1.48, 0.0, 4.25], [Math.PI * 0.5, 0, 0]),
+      transformGeo(new THREE.CylinderGeometry(0.6, 0.4, 0.54, 18), [side * 1.48, 0.0, 4.26], [Math.PI * 0.5, 0, 0]),
     );
   }
 
   // Ventral ordnance bay fairing (missile / proton bomb launcher)
   darkGeos.push(transformGeo(new THREE.BoxGeometry(0.66, 0.24, 2.05), [0, -0.74, -0.65]));
-  darkGeos.push(transformGeo(new THREE.CylinderGeometry(0.14, 0.16, 0.55, 10), [0, -0.82, -1.55], [Math.PI * 0.5, 0, 0]));
+  darkGeos.push(
+    transformGeo(new THREE.CylinderGeometry(0.14, 0.16, 0.55, 10), [0, -0.82, -1.55], [Math.PI * 0.5, 0, 0]),
+  );
 
-  // Recessed dorsal mechanical spine trench floor & bulkheads
-  darkGeos.push(transformGeo(new THREE.BoxGeometry(1.04, 0.14, 4.02), [0, 0.64, 2.5]));
-  darkGeos.push(transformGeo(new THREE.BoxGeometry(1.06, 0.34, 0.18), [0, 0.82, 4.48]));
+  // Deep recessed dorsal mechanical spine trench floor, recessed turbine wells & bulkheads
+  darkGeos.push(transformGeo(new THREE.BoxGeometry(1.04, 0.14, 4.05), [0, 0.64, 2.5]));
+  darkGeos.push(transformGeo(new THREE.BoxGeometry(1.06, 0.36, 0.2), [0, 0.82, 4.48]));
+  // Dark inner recess discs inside the two dorsal circular turbine vent bays
+  darkGeos.push(transformGeo(new THREE.CylinderGeometry(0.28, 0.28, 0.1, 16), [0, 0.74, 2.22]));
+  darkGeos.push(transformGeo(new THREE.CylinderGeometry(0.19, 0.19, 0.1, 14), [0, 0.74, 1.18]));
 
-  // Spine bay dark cross-brackets & reactor housing base
-  for (let z = 0.85; z <= 4.15; z += 0.55) {
-    darkGeos.push(transformGeo(new THREE.BoxGeometry(0.96, 0.1, 0.08), [0, 0.72, z]));
+  // Armored deck cross-ribs along the spine bay
+  for (let z = 0.82; z <= 4.18; z += 0.42) {
+    darkGeos.push(transformGeo(new THREE.BoxGeometry(0.98, 0.1, 0.075), [0, 0.72, z]));
   }
-  // Aft radiator louvers inside spine trench
-  for (let i = 0; i < 5; i++) {
-    darkGeos.push(transformGeo(new THREE.BoxGeometry(0.74, 0.08, 0.08), [0, 0.78, 3.62 + i * 0.16], [0.4, 0, 0]));
+  // Aft angled heat-exchanger radiator louvers inside spine trench
+  for (let i = 0; i < 6; i++) {
+    darkGeos.push(transformGeo(new THREE.BoxGeometry(0.76, 0.075, 0.07), [0, 0.78, 3.46 + i * 0.155], [0.42, 0, 0]));
   }
 
-  const darkMetalMesh = new THREE.Mesh(mergeGeometries(darkGeos), darkMetalMat);
+  const darkMetalMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(darkGeos), darkMetalMat), true, true);
   darkMetalMesh.name = 'Fuselage_DarkStructure';
   group.add(darkMetalMesh);
 
@@ -790,53 +857,73 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   // =========================================================================
   const spineGeos: THREE.BufferGeometry[] = [];
 
-  // Prominent circular reactor / astromech heat-sink ring assembly right behind cockpit (z = +2.15)
-  spineGeos.push(transformGeo(new THREE.CylinderGeometry(0.36, 0.4, 0.2, 18), [0, 0.78, 2.15]));
-  spineGeos.push(transformGeo(new THREE.TorusGeometry(0.31, 0.045, 8, 18), [0, 0.88, 2.15], [Math.PI * 0.5, 0, 0]));
-  spineGeos.push(transformGeo(new THREE.CylinderGeometry(0.18, 0.24, 0.16, 14), [0, 0.9, 2.15]));
+  // Primary circular reactor / turbine vent ring assembly (z = +2.22)
+  spineGeos.push(transformGeo(new THREE.CylinderGeometry(0.37, 0.41, 0.18, 18), [0, 0.77, 2.22]));
+  spineGeos.push(transformGeo(new THREE.TorusGeometry(0.32, 0.048, 8, 20), [0, 0.87, 2.22], [Math.PI * 0.5, 0, 0]));
+  spineGeos.push(transformGeo(new THREE.TorusGeometry(0.18, 0.028, 6, 16), [0, 0.89, 2.22], [Math.PI * 0.5, 0, 0]));
+  spineGeos.push(transformGeo(new THREE.CylinderGeometry(0.11, 0.15, 0.16, 12), [0, 0.88, 2.22]));
+  // Radial stator vanes across primary dorsal turbine ring
+  for (let k = 0; k < 4; k++) {
+    spineGeos.push(transformGeo(new THREE.BoxGeometry(0.56, 0.03, 0.032), [0, 0.86, 2.22], [0, (k * Math.PI) / 4, 0]));
+  }
 
-  // Forward secondary circular coolant drum (z = +1.12)
-  spineGeos.push(transformGeo(new THREE.CylinderGeometry(0.24, 0.27, 0.18, 14), [0, 0.77, 1.12]));
-  spineGeos.push(transformGeo(new THREE.TorusGeometry(0.2, 0.032, 8, 14), [0, 0.86, 1.12], [Math.PI * 0.5, 0, 0]));
+  // Forward secondary circular coolant turbine drum (z = +1.18)
+  spineGeos.push(transformGeo(new THREE.CylinderGeometry(0.25, 0.28, 0.16, 16), [0, 0.77, 1.18]));
+  spineGeos.push(transformGeo(new THREE.TorusGeometry(0.21, 0.034, 8, 16), [0, 0.86, 1.18], [Math.PI * 0.5, 0, 0]));
+  spineGeos.push(transformGeo(new THREE.CylinderGeometry(0.09, 0.11, 0.14, 10), [0, 0.87, 1.18]));
 
-  // Twin parallel brushed-titanium ribbed coolant conduits running full length of spine trench
+  // Twin parallel ribbed titanium coolant manifolds + braided conduits + collars along full spine
   for (const side of [-1, 1] as const) {
     spineGeos.push(
-      transformGeo(new THREE.CylinderGeometry(0.055, 0.055, 3.72, 10), [side * 0.36, 0.79, 2.48], [Math.PI * 0.5, 0, 0]),
+      transformGeo(new THREE.CylinderGeometry(0.056, 0.056, 3.76, 10), [side * 0.37, 0.79, 2.48], [Math.PI * 0.5, 0, 0]),
     );
-    // Secondary thin hydraulic line
+    // Secondary parallel hydraulic line
     spineGeos.push(
-      transformGeo(new THREE.CylinderGeometry(0.03, 0.03, 3.55, 8), [side * 0.23, 0.76, 2.52], [Math.PI * 0.5, 0, 0]),
+      transformGeo(new THREE.CylinderGeometry(0.032, 0.032, 3.6, 8), [side * 0.25, 0.76, 2.52], [Math.PI * 0.5, 0, 0]),
     );
-    // Cylindrical power cells aft of the reactor drum
+    // Clamping pipe collars along the main coolant manifolds
+    for (const cz of [0.92, 1.65, 2.75, 3.32, 3.98]) {
+      spineGeos.push(transformGeo(new THREE.TorusGeometry(0.064, 0.018, 6, 10), [side * 0.37, 0.79, cz]));
+    }
+    // Cylindrical auxiliary power cells aft of the reactor drum
     spineGeos.push(
-      transformGeo(new THREE.CylinderGeometry(0.11, 0.11, 0.62, 10), [side * 0.19, 0.81, 3.12], [Math.PI * 0.5, 0, 0]),
+      transformGeo(new THREE.CylinderGeometry(0.11, 0.11, 0.62, 12), [side * 0.19, 0.81, 3.06], [Math.PI * 0.5, 0, 0]),
     );
-    // Machined metallic collar rings on the wing-root hinge drums
-    for (const rz of [1.25, 1.85, 2.55, 3.25, 3.82]) {
-      spineGeos.push(
-        transformGeo(new THREE.TorusGeometry(0.585, 0.038, 8, 18), [side * 1.48, 0.0, rz]),
-      );
+    // Machined metallic cooling collar rings on the cylindrical wing-root hinge drums
+    for (const rz of [1.18, 1.62, 2.12, 2.62, 3.12, 3.62, 3.96]) {
+      spineGeos.push(transformGeo(new THREE.TorusGeometry(0.585, 0.036, 8, 20), [side * 1.48, 0.0, rz]));
     }
   }
 
-  const spineGreeblesMesh = new THREE.Mesh(mergeGeometries(spineGeos), greebleMetalMat);
+  // Transverse armored brace bridging between the two turbine rings
+  spineGeos.push(transformGeo(new THREE.BoxGeometry(0.88, 0.07, 0.16), [0, 0.84, 1.7]));
+  spineGeos.push(transformGeo(new THREE.BoxGeometry(0.88, 0.07, 0.14), [0, 0.84, 2.7]));
+
+  const spineGreeblesMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(spineGeos), greebleMetalMat), true, true);
   spineGreeblesMesh.name = 'DorsalSpine_Greebles';
   group.add(spineGreeblesMesh);
 
-  // Crisp glowing diagnostic telemetry LEDs along the dorsal spine bay
-  const ledGeos: THREE.BufferGeometry[] = [
-    transformGeo(new THREE.BoxGeometry(0.08, 0.03, 0.16), [-0.28, 0.84, 1.58]),
-    transformGeo(new THREE.BoxGeometry(0.08, 0.03, 0.16), [0.28, 0.84, 1.58]),
-    transformGeo(new THREE.CylinderGeometry(0.06, 0.06, 0.04, 10), [0, 0.99, 2.15]),
-    transformGeo(new THREE.BoxGeometry(0.14, 0.03, 0.06), [0, 0.85, 2.75]),
+  // Subtle pinpoint cyan & warm-amber diagnostic micro-LEDs in the dorsal spine bay
+  const cyanLedGeos: THREE.BufferGeometry[] = [
+    transformGeo(new THREE.BoxGeometry(0.055, 0.02, 0.11), [-0.29, 0.85, 1.68]),
+    transformGeo(new THREE.BoxGeometry(0.055, 0.02, 0.11), [0.29, 0.85, 1.68]),
+    transformGeo(new THREE.CylinderGeometry(0.042, 0.042, 0.03, 10), [0, 0.97, 2.22]),
   ];
-  const spineLedMesh = new THREE.Mesh(mergeGeometries(ledGeos), statusCyanMat);
-  spineLedMesh.name = 'DorsalSpine_LEDs';
-  group.add(spineLedMesh);
+  const spineCyanLedMesh = new THREE.Mesh(mergeGeometries(cyanLedGeos), statusCyanMat);
+  spineCyanLedMesh.name = 'DorsalSpine_LEDs';
+  group.add(spineCyanLedMesh);
+
+  const warmLedGeos: THREE.BufferGeometry[] = [
+    transformGeo(new THREE.BoxGeometry(0.085, 0.02, 0.045), [0, 0.86, 2.71]),
+    transformGeo(new THREE.BoxGeometry(0.04, 0.02, 0.04), [-0.2, 0.85, 1.18]),
+    transformGeo(new THREE.BoxGeometry(0.04, 0.02, 0.04), [0.2, 0.85, 1.18]),
+  ];
+  const spineWarmLedMesh = new THREE.Mesh(mergeGeometries(warmLedGeos), amberGlowMat);
+  spineWarmLedMesh.name = 'DorsalSpine_WarmLEDs';
+  group.add(spineWarmLedMesh);
 
   // =========================================================================
-  // 5. FACETED DARK-TINTED GLASS COCKPIT CANOPY + ARMOR FRAME + WARM CONSOLE
+  // 5. SCULPTED FACETED DARK SMOKED GLASS COCKPIT CANOPY + THICK TITANIUM FRAME
   // =========================================================================
   const canopyGlassGeo = createLoftedHull(
     [
@@ -890,70 +977,78 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     0.5,
     0.5,
   );
-  const canopyGlassMesh = new THREE.Mesh(canopyGlassGeo, glassMat);
+  const canopyGlassMesh = setShadowFlags(new THREE.Mesh(canopyGlassGeo, glassMat), false, true);
   canopyGlassMesh.name = 'Cockpit_Glass';
   group.add(canopyGlassMesh);
 
-  // Structural armored titanium canopy frame struts (matching angular multi-pane concept silhouette)
+  // Thick weathered titanium canopy struts (angular multi-pane studio silhouette)
   const frameGeos: THREE.BufferGeometry[] = [];
-  const addStrut = (p0: [number, number, number], p1: [number, number, number], r = 0.045) => {
+  const addStrut = (p0: [number, number, number], p1: [number, number, number], r = 0.05) => {
     const v0 = new THREE.Vector3(...p0);
     const v1 = new THREE.Vector3(...p1);
     const dir = new THREE.Vector3().subVectors(v1, v0);
     const len = dir.length();
     const mid = new THREE.Vector3().addVectors(v0, v1).multiplyScalar(0.5);
     const quat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
-    const box = new THREE.BoxGeometry(r * 2, len + r * 0.6, r * 1.7);
+    const box = scaleUVs(new THREE.BoxGeometry(r * 2.1, len + r * 0.65, r * 1.8), 0.5, 0.5);
     const mat = new THREE.Matrix4().compose(mid, quat, new THREE.Vector3(1, 1, 1));
     box.applyMatrix4(mat);
     frameGeos.push(box);
   };
 
-  // Top roof crossbars
-  addStrut([-0.25, 0.68, -2.7], [0.25, 0.68, -2.7], 0.045);
-  addStrut([-0.3, 1.22, -1.52], [0.3, 1.22, -1.52], 0.052);
-  addStrut([-0.36, 1.26, -0.58], [0.36, 1.26, -0.58], 0.055); // main heavy rollbar arch
-  addStrut([-0.37, 1.25, -0.16], [0.37, 1.25, -0.16], 0.055);
-  addStrut([-0.42, 0.98, 0.48], [0.42, 0.98, 0.48], 0.06);
+  // Top roof crossbars & heavy rollbar arch
+  addStrut([-0.25, 0.68, -2.7], [0.25, 0.68, -2.7], 0.05);
+  addStrut([-0.3, 1.22, -1.52], [0.3, 1.22, -1.52], 0.058);
+  addStrut([-0.36, 1.26, -0.58], [0.36, 1.26, -0.58], 0.062);
+  addStrut([-0.37, 1.25, -0.16], [0.37, 1.25, -0.16], 0.06);
+  addStrut([-0.42, 0.98, 0.48], [0.42, 0.98, 0.48], 0.066);
 
   for (const side of [-1, 1] as const) {
     // Windscreen diagonal A-pillars
-    addStrut([side * 0.24, 0.67, -2.7], [side * 0.3, 1.22, -1.52], 0.048);
+    addStrut([side * 0.24, 0.67, -2.7], [side * 0.3, 1.22, -1.52], 0.054);
     // Top longitudinal roof rails
-    addStrut([side * 0.3, 1.22, -1.52], [side * 0.37, 1.25, -0.16], 0.048);
+    addStrut([side * 0.3, 1.22, -1.52], [side * 0.37, 1.25, -0.16], 0.054);
     // Rear sloped C-pillars
-    addStrut([side * 0.37, 1.25, -0.16], [side * 0.42, 0.97, 0.48], 0.054);
-    // Lower canopy sill rails
-    addStrut([side * 0.45, 0.56, -2.7], [side * 0.55, 0.65, -1.52], 0.05);
-    addStrut([side * 0.55, 0.65, -1.52], [side * 0.61, 0.71, -0.16], 0.052);
-    addStrut([side * 0.61, 0.71, -0.16], [side * 0.57, 0.74, 0.48], 0.052);
+    addStrut([side * 0.37, 1.25, -0.16], [side * 0.42, 0.97, 0.48], 0.06);
+    // Lower armored canopy sill rails
+    addStrut([side * 0.45, 0.56, -2.7], [side * 0.55, 0.65, -1.52], 0.056);
+    addStrut([side * 0.55, 0.65, -1.52], [side * 0.61, 0.71, -0.16], 0.058);
+    addStrut([side * 0.61, 0.71, -0.16], [side * 0.57, 0.74, 0.48], 0.058);
     // Side angled mullions (front, mid rollbar, aft)
-    addStrut([side * 0.55, 0.65, -1.52], [side * 0.3, 1.22, -1.52], 0.044);
-    addStrut([side * 0.59, 0.69, -0.58], [side * 0.36, 1.26, -0.58], 0.05);
-    addStrut([side * 0.61, 0.71, -0.16], [side * 0.37, 1.25, -0.16], 0.048);
+    addStrut([side * 0.55, 0.65, -1.52], [side * 0.3, 1.22, -1.52], 0.05);
+    addStrut([side * 0.59, 0.69, -0.58], [side * 0.36, 1.26, -0.58], 0.056);
+    addStrut([side * 0.61, 0.71, -0.16], [side * 0.37, 1.25, -0.16], 0.054);
   }
 
-  // Rear armored canopy headrest bulkhead fairing tying into dorsal spine
-  frameGeos.push(transformGeo(new THREE.BoxGeometry(0.84, 0.24, 0.42), [0, 0.88, 0.42], [-0.36, 0, 0]));
+  // Rear armored headrest fairing tying canopy cleanly into the dorsal mechanical spine
+  frameGeos.push(
+    transformGeo(scaleUVs(new THREE.BoxGeometry(0.86, 0.25, 0.48), 0.4, 0.4), [0, 0.88, 0.4], [-0.36, 0, 0]),
+  );
 
-  const canopyFrameMesh = new THREE.Mesh(mergeGeometries(frameGeos), frameMat);
+  const canopyFrameMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(frameGeos), frameMat), true, true);
   canopyFrameMesh.name = 'Cockpit_Frame';
   group.add(canopyFrameMesh);
 
-  // Dark cockpit interior tub + pilot seat headrest + warm-amber illuminated avionics console
+  // Recessed cockpit interior tub + sculpted pilot ejection seat headrest, bolsters & glare shield
   const interiorTubGeos: THREE.BufferGeometry[] = [
     transformGeo(new THREE.BoxGeometry(0.76, 0.16, 2.2), [0, 0.64, -1.15]),
-    transformGeo(new THREE.BoxGeometry(0.34, 0.38, 0.22), [0, 0.88, -0.42], [-0.18, 0, 0]), // pilot seat headrest
-    transformGeo(new THREE.BoxGeometry(0.54, 0.18, 0.42), [0, 0.76, -1.78], [0.42, 0, 0]), // glare shield
+    // Sculpted pilot seat backrest & headrest silhouette visible through smoked glass
+    transformGeo(new THREE.BoxGeometry(0.32, 0.38, 0.18), [0, 0.87, -0.46], [-0.2, 0, 0]),
+    transformGeo(new THREE.BoxGeometry(0.22, 0.18, 0.16), [0, 1.07, -0.38], [-0.14, 0, 0]),
+    transformGeo(new THREE.BoxGeometry(0.08, 0.26, 0.24), [-0.21, 0.84, -0.54], [-0.18, 0.12, 0]),
+    transformGeo(new THREE.BoxGeometry(0.08, 0.26, 0.24), [0.21, 0.84, -0.54], [-0.18, -0.12, 0]),
+    // Forward instrument glare shield & HUD combiner frame
+    transformGeo(new THREE.BoxGeometry(0.54, 0.18, 0.44), [0, 0.76, -1.78], [0.42, 0, 0]),
   ];
-  const cockpitInteriorMesh = new THREE.Mesh(mergeGeometries(interiorTubGeos), darkMetalMat);
+  const cockpitInteriorMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(interiorTubGeos), darkMetalMat), true, true);
   cockpitInteriorMesh.name = 'Cockpit_Interior';
   group.add(cockpitInteriorMesh);
 
+  // Subtle warm-amber recessed cockpit avionics console
   const consoleGeos: THREE.BufferGeometry[] = [
-    transformGeo(new THREE.BoxGeometry(0.46, 0.12, 0.16), [0, 0.78, -1.58], [-0.45, 0, 0]),
-    transformGeo(new THREE.BoxGeometry(0.08, 0.04, 0.72), [-0.32, 0.72, -1.12]),
-    transformGeo(new THREE.BoxGeometry(0.08, 0.04, 0.72), [0.32, 0.72, -1.12]),
+    transformGeo(new THREE.BoxGeometry(0.42, 0.1, 0.14), [0, 0.78, -1.56], [-0.45, 0, 0]),
+    transformGeo(new THREE.BoxGeometry(0.065, 0.035, 0.68), [-0.31, 0.72, -1.12]),
+    transformGeo(new THREE.BoxGeometry(0.065, 0.035, 0.68), [0.31, 0.72, -1.12]),
   ];
   const cockpitConsoleMesh = new THREE.Mesh(mergeGeometries(consoleGeos), amberGlowMat);
   cockpitConsoleMesh.name = 'Cockpit_AmberConsole';
@@ -975,17 +1070,16 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
 
     const g = scaleUVs(
       new THREE.ExtrudeGeometry(s, {
-        depth: 0.09,
+        depth: 0.085,
         bevelEnabled: true,
-        bevelThickness: 0.025,
-        bevelSize: 0.02,
+        bevelThickness: 0.026,
+        bevelSize: 0.022,
         bevelSegments: 1,
       }),
-      0.35,
-      0.35,
+      0.34,
+      0.34,
     );
-    // Shape +X -> +Z aft, Shape +Y -> +Y up, extrude +Z -> X thickness
-    g.translate(0, 0, -0.045);
+    g.translate(0, 0, -0.0425);
     g.rotateY(-Math.PI * 0.5);
     return g;
   };
@@ -1002,55 +1096,55 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     finTrimGeos.push(box);
   };
 
-  const cant = 0.35;
+  const cant = 0.36;
   const sinC = Math.sin(cant);
   const cosC = Math.cos(cant);
 
   for (const side of [-1, 1] as const) {
-    // Dorsal canted stabilizer fin (angled outward ~20 deg like concept art)
-    const dH = 1.48;
-    const dSweep = 1.32;
-    const dorsalFin = buildFin(dH, 2.25, 0.85, dSweep);
-    finHullGeos.push(transformGeo(dorsalFin, [side * 0.98, 0.72, 2.35], [0, 0, side * -cant]));
+    // Dorsal canted stabilizer fin (sleek weathered trapezoidal blade around engine cluster)
+    const dH = 1.54;
+    const dSweep = 1.36;
+    const dorsalFin = buildFin(dH, 2.28, 0.82, dSweep);
+    finHullGeos.push(transformGeo(dorsalFin, [side * 0.98, 0.72, 2.34], [0, 0, side * -cant]));
     addEdgeTrim(
-      [side * 0.98, 0.72, 2.35],
-      [side * (0.98 + dH * sinC), 0.72 + dH * cosC, 2.35 + dSweep],
-      0.11,
-      0.14,
+      [side * 0.98, 0.72, 2.34],
+      [side * (0.98 + dH * sinC), 0.72 + dH * cosC, 2.34 + dSweep],
+      0.105,
+      0.135,
     );
+    // Dark structural fin root fillet fairing
+    finTrimGeos.push(transformGeo(new THREE.BoxGeometry(0.18, 0.22, 2.2), [side * 1.0, 0.76, 3.45], [0, 0, side * -0.2]));
 
-    // Ventral canted stabilizer fin (matching lower silhouette)
-    const vH = 1.12;
-    const vSweep = 1.08;
-    const ventralFin = buildFin(vH, 1.95, 0.72, vSweep);
-    finHullGeos.push(
-      transformGeo(ventralFin, [side * 0.96, -0.72, 2.6], [0, 0, side * cant + Math.PI]),
-    );
+    // Ventral canted stabilizer fin
+    const vH = 1.15;
+    const vSweep = 1.1;
+    const ventralFin = buildFin(vH, 1.98, 0.7, vSweep);
+    finHullGeos.push(transformGeo(ventralFin, [side * 0.96, -0.72, 2.58], [0, 0, side * cant + Math.PI]));
     addEdgeTrim(
-      [side * 0.96, -0.72, 2.6],
-      [side * (0.96 + vH * sinC), -0.72 - vH * cosC, 2.6 + vSweep],
-      0.1,
+      [side * 0.96, -0.72, 2.58],
+      [side * (0.96 + vH * sinC), -0.72 - vH * cosC, 2.58 + vSweep],
+      0.095,
       0.12,
     );
   }
 
-  const stabilizerFinsMesh = new THREE.Mesh(mergeGeometries(finHullGeos), hullMat);
+  const stabilizerFinsMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(finHullGeos), hullMat), true, true);
   stabilizerFinsMesh.name = 'Stabilizer_Fins';
   group.add(stabilizerFinsMesh);
 
-  const stabilizerTrimMesh = new THREE.Mesh(mergeGeometries(finTrimGeos), darkMetalMat);
+  const stabilizerTrimMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(finTrimGeos), darkMetalMat), true, true);
   stabilizerTrimMesh.name = 'Stabilizer_Trim';
   group.add(stabilizerTrimMesh);
 
   // =========================================================================
-  // 7. FOUR ARTICULATED SWEPT-BACK SPLIT-DELTA S-FOIL WINGS + TWIN-COLLAR CANNONS
+  // 7. FOUR ARTICULATED SPLIT-DELTA S-FOIL WINGS + INBOARD WEAPON/HYDRAULIC BAYS
   // =========================================================================
   const flashTex = createMuzzleFlashTexture();
 
   interface WingUnit {
     pivot: THREE.Group;
     side: -1 | 1;
-    vert: -1 | 1; // +1 upper, -1 lower
+    vert: -1 | 1;
     barrelMesh: THREE.Mesh;
     muzzleMarker: THREE.Object3D;
     flashSprite: THREE.Sprite;
@@ -1058,13 +1152,12 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   }
 
   const buildWingBladeGeo = (side: -1 | 1): THREE.BufferGeometry => {
-    // Planform points in (spanX, forwardNegZ) for right wing (CCW)
     const pts: Array<[number, number]> = [
-      [0.0, 0.96],    // root leading edge (z = -0.96)
-      [5.22, -0.94],  // wingtip leading edge swept back (z = +0.94)
-      [5.22, -2.36],  // wingtip trailing edge (z = +2.36)
-      [1.85, -2.52],  // trailing mid notch (z = +2.52)
-      [0.0, -2.22],   // root trailing edge (z = +2.22)
+      [0.0, 0.96],
+      [5.24, -0.94],
+      [5.24, -2.38],
+      [1.86, -2.54],
+      [0.0, -2.22],
     ];
 
     const shape = new THREE.Shape();
@@ -1072,7 +1165,6 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
       shape.moveTo(pts[0][0], pts[0][1]);
       for (let i = 1; i < pts.length; i++) shape.lineTo(pts[i][0], pts[i][1]);
     } else {
-      // Mirror X and reverse order so CCW winding & outward normals stay intact
       shape.moveTo(-pts[0][0], pts[0][1]);
       for (let i = pts.length - 1; i >= 1; i--) shape.lineTo(-pts[i][0], pts[i][1]);
     }
@@ -1089,13 +1181,11 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
       0.26,
       0.26,
     );
-    // Map Shape +Y -> -Z forward, extrude +Z -> +Y thickness, center vertically
     geo.rotateX(-Math.PI * 0.5);
     geo.translate(0, -0.065, 0);
     return geo;
   };
 
-  // Pre-build left and right wing blade geometries (shared by upper & lower S-foils)
   const rightBladeBase = buildWingBladeGeo(1);
   const leftBladeBase = buildWingBladeGeo(-1);
 
@@ -1116,86 +1206,198 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     pivot.position.set(side * 1.44, vert * 0.17, 1.88);
     group.add(pivot);
 
-    // Wing main beveled delta armor + root fairing cuff + trailing flap rib
+    // Wing main beveled delta armor + stepped root armor fairing cuff + mid-span panel rib
     const wingArmorGeos: THREE.BufferGeometry[] = [
       (side === 1 ? rightBladeBase : leftBladeBase).clone(),
-      // Root hinge armor cuff
-      transformGeo(scaleUVs(new THREE.BoxGeometry(1.15, 0.22, 2.55), 0.35, 0.35), [side * 0.52, vert * 0.05, 0.72]),
-      // Mid-span structural rib armor plate on outer face
+      // Sculpted root hinge armor cuff
+      transformGeo(scaleUVs(new THREE.BoxGeometry(1.22, 0.22, 2.58), 0.35, 0.35), [side * 0.54, vert * 0.05, 0.74]),
+      // Raised stepped inboard louver armor cover (visible beside dorsal fins in reference art!)
       transformGeo(
-        scaleUVs(new THREE.BoxGeometry(2.45, 0.05, 0.78), 0.35, 0.35),
-        [side * 2.35, vert * 0.11, 1.15],
+        scaleUVs(new THREE.BoxGeometry(1.18, 0.09, 1.15), 0.38, 0.38),
+        [side * 1.05, vert * 0.145, 1.25],
+        [0, side * -0.14, 0],
+      ),
+      // Mid-span beveled structural armor plate on outer face
+      transformGeo(
+        scaleUVs(new THREE.BoxGeometry(2.38, 0.048, 0.78), 0.35, 0.35),
+        [side * 2.48, vert * 0.108, 1.18],
         [0, side * -0.26, 0],
       ),
     ];
-    const wingMesh = new THREE.Mesh(mergeGeometries(wingArmorGeos), hullMat);
+    const wingMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(wingArmorGeos), hullMat), true, true);
     pivot.add(wingMesh);
 
-    // Weathered crimson-orange wingtip squadron stripes (L-bar & twin hash bands like concept art)
+    // Weathered chipped crimson-orange wingtip racing stripes matching the exact reference-art pattern:
+    // outer main chevron band + split twin trailing-edge finger bars + lower-wing leading-edge accent
     const stripeGeos: THREE.BufferGeometry[] = [];
     for (const faceSign of [-1, 1] as const) {
-      const yOff = faceSign * 0.103;
-      // Wide outer squadron bar
+      const yOff = faceSign * 0.102;
+      // Primary outer squadron stripe block
       stripeGeos.push(
-        transformGeo(new THREE.BoxGeometry(0.62, 0.014, 1.24), [side * 3.85, yOff, 1.48], [0, side * -0.18, 0]),
+        transformGeo(
+          scaleUVs(new THREE.BoxGeometry(0.56, 0.012, 1.26), 0.55, 0.55),
+          [side * 3.94, yOff, 1.52],
+          [0, side * -0.18, 0],
+        ),
       );
-      // Parallel thin inboard accent stripe
+      // Split twin trailing-edge finger bars (characteristic double-bar notch from reference!)
       stripeGeos.push(
-        transformGeo(new THREE.BoxGeometry(0.24, 0.014, 1.38), [side * 3.18, yOff, 1.34], [0, side * -0.2, 0]),
+        transformGeo(
+          scaleUVs(new THREE.BoxGeometry(0.56, 0.012, 0.26), 0.55, 0.55),
+          [side * 3.44, yOff, 1.88],
+          [0, side * -0.22, 0],
+        ),
       );
-      // Tip longitudinal edge bar connecting the L-marking
       stripeGeos.push(
-        transformGeo(new THREE.BoxGeometry(1.05, 0.014, 0.22), [side * 3.62, yOff, 0.96], [0, side * -0.34, 0]),
+        transformGeo(
+          scaleUVs(new THREE.BoxGeometry(0.56, 0.012, 0.26), 0.55, 0.55),
+          [side * 3.36, yOff, 1.48],
+          [0, side * -0.22, 0],
+        ),
       );
+      // Leading-edge connecting bar
+      stripeGeos.push(
+        transformGeo(
+          scaleUVs(new THREE.BoxGeometry(0.95, 0.012, 0.24), 0.55, 0.55),
+          [side * 3.68, yOff, 1.02],
+          [0, side * -0.34, 0],
+        ),
+      );
+      // Sleek crimson leading-edge accent stripe on lower S-foil wings (matching reference lower-left wing!)
+      if (vert === -1) {
+        stripeGeos.push(
+          transformGeo(
+            scaleUVs(new THREE.BoxGeometry(1.95, 0.012, 0.14), 0.65, 0.65),
+            [side * 3.48, yOff, 0.42],
+            [0, side * -0.35, 0],
+          ),
+        );
+      }
     }
-    const wingStripeMesh = new THREE.Mesh(mergeGeometries(stripeGeos), accentMat);
+    const wingStripeMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(stripeGeos), accentMat), false, true);
     pivot.add(wingStripeMesh);
 
-    // Recessed inner-gap mechanical hydraulic actuators, weapon linkage greebles & cannon pod housing
+    // Richly packed recessed inboard split wing-root weapon/hydraulic bays (dark gunmetal structure)
     const mechGeos: THREE.BufferGeometry[] = [];
-    const innerY = -vert * 0.115; // Faces into the split gap between upper & lower S-foils!
-    // Dual hydraulic actuator piston rods + linkage cylinders visible when S-foils open
+    const greebleGeos: THREE.BufferGeometry[] = [];
+    const innerY = -vert * 0.112; // Faces directly into the exposed X-stance split gap!
+    const outerY = vert * 0.112;
+
+    // Recessed dark mechanical bay tray embedded into inboard wing-root face (visible when S-foils open!)
     mechGeos.push(
-      transformGeo(new THREE.CylinderGeometry(0.065, 0.065, 2.35, 10), [side * 1.45, innerY, 0.65], [0, 0, Math.PI * 0.5]),
-    );
-    mechGeos.push(
-      transformGeo(new THREE.CylinderGeometry(0.048, 0.048, 2.65, 8), [side * 1.65, innerY, 1.12], [0, side * -0.16, Math.PI * 0.5]),
-    );
-    // Ribbed mechanical actuator collars along the split bay
-    for (const rx of [0.55, 1.15, 1.75, 2.35]) {
-      mechGeos.push(transformGeo(new THREE.BoxGeometry(0.22, 0.11, 0.86), [side * rx, innerY, 0.92]));
-    }
-    // Wingtip armored laser cannon pod fairing
-    mechGeos.push(transformGeo(new THREE.BoxGeometry(0.32, 0.24, 1.65), [side * 5.26, 0, 1.56]));
-    mechGeos.push(
-      transformGeo(new THREE.CylinderGeometry(0.14, 0.17, 0.65, 12), [side * 5.26, 0, 0.58], [Math.PI * 0.5, 0, 0]),
+      transformGeo(new THREE.BoxGeometry(2.45, 0.075, 1.18), [side * 1.52, innerY * 0.72, 0.72], [0, side * -0.24, 0]),
     );
 
-    const wingMechMesh = new THREE.Mesh(mergeGeometries(mechGeos), darkMetalMat);
+    // Twin parallel heavy dark gunmetal internal cannon breeches / hydraulic actuators inside the wing-root bay!
+    mechGeos.push(
+      transformGeo(
+        new THREE.CylinderGeometry(0.088, 0.102, 2.55, 12),
+        [side * 1.45, innerY, 0.44],
+        [0, side * -0.24, Math.PI * 0.5],
+      ),
+    );
+    mechGeos.push(
+      transformGeo(
+        new THREE.CylinderGeometry(0.068, 0.082, 2.72, 10),
+        [side * 1.62, innerY, 0.86],
+        [0, side * -0.24, Math.PI * 0.5],
+      ),
+    );
+    // Secondary aft recoil/flap actuator tube
+    mechGeos.push(
+      transformGeo(
+        new THREE.CylinderGeometry(0.052, 0.058, 2.25, 8),
+        [side * 1.42, innerY, 1.24],
+        [0, side * -0.18, Math.PI * 0.5],
+      ),
+    );
+
+    // Structural bay cross-bulkheads & heavy actuator clevis collars
+    for (const rx of [0.55, 1.08, 1.64, 2.22, 2.72]) {
+      const zShift = (rx - 1.45) * 0.24;
+      mechGeos.push(
+        transformGeo(new THREE.BoxGeometry(0.18, 0.125, 1.06), [side * rx, innerY, 0.74 + zShift], [0, side * -0.24, 0]),
+      );
+    }
+
+    // Stepped cooling louver ribs on outer wing-root fairing (matching left upper wing root detail!)
+    for (let k = 0; k < 5; k++) {
+      mechGeos.push(
+        transformGeo(
+          new THREE.BoxGeometry(0.12, 0.045, 0.58),
+          [side * (0.78 + k * 0.17), outerY + vert * 0.072, 1.22 + k * 0.03],
+          [0, side * -0.14, 0],
+        ),
+      );
+    }
+
+    // Machined brushed-steel hydraulic piston rods, braided conduits & actuator collar rings (greebleMetalMat)
+    greebleGeos.push(
+      transformGeo(
+        new THREE.CylinderGeometry(0.036, 0.036, 2.85, 8),
+        [side * 1.72, innerY - vert * 0.025, 0.64],
+        [0, side * -0.24, Math.PI * 0.5],
+      ),
+    );
+    greebleGeos.push(
+      transformGeo(
+        new THREE.CylinderGeometry(0.028, 0.028, 2.52, 8),
+        [side * 1.56, innerY - vert * 0.02, 1.06],
+        [0, side * -0.21, Math.PI * 0.5],
+      ),
+    );
+    // Finned cooling jacket collars along the primary inboard cannon breech
+    for (let k = 0; k < 7; k++) {
+      const cx = 0.72 + k * 0.28;
+      const cz = 0.44 + (cx - 1.45) * 0.24;
+      greebleGeos.push(
+        transformGeo(
+          new THREE.CylinderGeometry(0.112, 0.112, 0.055, 12),
+          [side * cx, innerY, cz],
+          [0, side * -0.24, Math.PI * 0.5],
+        ),
+      );
+    }
+    // Exposed metallic hydraulic feed manifolds tying wing-root hinge drum into the bay
+    for (const mz of [0.32, 0.78, 1.18]) {
+      greebleGeos.push(
+        transformGeo(new THREE.TorusGeometry(0.068, 0.018, 6, 10), [side * 0.42, innerY, mz], [0, Math.PI * 0.5, 0]),
+      );
+    }
+
+    // Wingtip armored laser cannon pod fairing & intake cowl
+    mechGeos.push(transformGeo(new THREE.BoxGeometry(0.32, 0.24, 1.68), [side * 5.28, 0, 1.56]));
+    mechGeos.push(
+      transformGeo(new THREE.CylinderGeometry(0.14, 0.175, 0.68, 12), [side * 5.28, 0, 0.58], [Math.PI * 0.5, 0, 0]),
+    );
+    greebleGeos.push(
+      transformGeo(new THREE.TorusGeometry(0.155, 0.022, 6, 12), [side * 5.28, 0, 0.84]),
+    );
+
+    const wingMechMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(mechGeos), darkMetalMat), true, true);
     pivot.add(wingMechMesh);
+
+    const wingGreebleMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(greebleGeos), greebleMetalMat), true, true);
+    pivot.add(wingGreebleMesh);
 
     // Long wingtip twin-collar laser cannon barrel extending forward along -Z
     const barrelGeos: THREE.BufferGeometry[] = [
-      // Main stepped barrel tube
       transformGeo(new THREE.CylinderGeometry(0.072, 0.095, 2.35, 12), [0, 0, -0.78], [Math.PI * 0.5, 0, 0]),
-      // Forward slender emitter lance
       transformGeo(new THREE.CylinderGeometry(0.045, 0.064, 0.88, 10), [0, 0, -2.28], [Math.PI * 0.5, 0, 0]),
-      // Twin raised heavy cooling collars!
       transformGeo(new THREE.CylinderGeometry(0.115, 0.115, 0.26, 12), [0, 0, -0.42], [Math.PI * 0.5, 0, 0]),
       transformGeo(new THREE.CylinderGeometry(0.105, 0.105, 0.24, 12), [0, 0, -1.28], [Math.PI * 0.5, 0, 0]),
-      // Flared flash-suppressor muzzle crown
       transformGeo(new THREE.CylinderGeometry(0.072, 0.048, 0.22, 10), [0, 0, -2.74], [Math.PI * 0.5, 0, 0]),
     ];
-    const barrelMesh = new THREE.Mesh(mergeGeometries(barrelGeos), barrelMat);
-    barrelMesh.position.set(side * 5.26, 0, 0.42);
+    const barrelMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(barrelGeos), barrelMat), true, true);
+    barrelMesh.position.set(side * 5.28, 0, 0.42);
     pivot.add(barrelMesh);
 
     // Exact muzzle tip world-position marker
     const muzzleMarker = new THREE.Object3D();
-    muzzleMarker.position.set(side * 5.26, 0, -2.46);
+    muzzleMarker.position.set(side * 5.28, 0, -2.46);
     pivot.add(muzzleMarker);
 
-    // Additive muzzle flash sprite (briefly blooms on triggerMuzzleFlash)
+    // Additive muzzle flash sprite
     const flashMat = new THREE.SpriteMaterial({
       map: flashTex,
       color: 0x8ef5ff,
@@ -1225,7 +1427,7 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   leftBladeBase.dispose();
 
   // =========================================================================
-  // 8. FOUR TIGHTLY CLUSTERED BURNT-TITANIUM AFTERBURNER NOZZLES & GLSL PLUMES
+  // 8. FOUR STEPPED SCORCHED GUNMETAL-TITANIUM ENGINE NACELLES & MACH PLUMES
   // =========================================================================
   const nozzleOffsets: Array<[number, number, number]> = [
     [-0.6, 0.46, 5.18],
@@ -1235,72 +1437,119 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   ];
 
   const cowlGeos: THREE.BufferGeometry[] = [];
+  const innerWallGeos: THREE.BufferGeometry[] = [];
+  const ribGeos: THREE.BufferGeometry[] = [];
   const coreGeos: THREE.BufferGeometry[] = [];
   const plumes: Array<{ mesh: THREE.Mesh; mat: THREE.ShaderMaterial }> = [];
 
-  // Shared tapered hollow cylinder for Mach shock-diamond plasma plumes:
-  // rotateX(+PI/2) + translate(0, 0, 0.5) maps vUv.y=0 to z=0 (nozzle mouth) and vUv.y=1 to z=+1 (tail tip)
-  const plumeGeo = new THREE.CylinderGeometry(0.035, 0.36, 1.0, 20, 14, true);
+  // Tapered hollow cylinder for translucent Mach shock-diamond plumes
+  const plumeGeo = new THREE.CylinderGeometry(0.032, 0.285, 1.0, 22, 16, true);
   plumeGeo.rotateX(Math.PI * 0.5);
   plumeGeo.translate(0, 0, 0.5);
 
-  // Thick-walled sculpted burnt-titanium jet nozzle bell (outer cowl + beveled exit lip + inner throat wall)
-  const nozzleProfile = [
-    new THREE.Vector2(0.49, -0.64),
-    new THREE.Vector2(0.51, -0.2),
-    new THREE.Vector2(0.475, -0.14),
-    new THREE.Vector2(0.43, 0.58),
-    new THREE.Vector2(0.41, 0.64),
-    new THREE.Vector2(0.365, 0.64),
-    new THREE.Vector2(0.35, 0.56),
-    new THREE.Vector2(0.33, 0.16),
+  // Sculpted thick-walled stepped cylindrical outer engine bell (clear metallic turbine lip!)
+  const nozzleOuterProfile = [
+    new THREE.Vector2(0.51, -0.78),
+    new THREE.Vector2(0.52, -0.26),
+    new THREE.Vector2(0.49, -0.18),
+    new THREE.Vector2(0.47, 0.16),
+    new THREE.Vector2(0.445, 0.58),
+    new THREE.Vector2(0.425, 0.66),
+    new THREE.Vector2(0.365, 0.66),
+    new THREE.Vector2(0.355, 0.61),
   ];
-  const baseNozzleBell = new THREE.LatheGeometry(nozzleProfile, 20);
-  baseNozzleBell.rotateX(Math.PI * 0.5);
+  const baseNozzleOuter = new THREE.LatheGeometry(nozzleOuterProfile, 24);
+  baseNozzleOuter.rotateX(Math.PI * 0.5);
 
-  // Inner glowing cyan turbine chamber liner (inward-facing normals looking down the nozzle)
-  const coreLinerProfile = [
-    new THREE.Vector2(0.345, 0.54),
-    new THREE.Vector2(0.325, 0.22),
+  // Deeply recessed dark scorched interior nozzle wall framing the tight cyan turbine core
+  const nozzleInnerProfile = [
+    new THREE.Vector2(0.355, 0.61),
+    new THREE.Vector2(0.33, 0.42),
+    new THREE.Vector2(0.305, 0.16),
   ];
-  const baseCoreLiner = new THREE.LatheGeometry(coreLinerProfile, 18);
-  baseCoreLiner.rotateX(Math.PI * 0.5);
+  const baseNozzleInner = new THREE.LatheGeometry(nozzleInnerProfile, 22);
+  baseNozzleInner.rotateX(Math.PI * 0.5);
+
+  // Subtle glowing inner plasma ring recessed deep inside the bell
+  const coreCollarProfile = [
+    new THREE.Vector2(0.295, 0.3),
+    new THREE.Vector2(0.285, 0.17),
+  ];
+  const baseCoreCollar = new THREE.LatheGeometry(coreCollarProfile, 20);
+  baseCoreCollar.rotateX(Math.PI * 0.5);
 
   nozzleOffsets.forEach(([nx, ny, nz], idx) => {
-    // Sculpted solid burnt-titanium thruster bell
-    cowlGeos.push(transformGeo(baseNozzleBell.clone(), [nx, ny, nz]));
-    // Forward stepped heat-ring collar
-    cowlGeos.push(transformGeo(new THREE.TorusGeometry(0.495, 0.036, 8, 20), [nx, ny, nz - 0.17]));
-    // Exit rim petal accent ring
-    cowlGeos.push(transformGeo(new THREE.TorusGeometry(0.422, 0.026, 8, 20), [nx, ny, nz + 0.57]));
+    // Main heat-blued dark scorched titanium turbine cowl
+    cowlGeos.push(transformGeo(baseNozzleOuter.clone(), [nx, ny, nz]));
 
-    // Incandescent glowing electric-cyan turbine core disc & deep glowing throat liner
-    coreGeos.push(transformGeo(new THREE.CircleGeometry(0.33, 18), [nx, ny, nz + 0.23]));
-    coreGeos.push(transformGeo(baseCoreLiner.clone(), [nx, ny, nz]));
+    // 12 radially arrayed overlapping exhaust actuator petals around the outer nozzle bell!
+    const petalCount = 12;
+    for (let p = 0; p < petalCount; p++) {
+      const ang = (p / petalCount) * Math.PI * 2;
+      const px = nx + Math.cos(ang) * 0.455;
+      const py = ny + Math.sin(ang) * 0.455;
+      cowlGeos.push(
+        transformGeo(new THREE.BoxGeometry(0.068, 0.032, 0.54), [px, py, nz + 0.34], [0, 0, ang + Math.PI * 0.5]),
+      );
+    }
 
-    // Custom GLSL Mach shock-diamond plasma plume
+    // Circumferential machined metallic cooling ribs & turbine lip rings
+    for (const [rz, rad, tube] of [
+      [-0.46, 0.525, 0.028],
+      [-0.22, 0.515, 0.032],
+      [0.02, 0.485, 0.026],
+      [0.59, 0.432, 0.022],
+    ]) {
+      ribGeos.push(transformGeo(new THREE.TorusGeometry(rad, tube, 8, 22), [nx, ny, nz + rz]));
+    }
+
+    // Recessed dark interior nozzle bell wall + subtle 6-spoke dark turbine stator cross-ring in front of glow
+    innerWallGeos.push(transformGeo(baseNozzleInner.clone(), [nx, ny, nz]));
+    innerWallGeos.push(
+      transformGeo(new THREE.CylinderGeometry(0.065, 0.095, 0.14, 10), [nx, ny, nz + 0.25], [Math.PI * 0.5, 0, 0]),
+    );
+    for (let s = 0; s < 3; s++) {
+      innerWallGeos.push(
+        transformGeo(new THREE.BoxGeometry(0.56, 0.022, 0.04), [nx, ny, nz + 0.23], [0, 0, (s * Math.PI) / 3]),
+      );
+    }
+
+    // Tight recessed electric-cyan inner turbine core disc & short deep liner
+    coreGeos.push(transformGeo(new THREE.CircleGeometry(0.292, 20), [nx, ny, nz + 0.18]));
+    coreGeos.push(transformGeo(baseCoreCollar.clone(), [nx, ny, nz]));
+
+    // Translucent wispy pale-blue Mach shock-diamond GLSL plume starting cleanly inside the dark nozzle lip
     const pMat = createPlumeShaderMaterial(idx * 1.73 + 0.4);
     const pMesh = new THREE.Mesh(plumeGeo, pMat);
-    pMesh.position.set(nx, ny, nz + 0.54);
+    pMesh.position.set(nx, ny, nz + 0.46);
     pMesh.name = `Afterburner_Plume_${idx}`;
     group.add(pMesh);
     plumes.push({ mesh: pMesh, mat: pMat });
   });
 
-  baseNozzleBell.dispose();
-  baseCoreLiner.dispose();
+  baseNozzleOuter.dispose();
+  baseNozzleInner.dispose();
+  baseCoreCollar.dispose();
 
-  const nozzleCowlsMesh = new THREE.Mesh(mergeGeometries(cowlGeos), nozzleOuterMat);
+  const nozzleCowlsMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(cowlGeos), nozzleOuterMat), true, true);
   nozzleCowlsMesh.name = 'Afterburner_Nozzles';
   group.add(nozzleCowlsMesh);
+
+  const nozzleInnerMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(innerWallGeos), nozzleInnerWallMat), true, true);
+  nozzleInnerMesh.name = 'Afterburner_NozzleInners';
+  group.add(nozzleInnerMesh);
+
+  const nozzleRibsMesh = setShadowFlags(new THREE.Mesh(mergeGeometries(ribGeos), greebleMetalMat), true, true);
+  nozzleRibsMesh.name = 'Afterburner_Ribs';
+  group.add(nozzleRibsMesh);
 
   const nozzleCoresMesh = new THREE.Mesh(mergeGeometries(coreGeos), nozzleCoreMat);
   nozzleCoresMesh.name = 'Afterburner_Cores';
   group.add(nozzleCoresMesh);
 
-  // Subtle cyan engine point light tinting the canted stabilizer fins & trailing wing edges
-  const engineLight = new THREE.PointLight(0x46d8ff, 2.2, 13, 2);
-  engineLight.position.set(0, 0, 6.45);
+  // Restrained cyan rear engine point light subtly catching the beveled canted tail fins
+  const engineLight = new THREE.PointLight(0x38d9ff, 1.35, 11, 2);
+  engineLight.position.set(0, 0, 6.4);
   group.add(engineLight);
 
   // =========================================================================
@@ -1343,11 +1592,8 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
 
     for (let i = 0; i < wings.length; i++) {
       const w = wings[i];
-      // Right (+1) upper (+1) -> +angle; Right (+1) lower (-1) -> -angle;
-      // Left (-1) upper (+1) -> -angle; Left (-1) lower (-1) -> +angle.
       w.pivot.rotation.z = w.side * w.vert * currentDihedral;
 
-      // Muzzle flash decay & crisp cannon recoil kickback
       if (w.flashTimer > 0) {
         w.flashTimer = Math.max(0, w.flashTimer - safeDt * 13.5);
         const f = w.flashTimer;
@@ -1365,7 +1611,7 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
       }
     }
 
-    // 2. Afterburner Mach shock-diamond plumes, incandescent turbine cores & rear engine light
+    // 2. Translucent Mach shock-diamond plumes & controlled jewel-like cyan turbine cores
     const targetThrottle = THREE.MathUtils.clamp(state.throttle, 0.08, 1.65);
     const boostFromThrottle = THREE.MathUtils.clamp((state.throttle - 0.95) / 0.55, 0, 1.1);
     const boostFromG = THREE.MathUtils.clamp((state.gForce - 2.0) / 5.5, 0, 0.65);
@@ -1375,8 +1621,8 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
     smoothThrottle += (targetThrottle - smoothThrottle) * engLerp;
     smoothBoost += (targetBoost - smoothBoost) * engLerp;
 
-    const plumeLength = 1.25 + smoothThrottle * 2.55 + smoothBoost * 3.1;
-    const plumeWidth = 0.86 + smoothThrottle * 0.16 + smoothBoost * 0.2;
+    const plumeLength = 1.4 + smoothThrottle * 2.45 + smoothBoost * 3.35;
+    const plumeWidth = 0.9 + smoothThrottle * 0.1 + smoothBoost * 0.14;
 
     for (let i = 0; i < plumes.length; i++) {
       const p = plumes[i];
@@ -1386,18 +1632,19 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
       p.mat.uniforms.uBoost.value = smoothBoost;
     }
 
-    nozzleCoreMat.emissiveIntensity = 1.5 + smoothThrottle * 1.65 + smoothBoost * 1.9;
-    engineLight.intensity = 1.15 + smoothThrottle * 1.55 + smoothBoost * 1.95;
+    // Disciplined HDR emissive intensity keeps metallic nozzle lips crisp and never white-blown!
+    nozzleCoreMat.emissiveIntensity = 1.05 + smoothThrottle * 0.62 + smoothBoost * 0.72;
+    engineLight.intensity = 0.85 + smoothThrottle * 0.8 + smoothBoost * 0.95;
 
     // 3. Laser barrel thermal glow feedback when weapon heat runs high
     const heatGlow = state.laserOverheated
-      ? 1.6 + 0.4 * Math.sin(time * 18.0)
-      : THREE.MathUtils.clamp((state.laserHeat - 0.52) / 0.48, 0, 1) * 1.25;
+      ? 1.5 + 0.35 * Math.sin(time * 18.0)
+      : THREE.MathUtils.clamp((state.laserHeat - 0.52) / 0.48, 0, 1) * 1.15;
     barrelMat.emissiveIntensity = heatGlow;
 
     // 4. Subtle cockpit console & dorsal spine telemetry pulse
-    amberGlowMat.emissiveIntensity = 1.65 + 0.18 * Math.sin(time * 3.2);
-    statusCyanMat.emissiveIntensity = 1.7 + 0.45 * Math.sin(time * 5.0);
+    amberGlowMat.emissiveIntensity = 1.05 + 0.14 * Math.sin(time * 3.2);
+    statusCyanMat.emissiveIntensity = 1.15 + 0.3 * Math.sin(time * 5.0);
 
     // 5. Halo-style hexagonal energy shield shell (invisible unless hit or recharging)
     const targetRecharge = state.shieldRecharging ? 1.0 : 0.0;

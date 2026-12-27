@@ -1,4 +1,5 @@
 import type { ControlInput, SpecialWeaponType, TouchControlElements } from '../types';
+import type { HapticsEngine } from './haptics';
 
 const STICK_MAX_RADIUS = 52;
 const DOUBLE_TAP_GUARD_MS = 320;
@@ -58,6 +59,7 @@ export class InputManager {
   private tuningOpen = false;
   private detectedTouch = false;
   private touchElements: TouchControlElements | null = null;
+  private haptics: HapticsEngine | null = null;
 
   private readonly globalListeners: ListenerCleanup[] = [];
   private readonly touchListeners: ListenerCleanup[] = [];
@@ -65,6 +67,10 @@ export class InputManager {
   public constructor() {
     this.detectedTouch = this.detectInitialTouchSupport();
     this.bindGlobalListeners();
+  }
+
+  public setHaptics(haptics: HapticsEngine | null): void {
+    this.haptics = haptics;
   }
 
   public bindTouchControls(elements: TouchControlElements): void {
@@ -581,6 +587,7 @@ export class InputManager {
 
       e.preventDefault();
       e.stopPropagation();
+      this.haptics?.gestureTap();
       pointerSet.add(e.pointerId);
       element.classList.add('active');
       callbacks?.onPress?.();
@@ -597,6 +604,9 @@ export class InputManager {
       if (!pointerSet.delete(e.pointerId)) return;
       if (pointerSet.size === 0) {
         element.classList.remove('active');
+        if (action === 'holdMissile' && e.type === 'pointerup') {
+          this.haptics?.gestureTap();
+        }
         callbacks?.onReleaseAll?.();
       }
     };
@@ -623,6 +633,7 @@ export class InputManager {
 
       e.preventDefault();
       e.stopPropagation();
+      this.haptics?.gestureTap();
       activePointers.add(e.pointerId);
       element.classList.add('active');
       onTrigger();

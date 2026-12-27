@@ -3,6 +3,7 @@ import * as THREE from 'three';
 export interface PlanetaryArena {
   group: THREE.Group;
   sunDirection: THREE.Vector3;
+  sunLight: THREE.DirectionalLight;
   getFloorHeight(x: number, z: number): number;
   getCanyonPushout(pos: THREE.Vector3, margin: number, outPush: THREE.Vector3): boolean;
   update(
@@ -128,136 +129,273 @@ function createSunHaloTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Generates procedurally striated coastal cliff albedo + bump maps:
- * layered weathered volcanic basalt, warm sunlit sandstone strata, mineral veins,
- * and fine vertical basalt fracture lines for intense peripheral ground-rush parallax.
+ * Generates seamless 1024x1024 procedural PBR coastal geology maps:
+ * - Albedo (`map`): fractured volcanic basalt slate (#2d333b), weathered sunlit coastal
+ *   sandstone highlights (#8a7965), vertical columnar basalt crevices, and mineral grain.
+ * - Real tangent-space `normalMap` computed via periodic 3x3 Sobel filter from the
+ *   multi-octave rock heightfield (zero uniform horizontal zebra stripes!).
+ * - `roughnessMap`: matte deep crevices (0.95), weathered stone (0.84), and subtly
+ *   sheened cleaved basalt edges (0.62..0.74).
  */
-function createCliffMaps(): { map: THREE.CanvasTexture; bumpMap: THREE.CanvasTexture } {
-  const size = 512;
-  const albedoCanvas = document.createElement('canvas');
-  albedoCanvas.width = size;
-  albedoCanvas.height = size;
-  const aCtx = albedoCanvas.getContext('2d');
+function createCliffMaps(): {
+  map: THREE.DataTexture;
+  normalMap: THREE.DataTexture;
+  roughnessMap: THREE.DataTexture;
+} {
+  const size = 1024;
+  const mask = size - 1;
+  const invSize = 1 / size;
 
-  const bumpCanvas = document.createElement('canvas');
-  bumpCanvas.width = size;
-  bumpCanvas.height = size;
-  const bCtx = bumpCanvas.getContext('2d');
-
+  const gridSize = 256;
+  const gridMask = gridSize - 1;
   const rand = createSeededRandom(440917);
+  const randGrid = new Float32Array(gridSize * gridSize);
+  for (let i = 0; i < randGrid.length; i++) {
+    randGrid[i] = rand();
+  }
 
-  if (aCtx && bCtx) {
-    // Base weathered sandstone-basalt midtone
-    aCtx.fillStyle = '#5c554e';
-    aCtx.fillRect(0, 0, size, size);
-    bCtx.fillStyle = '#808080';
-    bCtx.fillRect(0, 0, size, size);
+  // Fast seamlessly tileable 2D value noise on power-of-two periods
+  const samplePeriodic = (
+    fx: number,
+    fy: number,
+    periodX: number,
+    periodY: number,
+    seedX: number,
+    seedY: number
+  ): number => {
+    const pMaskX = periodX - 1;
+    const pMaskY = periodY - 1;
+    const xFl = Math.floor(fx);
+    const yFl = Math.floor(fy);
+    const dx = fx - xFl;
+    const dy = fy - yFl;
+    const tx = dx * dx * (3 - 2 * dx);
+    const ty = dy * dy * (3 - 2 * dy);
 
-    // Horizontal & gently undulating sedimentary/volcanic strata bands
-    const strataPalette = [
-      '#2d333b', // dark volcanic basalt
-      '#3f444c', // slate basalt
-      '#6c5848', // weathered umber rock
-      '#947154', // warm coastal sandstone
-      '#b38b67', // sunlit golden ochre strata
-      '#4a4744', // iron-rich shale
-      '#7c6654', // terracotta canyon band
-      '#c2ab90', // pale limestone vein
-    ];
+    const ix0 = xFl & pMaskX;
+    const ix1 = (ix0 + 1) & pMaskX;
+    const iy0 = yFl & pMaskY;
+    const iy1 = (iy0 + 1) & pMaskY;
 
-    let y = 0;
-    while (y < size) {
-      const bandH = 6 + Math.floor(rand() * 26);
-      const col = strataPalette[Math.floor(rand() * strataPalette.length)];
-      const bumpVal = 72 + Math.floor(rand() * 125);
-      const waveAmp = 1.5 + rand() * 4.5;
-      const waveFreq = (1 + Math.floor(rand() * 3)) * ((Math.PI * 2) / size);
-      const wavePhase = rand() * Math.PI * 2;
+    const r0 = ((iy0 + seedY) & gridMask) * gridSize;
+    const r1 = ((iy1 + seedY) & gridMask) * gridSize;
+    const c0 = (ix0 + seedX) & gridMask;
+    const c1 = (ix1 + seedX) & gridMask;
 
-      aCtx.fillStyle = col;
-      bCtx.fillStyle = `rgb(${bumpVal},${bumpVal},${bumpVal})`;
+    const v00 = randGrid[r0 + c0];
+    const v10 = randGrid[r0 + c1];
+    const v01 = randGrid[r1 + c0];
+    const v11 = randGrid[r1 + c1];
 
-      aCtx.beginPath();
-      bCtx.beginPath();
-      aCtx.moveTo(0, y);
-      bCtx.moveTo(0, y);
-      for (let x = 0; x <= size; x += 16) {
-        const wy = y + Math.sin(x * waveFreq + wavePhase) * waveAmp;
-        aCtx.lineTo(x, wy);
-        bCtx.lineTo(x, wy);
-      }
-      for (let x = size; x >= 0; x -= 16) {
-        const wy = y + bandH + Math.sin(x * waveFreq + wavePhase + 0.35) * waveAmp;
-        aCtx.lineTo(x, wy);
-        bCtx.lineTo(x, wy);
-      }
-      aCtx.closePath();
-      bCtx.closePath();
-      aCtx.fill();
-      bCtx.fill();
+    const top = v00 + (v10 - v00) * tx;
+    const bot = v01 + (v11 - v01) * tx;
+    return top + (bot - top) * ty;
+  };
 
-      // Dark crevice shadow line between major strata ledges
-      aCtx.strokeStyle = 'rgba(18, 20, 26, 0.42)';
-      aCtx.lineWidth = 1.5 + rand() * 1.5;
-      aCtx.beginPath();
-      for (let x = 0; x <= size; x += 16) {
-        const wy = y + Math.sin(x * waveFreq + wavePhase) * waveAmp;
-        if (x === 0) aCtx.moveTo(x, wy);
-        else aCtx.lineTo(x, wy);
-      }
-      aCtx.stroke();
+  const pixelCount = size * size;
+  const heightField = new Float32Array(pixelCount);
+  const albedoData = new Uint8Array(pixelCount * 4);
+  const normalData = new Uint8Array(pixelCount * 4);
+  const roughnessData = new Uint8Array(pixelCount * 4);
 
-      bCtx.strokeStyle = 'rgba(22, 22, 22, 0.72)';
-      bCtx.lineWidth = 2.0;
-      bCtx.beginPath();
-      for (let x = 0; x <= size; x += 16) {
-        const wy = y + Math.sin(x * waveFreq + wavePhase) * waveAmp;
-        if (x === 0) bCtx.moveTo(x, wy);
-        else bCtx.lineTo(x, wy);
-      }
-      bCtx.stroke();
+  for (let y = 0; y < size; y++) {
+    const v = y * invSize;
+    const rowOff = y * size;
+    for (let x = 0; x < size; x++) {
+      const u = x * invSize;
+      const idx = rowOff + x;
 
-      y += bandH;
-    }
+      // Low-frequency periodic domain warp so basalt columns & fractures bend organically
+      const wX =
+        (samplePeriodic(u * 4, v * 4, 4, 4, 11, 23) - 0.5) * 1.15 +
+        (samplePeriodic(u * 8, v * 8, 8, 8, 53, 97) - 0.5) * 0.45;
+      const wY =
+        (samplePeriodic(u * 4, v * 4, 4, 4, 131, 41) - 0.5) * 1.05 +
+        (samplePeriodic(u * 8, v * 8, 8, 8, 179, 19) - 0.5) * 0.4;
 
-    // Fine vertical columnar basalt fractures & erosion streaks
-    for (let i = 0; i < 160; i++) {
-      const fx = rand() * size;
-      const fy = rand() * size;
-      const fh = 26 + rand() * 110;
-      const fw = 1 + rand() * 2.2;
-      const dark = rand() > 0.32;
+      // 1. Vertical columnar basalt joints & angular faces (dominant coastal volcanic structure)
+      const col1 = samplePeriodic(u * 16 + wX * 0.85, v * 4 + wY * 0.35, 16, 4, 13, 29);
+      const rCol1 = 1.0 - Math.abs(col1 * 2.0 - 1.0);
+      const colCrack1 = rCol1 * rCol1 * rCol1 * rCol1; // sharp vertical cleavage
+      const colFace1 = Math.pow(Math.max(0, 1.0 - rCol1), 0.72);
 
-      aCtx.fillStyle = dark ? 'rgba(20, 24, 30, 0.28)' : 'rgba(232, 206, 174, 0.16)';
-      aCtx.fillRect(fx, fy, fw, fh);
+      const col2 = samplePeriodic(u * 32 + wX * 1.35, v * 8 + wY * 0.55, 32, 8, 71, 103);
+      const rCol2 = 1.0 - Math.abs(col2 * 2.0 - 1.0);
+      const colCrack2 = rCol2 * rCol2 * rCol2 * rCol2;
 
-      bCtx.fillStyle = dark ? 'rgba(30, 30, 30, 0.45)' : 'rgba(220, 220, 220, 0.35)';
-      bCtx.fillRect(fx, fy, fw, fh);
-    }
+      // 2. Angular fractured blocky rock planes (isotropic domain-warped ridged multifractal)
+      const block1 = samplePeriodic(u * 8 + wX * 0.7, v * 8 + wY * 0.7, 8, 8, 37, 83);
+      const rBlock1 = 1.0 - Math.abs(block1 * 2.0 - 1.0);
+      const block2 = samplePeriodic(u * 16 + wX * 1.1, v * 16 + wY * 1.1, 16, 16, 149, 67);
+      const rBlock2 = 1.0 - Math.abs(block2 * 2.0 - 1.0);
+      const block3 = samplePeriodic(u * 32 + wX * 1.6, v * 32 + wY * 1.6, 32, 32, 193, 127);
 
-    // Fine mineral grain speckles for crisp close-range flyby sharpness
-    for (let i = 0; i < 900; i++) {
-      const gx = rand() * size;
-      const gy = rand() * size;
-      const gs = 1.2 + rand() * 3.2;
-      const bright = rand() > 0.5;
-      aCtx.fillStyle = bright ? 'rgba(228, 205, 178, 0.12)' : 'rgba(22, 24, 30, 0.14)';
-      aCtx.fillRect(gx, gy, gs, gs * 0.7);
+      // 3. Oblique tectonic fault fractures & broken weathered ledges (seamless diagonal cleavage)
+      const diagA = samplePeriodic(
+        u * 8 + v * 16 + wX * 1.15,
+        v * 8 - u * 8 + wY * 1.05,
+        8,
+        8,
+        151,
+        197
+      );
+      const rDiagA = 1.0 - Math.abs(diagA * 2.0 - 1.0);
+      const diagCrack = rDiagA * rDiagA * rDiagA * rDiagA;
+
+      const diagB = samplePeriodic(
+        u * 16 + v * 16 + wX * 1.5,
+        v * 16 - u * 16 + wY * 1.5,
+        16,
+        16,
+        223,
+        61
+      );
+      const rDiagB = 1.0 - Math.abs(diagB * 2.0 - 1.0);
+      const fineCrack = rDiagB * rDiagB * rDiagB * rDiagB * rDiagB;
+
+      // 4. Fine rock pitting & crystalline mineral grain for crisp close-range flybys
+      const medDetail = samplePeriodic(u * 64 + wX * 0.6, v * 64 + wY * 0.6, 64, 64, 89, 241);
+      const microGrain = samplePeriodic(u * 128, v * 128, 128, 128, 211, 59);
+      const fineSpeck = samplePeriodic(u * 256, v * 256, 256, 256, 43, 173);
+
+      // Stepped fracture shelving so rock faces read as cleaved coastal slabs, not soft clouds
+      const rawMass = colFace1 * 0.36 + rBlock1 * 0.30 + rBlock2 * 0.20 + block3 * 0.14;
+      const steppedMass = rawMass * 0.74 + Math.floor(rawMass * 5.0) * 0.052;
+      const totalCrevice = Math.min(
+        1.0,
+        colCrack1 * 0.72 + colCrack2 * 0.42 + diagCrack * 0.52 + fineCrack * 0.38
+      );
+
+      const h =
+        0.52 +
+        (steppedMass - 0.5) * 0.62 -
+        totalCrevice * 0.34 +
+        (medDetail - 0.5) * 0.11 +
+        (microGrain - 0.5) * 0.065 +
+        (fineSpeck - 0.5) * 0.035;
+      heightField[idx] = h;
+
+      // Natural geological palette:
+      // Dark volcanic slate (#2d333b) -> weathered basalt grey (#4b525a) -> warm coastal sandstone (#8a7965)
+      const sandstonePatch = Math.max(
+        0,
+        Math.min(
+          1,
+          (block1 * 0.55 + block2 * 0.3 + colFace1 * 0.25 - 0.36) * 2.1
+        )
+      );
+      const ochreAccent = Math.max(0, Math.min(1, (rBlock2 * 0.65 + medDetail * 0.35 - 0.52) * 2.4));
+      const saltFleck = Math.max(0, (microGrain * 0.6 + fineSpeck * 0.4 - 0.72) * 3.0);
+
+      // Base volcanic basalt slate (#2d333b -> RGB 45, 51, 59) to mid fractured slate (74, 80, 88)
+      const slateMix = Math.max(0, Math.min(1, colFace1 * 0.65 + block3 * 0.35));
+      let r = 45 + slateMix * 32;
+      let g = 51 + slateMix * 31;
+      let b = 59 + slateMix * 30;
+
+      // Blend warm sunlit weathered coastal sandstone (#8a7965 -> RGB 138, 121, 101)
+      const sandBlend = sandstonePatch * 0.72;
+      r = r + (138 - r) * sandBlend;
+      g = g + (121 - g) * sandBlend;
+      b = b + (101 - b) * sandBlend;
+
+      // Warm iron-oxide cliff highlight edges on raised fractured faces (#a38b6f)
+      const hiBlend = ochreAccent * (1.0 - totalCrevice) * 0.36;
+      r = r + (166 - r) * hiBlend;
+      g = g + (142 - g) * hiBlend;
+      b = b + (114 - b) * hiBlend;
+
+      // Subtle mineral & salt-spray micro-speckling
+      const grainDelta = (microGrain - 0.5) * 18 + (fineSpeck - 0.5) * 14 + saltFleck * 22;
+      r += grainDelta;
+      g += grainDelta;
+      b += grainDelta * 0.94;
+
+      // Deep ambient occlusion inside basalt columnar joints & fracture crevices
+      const ao = 1.0 - totalCrevice * 0.68;
+      r *= ao;
+      g *= ao;
+      b *= ao * 1.04;
+
+      const p4 = idx * 4;
+      albedoData[p4] = Math.max(0, Math.min(255, Math.round(r)));
+      albedoData[p4 + 1] = Math.max(0, Math.min(255, Math.round(g)));
+      albedoData[p4 + 2] = Math.max(0, Math.min(255, Math.round(b)));
+      albedoData[p4 + 3] = 255;
+
+      // Roughness: matte crevices (0.95), weathered sandstone (0.85), cleaved basalt (0.64..0.76)
+      const baseRough =
+        0.66 +
+        sandBlend * 0.19 +
+        totalCrevice * 0.28 +
+        (medDetail - 0.5) * 0.08 +
+        (fineSpeck - 0.5) * 0.05;
+      const roughByte = Math.max(148, Math.min(250, Math.round(baseRough * 255)));
+      roughnessData[p4] = roughByte;
+      roughnessData[p4 + 1] = roughByte;
+      roughnessData[p4 + 2] = roughByte;
+      roughnessData[p4 + 3] = 255;
     }
   }
 
-  const map = new THREE.CanvasTexture(albedoCanvas);
-  map.wrapS = THREE.RepeatWrapping;
-  map.wrapT = THREE.RepeatWrapping;
-  map.colorSpace = THREE.SRGBColorSpace;
-  map.anisotropy = 4;
+  // Compute crisp seamless tangent-space normal map via periodic 3x3 Sobel operator
+  const normalStrength = 9.5;
+  for (let y = 0; y < size; y++) {
+    const ym = ((y - 1) & mask) * size;
+    const y0 = y * size;
+    const yp = ((y + 1) & mask) * size;
 
-  const bumpMap = new THREE.CanvasTexture(bumpCanvas);
-  bumpMap.wrapS = THREE.RepeatWrapping;
-  bumpMap.wrapT = THREE.RepeatWrapping;
-  bumpMap.anisotropy = 4;
+    for (let x = 0; x < size; x++) {
+      const xm = (x - 1) & mask;
+      const xp = (x + 1) & mask;
 
-  return { map, bumpMap };
+      const hTL = heightField[ym + xm];
+      const hT = heightField[ym + x];
+      const hTR = heightField[ym + xp];
+      const hL = heightField[y0 + xm];
+      const hR = heightField[y0 + xp];
+      const hBL = heightField[yp + xm];
+      const hB = heightField[yp + x];
+      const hBR = heightField[yp + xp];
+
+      const dx = hTR + 2 * hR + hBR - (hTL + 2 * hL + hBL);
+      const dy = hBL + 2 * hB + hBR - (hTL + 2 * hT + hTR);
+
+      // DataTexture defaults to flipY = false so +y aligns with +v; tangent normal is (-dh/du, -dh/dv, 1)
+      let nx = -dx * normalStrength;
+      let ny = -dy * normalStrength;
+      let nz = 1.0;
+      const invLen = 1.0 / Math.sqrt(nx * nx + ny * ny + nz * nz);
+      nx *= invLen;
+      ny *= invLen;
+      nz *= invLen;
+
+      const p4 = (y0 + x) * 4;
+      normalData[p4] = Math.round((nx * 0.5 + 0.5) * 255);
+      normalData[p4 + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      normalData[p4 + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      normalData[p4 + 3] = 255;
+    }
+  }
+
+  const configurePbrTex = (data: Uint8Array, colorSpace: THREE.ColorSpace): THREE.DataTexture => {
+    const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.generateMipmaps = true;
+    tex.anisotropy = 4;
+    tex.colorSpace = colorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  };
+
+  return {
+    map: configurePbrTex(albedoData, THREE.SRGBColorSpace),
+    normalMap: configurePbrTex(normalData, THREE.NoColorSpace),
+    roughnessMap: configurePbrTex(roughnessData, THREE.NoColorSpace),
+  };
 }
 
 /** Creates a soft multi-lobed procedural cumulus cloud puff canvas texture. */
@@ -449,9 +587,10 @@ function createSunRig(sunDirection: THREE.Vector3): {
 
 /**
  * Creates the vast sunlit animated ocean plane (`14000 x 14000` at `y = 0`) with
- * multi-octave animated wave normals, turquoise subsurface scatter, Fresnel sky
- * reflections, shimmering golden-white solar glint track, whitecap flecks, and
- * seamless horizon fog blending directly into the sky dome.
+ * 6-octave Gerstner-inspired wave normals, deep indigo-teal troughs (#082436),
+ * translucent emerald-turquoise sunlit wave crests (#176878), Schlick Fresnel sky
+ * reflections, multi-scale sparkling golden-white sun-glint path, wind-driven foam
+ * streaks/whitecaps, and seamless horizon fog matching the sky dome.
  */
 function createOceanSurface(sunDirection: THREE.Vector3): {
   mesh: THREE.Mesh;
@@ -481,7 +620,7 @@ function createOceanSurface(sunDirection: THREE.Vector3): {
       uniform vec3 uSunDir;
       varying vec3 vWorldPos;
 
-      // Fast smooth 2D value noise for bathymetry variation & foam breakup
+      // Fast smooth 2D value noise for bathymetry variation, foam lace & micro-glints
       float hash21(vec2 p) {
         p = fract(p * vec2(127.1, 311.7));
         p += dot(p, p + 34.23);
@@ -499,46 +638,56 @@ function createOceanSurface(sunDirection: THREE.Vector3): {
         return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
       }
 
-      // Evaluates a 5-octave directional ocean wave normal + crest height in world XZ
-      vec4 sampleOceanWaves(vec2 p, float t, float detailFade) {
+      // Evaluates a 6-octave Gerstner-inspired directional wave normal + sharpened crest height
+      vec4 sampleOceanWaves(vec2 p, float t, float detailFade, out vec3 glintNormal) {
         vec2 grad = vec2(0.0);
         float crest = 0.0;
 
-        // Swell 1 (broad coastal groundswell)
+        // Swell 1 (broad coastal groundswell with trochoidal sharpened crest)
         vec2 d1 = vec2(0.84, 0.54);
-        float ph1 = dot(p, d1) * 0.042 + t * 1.15;
+        float ph1 = dot(p, d1) * 0.040 + t * 1.12;
         float s1 = sin(ph1);
         float c1 = cos(ph1);
-        grad += d1 * (c1 * 0.068);
-        crest += s1 * 0.34;
+        float sharp1 = 0.24 * cos(ph1 * 2.0);
+        grad += d1 * ((c1 + sharp1) * 0.072);
+        crest += (s1 + 0.22 * sin(ph1 * 2.0)) * 0.34;
 
-        // Swell 2 (cross-swell)
+        // Swell 2 (cross-swell with slight domain modulation)
         vec2 d2 = vec2(-0.56, 0.83);
-        float ph2 = dot(p, d2) * 0.074 - t * 1.48;
+        float ph2 = dot(p, d2) * 0.071 - t * 1.44 + s1 * 0.35;
         float s2 = sin(ph2);
         float c2 = cos(ph2);
-        grad += d2 * (c2 * 0.062);
-        crest += s2 * 0.28;
+        grad += d2 * ((c2 + 0.18 * cos(ph2 * 2.0)) * 0.064);
+        crest += s2 * 0.27;
 
-        // Chop 3 (mid wind waves)
+        // Chop 3 (mid wind waves riding swells)
         vec2 d3 = vec2(0.32, -0.95);
-        float ph3 = dot(p, d3) * 0.145 + t * 2.15 + s1 * 0.55;
+        float ph3 = dot(p, d3) * 0.142 + t * 2.18 + s1 * 0.58;
         float s3 = sin(ph3);
         float c3 = cos(ph3);
-        grad += d3 * (c3 * 0.068 * mix(0.45, 1.0, detailFade));
+        grad += d3 * (c3 * 0.074 * mix(0.42, 1.0, detailFade));
         crest += s3 * 0.22;
 
-        // Crisp ripples 4 & 5 (high-speed surface texture, attenuated smoothly at distance)
+        // Chop 4 (cross wind-waves)
         vec2 d4 = vec2(-0.91, -0.41);
-        float ph4 = dot(p, d4) * 0.31 - t * 3.1 + s2 * 0.45;
-        grad += d4 * (cos(ph4) * 0.064 * detailFade);
-        crest += sin(ph4) * 0.16 * detailFade;
+        float ph4 = dot(p, d4) * 0.285 - t * 3.05 + s2 * 0.48;
+        float s4 = sin(ph4);
+        grad += d4 * (cos(ph4) * 0.068 * detailFade);
+        crest += s4 * 0.16 * detailFade;
 
+        // Crisp ripples 5 & 6 (high-speed surface texture & sparkle facets)
         vec2 d5 = vec2(0.67, -0.74);
-        float ph5 = dot(p, d5) * 0.62 + t * 4.25;
-        grad += d5 * (cos(ph5) * 0.048 * detailFade * detailFade);
+        float ph5 = dot(p, d5) * 0.58 + t * 4.2 + s3 * 0.35;
+        float c5 = cos(ph5);
+        grad += d5 * (c5 * 0.056 * detailFade * detailFade);
+
+        vec2 d6 = vec2(-0.29, 0.96);
+        float ph6 = dot(p, d6) * 1.18 - t * 5.6;
+        float c6 = cos(ph6);
+        vec2 microGrad = d6 * (c6 * 0.052 * detailFade * detailFade) + d5 * (c5 * 0.036 * detailFade);
 
         vec3 N = normalize(vec3(-grad.x, 1.0, -grad.y));
+        glintNormal = normalize(vec3(-(grad.x + microGrad.x * 1.55), 1.0, -(grad.y + microGrad.y * 1.55)));
         return vec4(N, crest);
       }
 
@@ -548,29 +697,35 @@ function createOceanSurface(sunDirection: THREE.Vector3): {
         vec3 V = toCam / max(dist, 0.001);
 
         // Smooth distance attenuation prevents distant ripple aliasing on mobile displays
-        float detailFade = 1.0 / (1.0 + dist * 0.0019);
-        vec4 wave = sampleOceanWaves(vWorldPos.xz, uTime, detailFade);
+        float detailFade = 1.0 / (1.0 + dist * 0.00175);
+        vec3 Nglint;
+        vec4 wave = sampleOceanWaves(vWorldPos.xz, uTime, detailFade, Nglint);
         vec3 N = wave.xyz;
         float crest = wave.w;
 
-        // Bathymetry variation: pelagic deep sapphire shifting into luminous coastal turquoise
-        float bathy = noise2(vWorldPos.xz * 0.00135 + vec2(4.2, -1.7));
-        float shallowSwirl = noise2(vWorldPos.xz * 0.0038 - vec2(uTime * 0.015, 0.0));
-        float turquoiseMask = smoothstep(0.28, 0.78, bathy * 0.72 + shallowSwirl * 0.28);
+        // Deep pelagic indigo-teal (#082436) shifting into rich coastal emerald-turquoise (#176878)
+        float bathy = noise2(vWorldPos.xz * 0.00125 + vec2(4.2, -1.7));
+        float shallowSwirl = noise2(vWorldPos.xz * 0.0036 - vec2(uTime * 0.014, uTime * 0.008));
+        float turquoiseMask = smoothstep(0.24, 0.80, bathy * 0.70 + shallowSwirl * 0.30);
 
-        vec3 deepSapphire = vec3(0.016, 0.095, 0.225);
-        vec3 coastalTurquoise = vec3(0.032, 0.265, 0.375);
-        vec3 waterBase = mix(deepSapphire, coastalTurquoise, turquoiseMask);
+        // Linear-calibrated tones so ACESFilmic yields authentic deep #082436 troughs & #176878 crests
+        vec3 deepIndigoTrough = vec3(0.0045, 0.036, 0.072);
+        vec3 emeraldTurquoise = vec3(0.011, 0.145, 0.198);
+        vec3 waterBase = mix(deepIndigoTrough, emeraldTurquoise, turquoiseMask);
 
-        // Translucent sunlit emerald-aqua subsurface scatter through wave crests
-        float sunForward = pow(clamp(dot(-V, uSunDir), 0.0, 1.0), 3.0);
-        float crestLit = clamp(crest * 0.55 + 0.45, 0.0, 1.0);
-        vec3 sssColor = vec3(0.04, 0.46, 0.49) * crestLit * (0.28 + 0.72 * sunForward) * (0.45 + 0.55 * turquoiseMask);
-        waterBase += sssColor * 0.58;
+        // Trough ambient darkening + translucent emerald-turquoise sunlit wave-crest SSS
+        float crestNorm = clamp(crest * 0.56 + 0.46, 0.0, 1.0);
+        waterBase *= mix(0.66, 1.18, crestNorm);
 
-        // Crisp Schlick Fresnel reflection of the golden-hour coastal sky gradient
+        float sunBacklit = pow(clamp(dot(-V, uSunDir), 0.0, 1.0), 2.4);
+        float sunSlope = clamp(dot(N, uSunDir) * 0.5 + 0.5, 0.0, 1.0);
+        float sssMask = pow(crestNorm, 1.65) * (0.34 + 0.66 * sunBacklit) * (0.55 + 0.45 * sunSlope);
+        vec3 sssEmerald = vec3(0.022, 0.345, 0.395);
+        waterBase += sssEmerald * sssMask * (0.58 + 0.52 * turquoiseMask);
+
+        // Physically calibrated Schlick Fresnel sky reflection (F0 = 0.02 for seawater)
         float ndv = max(dot(N, V), 0.0);
-        float fresnel = 0.025 + 0.975 * pow(1.0 - ndv, 4.6);
+        float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
 
         vec3 R = reflect(-V, N);
         float rh = clamp(R.y, 0.0, 1.0);
@@ -584,24 +739,53 @@ function createOceanSurface(sunDirection: THREE.Vector3): {
           vec3(0.985, 0.710, 0.445),
           pow(horizSun, 1.75) * 0.82 + pow(sunAlign, 3.0) * 0.25
         );
-        vec3 skyRefl = mix(vec3(0.36, 0.65, 0.84), vec3(0.06, 0.20, 0.49), smoothstep(0.05, 0.68, rh));
-        skyRefl = mix(skyRefl, horizonCol, exp(-rh * 7.5) * 0.88);
+        vec3 skyZenith = vec3(0.045, 0.165, 0.445);
+        vec3 skyMid = vec3(0.24, 0.54, 0.80);
+        vec3 skyRefl = mix(skyMid, skyZenith, smoothstep(0.06, 0.66, rh));
+        skyRefl = mix(skyRefl, horizonCol, exp(-rh * 6.8) * 0.92);
+        // Reflected warm solar Mie horizon glow
+        float reflSunDot = clamp(dot(normalize(R), uSunDir), 0.0, 1.0);
+        skyRefl += vec3(1.0, 0.74, 0.42) * pow(reflSunDot, 9.0) * 0.34;
 
-        vec3 col = mix(waterBase, skyRefl, clamp(fresnel * 0.92, 0.0, 0.94));
+        vec3 col = mix(waterBase, skyRefl, clamp(fresnel * 0.96, 0.0, 0.96));
 
-        // Dual-lobe shimmering golden-white solar specular glint track across the waves
+        // 3-lobe sparkling golden-white multi-scale solar specular glint path
         vec3 H = normalize(uSunDir + V);
         float ndh = max(dot(N, H), 0.0);
-        float glitter = pow(ndh, 360.0) * (1.85 + 1.25 * detailFade);
-        float sunSheen = pow(ndh, 32.0) * 0.36;
-        col += vec3(1.28, 1.14, 0.88) * glitter + vec3(1.0, 0.78, 0.46) * sunSheen;
+        float ndhGlint = max(dot(Nglint, H), 0.0);
+        float sparkleBreakup = noise2(vWorldPos.xz * 0.42 + vec2(uTime * 1.6, -uTime * 1.1));
+        float broadSheen = pow(ndh, 24.0) * 0.34;
+        float waveFacet = pow(ndh, 190.0) * (1.28 + 0.72 * detailFade);
+        float diamondGlint =
+          pow(ndhGlint, 820.0) *
+          (1.65 + 2.35 * detailFade) *
+          smoothstep(0.28, 0.88, sparkleBreakup);
+        col +=
+          vec3(1.0, 0.75, 0.42) * broadSheen +
+          vec3(1.25, 1.08, 0.80) * waveFacet +
+          vec3(1.85, 1.72, 1.44) * diamondGlint;
 
-        // Subtle wind-driven sea-foam whitecaps on wave crests
-        float foamNoise = noise2(vWorldPos.xz * 0.085 + vec2(uTime * 0.45, -uTime * 0.32));
-        float whitecap = smoothstep(0.56, 0.90, crest * 0.72 + foamNoise * 0.58) * smoothstep(2400.0, 160.0, dist);
-        col = mix(col, vec3(0.92, 0.96, 0.99), whitecap * 0.36);
+        // Wind-driven Langmuir foam streaks + crisp whitecap flecks on steep wave crests
+        vec2 windUv = vec2(
+          dot(vWorldPos.xz, vec2(0.84, 0.54)) * 0.022,
+          dot(vWorldPos.xz, vec2(-0.54, 0.84)) * 0.095
+        );
+        float streakNoise = noise2(windUv + vec2(uTime * 0.14, 0.0));
+        float foamLace1 = noise2(vWorldPos.xz * 0.095 + vec2(uTime * 0.48, -uTime * 0.34));
+        float foamLace2 = noise2(vWorldPos.xz * 0.24 - vec2(uTime * 0.62, uTime * 0.28));
+        float foamDetail = foamLace1 * 0.62 + foamLace2 * 0.38;
 
-        // Seamless distance atmospheric horizon fog matching the sky dome horizon exactly
+        float distFoamFade = smoothstep(2600.0, 140.0, dist);
+        float whitecap = smoothstep(0.60, 0.90, crest * 0.70 + foamDetail * 0.62) * distFoamFade;
+        float windStreak =
+          smoothstep(0.74, 0.93, streakNoise * 0.68 + foamLace1 * 0.32) *
+          smoothstep(0.10, 0.55, crestNorm) *
+          distFoamFade * 0.26;
+        float foamTotal = clamp(whitecap * 0.54 + windStreak, 0.0, 0.72);
+        vec3 foamTint = mix(vec3(0.84, 0.93, 0.97), vec3(1.0, 0.96, 0.90), 0.45 + 0.55 * sunSlope);
+        col = mix(col, foamTint, foamTotal);
+
+        // Seamless distance atmospheric horizon fog matching the sky dome & cliff aerial perspective
         float fogDist = smoothstep(1450.0, 6200.0, dist);
         float grazingHaze = pow(1.0 - clamp(V.y, 0.0, 1.0), 4.0) * smoothstep(900.0, 4800.0, dist) * 0.35;
         float fogFactor = clamp(fogDist + grazingHaze, 0.0, 1.0);
@@ -619,8 +803,8 @@ function createOceanSurface(sunDirection: THREE.Vector3): {
 }
 
 /**
- * Builds a single-draw-call instanced surf-foam & shallow-turquoise shoal ring layer
- * right around every sea-stack, mesa, and rock arch pillar base (`y = 0.45`).
+ * Builds a single-draw-call instanced shoreline breaking whitewater foam & shallow
+ * emerald-turquoise shoal ring layer hugging every sea-stack, mesa, and rock arch pillar base (`y = 0.45`).
  */
 function createCoastalSurfRings(
   instances: SurfInstance[],
@@ -646,50 +830,97 @@ function createCoastalSurfRings(
     vertexShader: /* glsl */ `
       attribute float aPhase;
       varying vec2 vLocal;
+      varying vec3 vWorldPos;
       varying float vPhase;
       varying float vDist;
       void main() {
         vLocal = position.xz;
         vPhase = aPhase;
         vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
+        vWorldPos = worldPos.xyz;
         vDist = length(cameraPosition - worldPos.xyz);
         gl_Position = projectionMatrix * viewMatrix * worldPos;
       }
     `,
     fragmentShader: /* glsl */ `
       uniform float uTime;
+      uniform vec3 uSunDir;
       varying vec2 vLocal;
+      varying vec3 vWorldPos;
       varying float vPhase;
       varying float vDist;
 
+      float hash21(vec2 p) {
+        p = fract(p * vec2(127.1, 311.7));
+        p += dot(p, p + 34.23);
+        return fract(p.x * p.y);
+      }
+
+      float noise2(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+
       void main() {
         float r = length(vLocal);
-        if (r > 1.0 || r < 0.32) discard;
+        if (r > 1.0 || r < 0.30) discard;
 
         float angle = atan(vLocal.y, vLocal.x);
-        // Organic irregular surf outline so rings feel coastal, not geometric
+        // World-space multi-octave frothy foam lace so breaking surf looks crisp & organic up close
+        float lace1 = noise2(vWorldPos.xz * 0.085 + vec2(uTime * 0.24, -uTime * 0.18));
+        float lace2 = noise2(vWorldPos.xz * 0.22 - vec2(uTime * 0.35, uTime * 0.26));
+        float lace = lace1 * 0.62 + lace2 * 0.38;
+
+        // Irregular sculpted coastal shoreline outline matching buttressed sea-stack skirts
         float wobble =
-          sin(angle * 5.0 + vPhase) * 0.045 +
-          cos(angle * 9.0 - vPhase * 1.3 + uTime * 0.4) * 0.025 +
-          sin(angle * 14.0 + vPhase * 0.7) * 0.014;
+          sin(angle * 4.0 + vPhase) * 0.048 +
+          cos(angle * 7.0 - vPhase * 1.4 + uTime * 0.35) * 0.028 +
+          sin(angle * 13.0 + vPhase * 0.7) * 0.015 +
+          (lace1 - 0.5) * 0.065;
         float rw = r + wobble;
 
-        // Luminous shallow turquoise shoal halo around rock base
-        float shoal = smoothstep(0.98, 0.56, rw) * smoothstep(0.36, 0.52, rw);
+        // Luminous shallow emerald-turquoise shoal glow surrounding every rock base
+        float shoal = smoothstep(0.99, 0.50, rw) * smoothstep(0.34, 0.48, rw);
 
-        // Expanding white breaking surf wave rings + waterline splash collar
-        float wave1 = sin(rw * 24.0 - uTime * 2.5 + vPhase);
-        float wave2 = sin(rw * 38.0 - uTime * 3.4 + angle * 3.0 + vPhase);
-        float foamRings = smoothstep(0.42, 0.92, wave1 * 0.68 + wave2 * 0.32) * smoothstep(0.92, 0.46, rw) * smoothstep(0.37, 0.47, rw);
-        float collar = smoothstep(0.60, 0.43, rw) * smoothstep(0.35, 0.43, rw);
+        // Crisp surging breaking whitewater rings with lacy cellular trailing foam
+        float surgeA = sin(rw * 23.0 - uTime * 2.45 + vPhase + lace1 * 2.2);
+        float surgeB = sin(rw * 39.0 - uTime * 3.35 + angle * 2.0 + vPhase * 1.7 - lace2 * 2.0);
+        float ringEnvelope = smoothstep(0.94, 0.46, rw) * smoothstep(0.36, 0.45, rw);
+        float breakingRings =
+          smoothstep(0.30, 0.86, surgeA * 0.62 + surgeB * 0.38 + (lace - 0.46) * 0.75) *
+          ringEnvelope;
 
-        float foamMask = clamp(collar * 0.92 + foamRings * 0.72, 0.0, 1.0);
-        float distFade = 1.0 - smoothstep(1400.0, 3200.0, vDist);
+        // Bright frothy shoreline splash collar clinging directly to the rock waterline
+        float collarEnv = smoothstep(0.61, 0.41, rw) * smoothstep(0.33, 0.42, rw);
+        float collar = collarEnv * smoothstep(0.18, 0.64, lace + collarEnv * 0.45);
 
-        vec3 turquoiseCol = vec3(0.11, 0.62, 0.66);
-        vec3 foamCol = vec3(0.96, 0.98, 1.0);
-        vec3 col = mix(turquoiseCol, foamCol, clamp(foamMask * 1.15, 0.0, 1.0));
-        float alpha = clamp((shoal * 0.28 + foamMask * 0.68) * distFade, 0.0, 0.85);
+        // Subtle outer lacy sea-foam web trailing between surges
+        float webLace =
+          smoothstep(0.56, 0.82, lace) *
+          smoothstep(0.86, 0.45, rw) *
+          smoothstep(0.37, 0.46, rw) * 0.52;
+
+        float foamMask = clamp(collar * 1.05 + breakingRings * 0.84 + webLace, 0.0, 1.0);
+        float distFade = 1.0 - smoothstep(1350.0, 3200.0, vDist);
+
+        // Directional golden-hour sunlight tint on whitewater crests vs cool aqua shadow
+        vec2 radDir = normalize(vLocal + vec2(0.0001));
+        vec2 sunDirXZ = normalize(uSunDir.xz + vec2(0.0001));
+        float sunSide = dot(radDir, sunDirXZ) * 0.5 + 0.5;
+
+        vec3 turquoiseShoal = vec3(0.038, 0.35, 0.41);
+        vec3 shadowFoam = vec3(0.76, 0.89, 0.94);
+        vec3 sunlitFoam = vec3(1.02, 0.99, 0.94);
+        vec3 foamCol = mix(shadowFoam, sunlitFoam, 0.35 + 0.65 * sunSide);
+
+        vec3 col = mix(turquoiseShoal, foamCol, clamp(foamMask * 1.25, 0.0, 1.0));
+        float alpha = clamp((shoal * 0.32 + foamMask * 0.82) * distFade, 0.0, 0.90);
 
         if (alpha < 0.01) discard;
         gl_FragColor = vec4(col, alpha);
@@ -701,7 +932,7 @@ function createCoastalSurfRings(
   const dummy = new THREE.Object3D();
   for (let i = 0; i < instances.length; i++) {
     const inst = instances[i];
-    const outerRadius = inst.radius * 2.15;
+    const outerRadius = inst.radius * 2.22;
     dummy.position.set(inst.x, 0.45, inst.z);
     dummy.rotation.set(0, inst.phase, 0);
     dummy.scale.set(outerRadius, 1, outerRadius);
@@ -715,30 +946,54 @@ function createCoastalSurfRings(
 }
 
 /**
- * Creates a sculpted coastal basalt/sandstone rock formation geometry in normalized
- * unit space (`radius ~ 1`, `height 0..1` with submerged `-0.08` skirt) with baked
- * vertex colors for white sea-spray waterline, wet basalt base, and sunlit summit cap.
+ * Welds vertex normals cleanly across the UV seam (`ix = 0` and `ix = ringSegs`) of a
+ * closed tubular or radial indexed mesh so lighting is 100% seamless with smooth shading.
+ */
+function weldSeamNormals(geo: THREE.BufferGeometry, ringCount: number, ringSegs: number): void {
+  const normAttr = geo.getAttribute('normal') as THREE.BufferAttribute;
+  const stride = ringSegs + 1;
+  for (let iy = 0; iy < ringCount; iy++) {
+    const i0 = iy * stride;
+    const i1 = i0 + ringSegs;
+    const nx = normAttr.getX(i0) + normAttr.getX(i1);
+    const ny = normAttr.getY(i0) + normAttr.getY(i1);
+    const nz = normAttr.getZ(i0) + normAttr.getZ(i1);
+    const len = Math.hypot(nx, ny, nz) || 1;
+    const ux = nx / len;
+    const uy = ny / len;
+    const uz = nz / len;
+    normAttr.setXYZ(i0, ux, uy, uz);
+    normAttr.setXYZ(i1, ux, uy, uz);
+  }
+  normAttr.needsUpdate = true;
+}
+
+/**
+ * Creates a high-detail sculpted coastal volcanic basalt & weathered sandstone formation
+ * in normalized unit space (`radius ~ 1`, `height 0..1` with submerged `-0.08` skirt).
+ * Uses continuous multi-frequency columnar buttresses, oblique fracture terraces, wave-cut
+ * sea-notches, concentric craggy summit rings, and subtle gully AO vertex colors
+ * (zero low-poly horizontal stripes or cone pinching!).
  */
 function createRockFormationGeometry(kind: RockArchetype, seed: number): THREE.BufferGeometry {
   const rand = createSeededRandom(seed);
-  const radialSegs = 16;
-  const heightSegs = 11;
+  const radialSegs = 36;
+  const heightSegs = 26;
 
-  // Deterministic azimuthal harmonic weights for jagged coastal cliff buttresses
-  const h2Amp = 0.08 + rand() * 0.10;
+  // Deterministic azimuthal harmonic weights for organic coastal cliff buttresses & vertical basalt ribs
+  const h2Amp = 0.10 + rand() * 0.11;
   const h2Phase = rand() * Math.PI * 2;
-  const h3Amp = 0.07 + rand() * 0.11;
+  const h3Amp = 0.08 + rand() * 0.10;
   const h3Phase = rand() * Math.PI * 2;
-  const h5Amp = 0.04 + rand() * 0.06;
-  const h5Phase = rand() * Math.PI * 2;
-  const leanX = (rand() - 0.5) * (kind === 'pillar' ? 0.24 : 0.1);
-  const leanZ = (rand() - 0.5) * (kind === 'pillar' ? 0.24 : 0.1);
-
-  // Per-height-ring stepped strata shelves
-  const ringStep = new Float32Array(heightSegs + 1);
-  for (let iy = 0; iy <= heightSegs; iy++) {
-    ringStep[iy] = (rand() - 0.5) * 0.11;
-  }
+  const h4Amp = 0.05 + rand() * 0.06;
+  const h4Phase = rand() * Math.PI * 2;
+  const ribCount = kind === 'mesa' ? 7 : kind === 'spire' ? 6 : 5;
+  const ribPhase = rand() * Math.PI * 2;
+  const ribAmp = kind === 'mesa' ? 0.075 : 0.095;
+  const shoulderAngle = rand() * Math.PI * 2;
+  const leanX = (rand() - 0.5) * (kind === 'pillar' ? 0.26 : kind === 'spire' ? 0.14 : 0.06);
+  const leanZ = (rand() - 0.5) * (kind === 'pillar' ? 0.26 : kind === 'spire' ? 0.14 : 0.06);
+  const twistRate = (rand() - 0.5) * (kind === 'pillar' ? 0.45 : 0.24);
 
   const positions: number[] = [];
   const uvs: number[] = [];
@@ -760,49 +1015,80 @@ function createRockFormationGeometry(kind: RockArchetype, seed: number): THREE.B
     colors.push(r, g, b);
   };
 
-  const getWaterlineTint = (t: number, isCap: boolean): [number, number, number] => {
-    if (isCap) {
-      return kind === 'mesa' ? [0.98, 0.92, 0.78] : [0.92, 0.87, 0.80];
+  // Evaluates sculpted radial radius and gully AO at (theta, frac)
+  const evalProfile = (
+    theta: number,
+    frac: number
+  ): { rad: number; gullyAo: number; ridgeBoost: number } => {
+    // Base silhouette profile per archetype (preserving collision envelope)
+    let baseR = 1.0;
+    if (kind === 'spire') {
+      // Flared wave-cut sea apron -> subtle wave-cut notch -> craggy tapered spire with mid shoulder
+      const seaApron = Math.exp(-frac * 9.0) * 0.24;
+      const waveNotch = -Math.exp(-Math.pow((frac - 0.085) / 0.05, 2)) * 0.065;
+      const shoulderDir = Math.max(0, Math.cos(theta - shoulderAngle));
+      const midShoulder =
+        shoulderDir * shoulderDir * Math.exp(-Math.pow((frac - 0.54) / 0.19, 2)) * 0.22;
+      baseR = 1.02 + seaApron + waveNotch - Math.pow(frac, 0.84) * 0.64 + midShoulder;
+    } else if (kind === 'mesa') {
+      // Broad coastal talus skirt -> wave-cut undercut -> sheer vertical basalt headland -> beveled rim
+      const seaApron = Math.exp(-frac * 7.5) * 0.22;
+      const waveNotch = -Math.exp(-Math.pow((frac - 0.09) / 0.055, 2)) * 0.07;
+      const rimBevel = -Math.pow(Math.max(0, (frac - 0.88) / 0.12), 2.0) * 0.11;
+      baseR = 0.96 + seaApron + waveNotch - frac * 0.09 + rimBevel;
+    } else {
+      // Dramatic asymmetric coastal sea-fin / volcanic tooth
+      const seaApron = Math.exp(-frac * 8.5) * 0.20;
+      const shoulderDir = Math.max(0, Math.cos(theta - shoulderAngle));
+      const finStep =
+        shoulderDir * Math.exp(-Math.pow((frac - 0.44) / 0.18, 2)) * 0.16;
+      baseR = 1.0 + seaApron - Math.pow(frac, 0.92) * 0.52 + finStep;
     }
-    if (t < 0.045) {
-      // Frothy white sea-spray & salt crust band right at waterline
-      return [1.12, 1.14, 1.16];
-    }
-    if (t < 0.11) {
-      // Wet dark wave-lashed volcanic basalt
-      return [0.58, 0.61, 0.66];
-    }
-    if (t < 0.24) {
-      return [0.80, 0.79, 0.78];
-    }
-    // Warm sunlit cliff strata climbing higher into golden light
-    const warm = THREE.MathUtils.clamp((t - 0.24) / 0.76, 0, 1);
-    return [0.92 + warm * 0.14, 0.89 + warm * 0.09, 0.85 + warm * 0.03];
+
+    // Angular vertical basalt column buttresses (sharp convex ribs separated by vertical gullies)
+    const ribWave = Math.abs(Math.sin((theta * ribCount) * 0.5 + ribPhase + frac * twistRate));
+    const ribSharp = Math.pow(ribWave, 0.62) - 0.58; // convex outward basalt rib, recessed crevice trough
+
+    // Multi-frequency continuous 3D organic rock massing (tilted oblique faults, zero horizontal rings!)
+    const obliqueA = Math.cos(theta * 2 + h2Phase + frac * 1.45) * h2Amp;
+    const obliqueB = Math.cos(theta * 3 + h3Phase - frac * 2.15) * h3Amp;
+    const obliqueC = Math.sin(theta * 4 + h4Phase + frac * 3.1) * h4Amp;
+    const cragDetail =
+      Math.sin(theta * 5 + h2Phase * 1.7 + frac * 4.8) * 0.032 +
+      Math.cos(theta * 7 - h3Phase * 1.3 + frac * 6.4) * 0.020;
+
+    // Slight asymmetric sea-cove indent on mesas so overhead silhouettes look like natural islands
+    const coveIndent =
+      kind === 'mesa'
+        ? -Math.pow(Math.max(0, Math.cos(theta - h3Phase)), 3.0) *
+          0.16 *
+          (0.4 + 0.6 * Math.sin(frac * Math.PI))
+        : 0;
+
+    const ridgeMult = 1.0 + obliqueA + obliqueB + obliqueC + ribSharp * ribAmp + cragDetail + coveIndent;
+    const rad = Math.max(0.16, baseR * ridgeMult);
+
+    // Subtle vertex ambient occlusion inside recessed vertical gullies & wave-cut overhang
+    const ribCrevice = 1.0 - Math.min(1.0, Math.pow(ribWave, 0.45));
+    const notchAo = Math.exp(-Math.pow((frac - 0.075) / 0.06, 2)) * 0.14;
+    const gullyAo = THREE.MathUtils.clamp(1.0 - ribCrevice * 0.24 - notchAo, 0.72, 1.04);
+    const ridgeBoost = Math.max(0, ribSharp) * 0.12;
+
+    return { rad, gullyAo, ridgeBoost };
   };
+
+  const aspectX = kind === 'pillar' ? 1.28 : 1.0;
+  const aspectZ = kind === 'pillar' ? 0.74 : 1.0;
+
+  // Store top ring geometry for smooth multi-ring summit capping
+  const topRingX = new Float32Array(radialSegs + 1);
+  const topRingY = new Float32Array(radialSegs + 1);
+  const topRingZ = new Float32Array(radialSegs + 1);
+  const topRingAo = new Float32Array(radialSegs + 1);
 
   for (let iy = 0; iy <= heightSegs; iy++) {
     const frac = iy / heightSegs;
     const y = iy === 0 ? -0.08 : frac;
-
-    // Profile radius curve per archetype
-    let profileR = 1.0;
-    if (kind === 'spire') {
-      // Flared wave-cut base -> craggy tapered spire summit
-      profileR = 1.18 - Math.pow(frac, 0.78) * 0.88 + Math.sin(frac * Math.PI * 3.0) * 0.045;
-    } else if (kind === 'mesa') {
-      // Broad coastal skirt -> sheer terraced cliff walls -> wide flat tabletop
-      const baseFlare = Math.exp(-frac * 6.5) * 0.22;
-      profileR = 0.98 + baseFlare - frac * 0.14 + Math.sin(frac * Math.PI * 4.0) * 0.035;
-    } else {
-      // Tall slender asymmetric volcanic tooth / coastal fin
-      profileR = 1.08 - Math.pow(frac, 0.95) * 0.66 + Math.sin(frac * Math.PI * 2.5) * 0.06;
-    }
-
-    if (iy > 0 && iy < heightSegs) {
-      profileR += ringStep[iy];
-    }
-
-    const [cr, cg, cb] = getWaterlineTint(frac, false);
 
     for (let ix = 0; ix <= radialSegs; ix++) {
       const u = ix / radialSegs;
@@ -810,26 +1096,38 @@ function createRockFormationGeometry(kind: RockArchetype, seed: number): THREE.B
       const cosT = Math.cos(theta);
       const sinT = Math.sin(theta);
 
-      const ridge =
-        1.0 +
-        Math.cos(theta * 2 + h2Phase + frac * 0.9) * h2Amp +
-        Math.cos(theta * 3 + h3Phase - frac * 1.1) * h3Amp +
-        Math.sin(theta * 5 + h5Phase + frac * 1.8) * h5Amp;
+      const { rad, gullyAo, ridgeBoost } = evalProfile(theta, frac);
 
-      // Elongate pillars slightly into dramatic knife-edge fins
-      const aspectX = kind === 'pillar' ? 1.24 : 1.0;
-      const aspectZ = kind === 'pillar' ? 0.78 : 1.0;
+      // Gentle S-curve volcanic lean
+      const leanCurve = Math.pow(frac, 1.25);
+      const vx = cosT * rad * aspectX + leanX * leanCurve;
+      const vz = sinT * rad * aspectZ + leanZ * leanCurve;
 
-      const rad = Math.max(0.14, profileR * ridge);
-      const vx = cosT * rad * aspectX + leanX * frac;
-      const vz = sinT * rad * aspectZ + leanZ * frac;
-      // Add slight rugged summit tooth variation on spires/pillars
+      // Craggy rugged summit skyline variation on upper slopes
+      const topBlend = Math.pow(frac, 3.0);
       let vy = y;
-      if (iy === heightSegs && kind !== 'mesa') {
-        vy += Math.cos(theta * 2 + h2Phase) * 0.055;
+      if (kind === 'mesa') {
+        vy +=
+          (Math.cos(theta * 2 + h2Phase) * 0.014 + Math.sin(theta * 5 + ribPhase) * 0.008) *
+          topBlend;
+      } else {
+        vy +=
+          (Math.cos(theta * 1 + shoulderAngle) * 0.042 +
+            Math.cos(theta * 2 + h2Phase) * 0.036 +
+            Math.sin(theta * 3 + h3Phase) * 0.022) *
+          topBlend;
       }
 
-      pushVertex(vx, vy, vz, u * 3.0, frac * 2.6, cr, cg, cb);
+      // Subtle warm-neutral AO modulation (geology color & wet tide-line handled in world-space PBR shader)
+      const ao = gullyAo + ridgeBoost;
+      pushVertex(vx, vy, vz, u * 4.0, frac * 3.4, ao, ao, ao);
+
+      if (iy === heightSegs) {
+        topRingX[ix] = vx;
+        topRingY[ix] = vy;
+        topRingZ[ix] = vz;
+        topRingAo[ix] = ao;
+      }
     }
   }
 
@@ -845,41 +1143,78 @@ function createRockFormationGeometry(kind: RockArchetype, seed: number): THREE.B
     }
   }
 
-  // Cap the top cleanly (flat plateau for mesas, sculpted craggy peak for spires/pillars)
-  const topRingStart = heightSegs * stride;
-  const capCenterIdx = positions.length / 3;
-  const [capR, capG, capB] = getWaterlineTint(1.0, true);
-  const peakHeight = kind === 'mesa' ? 1.005 : kind === 'spire' ? 1.09 : 1.06;
-  pushVertex(leanX, peakHeight, leanZ, 0.5, 0.5, capR, capG, capB);
+  // Multi-ring organic rocky summit plateau / craggy peak cap (zero cone pinching or UV collapse!)
+  const capScales = kind === 'mesa' ? [0.68, 0.34] : [0.58, 0.24];
+  const capLifts =
+    kind === 'mesa'
+      ? [0.012, 0.018]
+      : kind === 'spire'
+        ? [0.058, 0.095]
+        : [0.048, 0.082];
+  const peakOffsetX = leanX + (kind === 'mesa' ? 0 : Math.cos(shoulderAngle) * 0.09);
+  const peakOffsetZ = leanZ + (kind === 'mesa' ? 0 : Math.sin(shoulderAngle) * 0.09);
 
+  let prevRingStart = heightSegs * stride;
+  for (let rIdx = 0; rIdx < capScales.length; rIdx++) {
+    const s = capScales[rIdx];
+    const lift = capLifts[rIdx];
+    const ringStart = positions.length / 3;
+
+    for (let ix = 0; ix <= radialSegs; ix++) {
+      const u = ix / radialSegs;
+      const theta = u * Math.PI * 2;
+      const vx = peakOffsetX + (topRingX[ix] - peakOffsetX) * s;
+      const vz = peakOffsetZ + (topRingZ[ix] - peakOffsetZ) * s;
+      const rugged =
+        kind === 'mesa'
+          ? Math.sin(theta * 3 + h3Phase) * 0.010 + Math.cos(theta * 5 + ribPhase) * 0.006
+          : Math.cos(theta * 2 + h2Phase) * 0.022 * s;
+      const vy = topRingY[ix] + lift + rugged;
+      const ao = THREE.MathUtils.lerp(topRingAo[ix], 1.0, 0.55);
+
+      // Planar summit UVs keep stone texture crisp across mesa tabletops & craggy crests
+      pushVertex(vx, vy, vz, 0.5 + vx * 1.15, 0.5 + vz * 1.15, ao, ao, ao);
+    }
+
+    for (let ix = 0; ix < radialSegs; ix++) {
+      const a = prevRingStart + ix;
+      const b = a + 1;
+      const c = ringStart + ix;
+      const d = c + 1;
+      indices.push(a, c, b);
+      indices.push(b, c, d);
+    }
+    prevRingStart = ringStart;
+  }
+
+  // Close summit center cleanly
+  const capCenterIdx = positions.length / 3;
+  const centerY = kind === 'mesa' ? 1.015 : kind === 'spire' ? 1.11 : 1.09;
+  pushVertex(peakOffsetX, centerY, peakOffsetZ, 0.5, 0.5, 1.0, 1.0, 1.0);
   for (let ix = 0; ix < radialSegs; ix++) {
-    const a = topRingStart + ix;
-    const b = topRingStart + ix + 1;
+    const a = prevRingStart + ix;
+    const b = a + 1;
     indices.push(a, capCenterIdx, b);
   }
 
-  const indexedGeo = new THREE.BufferGeometry();
-  indexedGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  indexedGeo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  indexedGeo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  indexedGeo.setIndex(indices);
-
-  // Convert to non-indexed so flatShading gives razor-sharp sunlit volcanic rock facets
-  const faceted = indexedGeo.toNonIndexed();
-  indexedGeo.dispose();
-  faceted.computeVertexNormals();
-  return faceted;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  weldSeamNormals(geo, heightSegs + 1 + capScales.length, radialSegs);
+  return geo;
 }
 
 /**
- * Builds the sculptural Natural Rock Arch geometry: two massive wave-cut basalt pillars
- * rising from the sea connected by a dramatic vaulted stone bridge overhead with a huge
- * open cathedral archway (`~116u` wide × `~98u` tall at unit scale) you can fly right through.
+ * Builds the high-detail ocean-eroded Natural Rock Arch geometry: two massive wave-cut
+ * columnar basalt pillars rising from the sea into a sculpted vaulted sandstone & basalt
+ * cathedral bridge (`~116u` wide × `~98u` tall open fly-through archway at unit scale).
  */
 function createNaturalArchGeometry(): THREE.BufferGeometry {
-  const rand = createSeededRandom(778821);
-  const spineSegs = 26;
-  const ringSegs = 12;
+  const spineSegs = 48;
+  const ringSegs = 24;
 
   const positions: number[] = [];
   const uvs: number[] = [];
@@ -889,15 +1224,19 @@ function createNaturalArchGeometry(): THREE.BufferGeometry {
   const spinePts: THREE.Vector3[] = [];
   const spineTangents: THREE.Vector3[] = [];
 
-  // Half-span center of pillars at x = +/- 84; vaulted crown rises to y = 116
+  // Half-span center of pillars at x = +/- 84; soaring vaulted crown at y ~ 118
   for (let i = 0; i <= spineSegs; i++) {
     const t = i / spineSegs; // 0 = left submerged foot, 0.5 = crown, 1 = right submerged foot
     const angle = Math.PI * (1 - t); // PI -> 0
-    const sx = Math.cos(angle) * 84;
-    // Steep coastal pillar legs curving smoothly into a soaring vaulted bridge
+    // Subtle natural asymmetry so the arch reads as ocean-carved geology, not a symmetric torus
+    const asymShift = Math.sin(t * Math.PI) * 3.8 * (t - 0.5);
+    const sx = Math.cos(angle) * 84 + asymShift;
     const sinA = Math.sin(angle);
-    const sy = -10 + Math.pow(Math.max(0, sinA), 0.62) * 128;
-    const sz = Math.sin(t * Math.PI * 2) * 3.5;
+    const sy =
+      -10 +
+      Math.pow(Math.max(0, sinA), 0.60) * 128 +
+      Math.sin(t * Math.PI * 3.0) * 2.2 * sinA;
+    const sz = Math.sin(t * Math.PI * 2.0) * 4.5 + Math.cos(t * Math.PI * 3.0) * 1.8 * sinA;
     spinePts.push(new THREE.Vector3(sx, sy, sz));
   }
 
@@ -911,26 +1250,27 @@ function createNaturalArchGeometry(): THREE.BufferGeometry {
   const normalVec = new THREE.Vector3();
   const binormalVec = new THREE.Vector3();
 
-  // Pre-roll per-station crag offsets so left/right legs look organic and asymmetrical
-  const cragNoise = new Float32Array((spineSegs + 1) * (ringSegs + 1));
-  for (let i = 0; i < cragNoise.length; i++) {
-    cragNoise[i] = 0.86 + rand() * 0.28;
-  }
-
   for (let i = 0; i <= spineSegs; i++) {
     const t = i / spineSegs;
     const center = spinePts[i];
     const tangent = spineTangents[i];
 
-    // Cross-section frame in XY plane + Z thickness
+    // Cross-section frame: normalVec points radially outward/upward along arch exterior, binormalVec is +Z
     normalVec.crossVectors(tangent, zAxis).normalize();
     binormalVec.copy(zAxis);
 
-    // Wider wave-cut bases at both feet, tapering slightly toward the rugged stone crown
-    const footFactor = Math.exp(-Math.min(t, 1 - t) * 9.5);
+    // Flared wave-cut sea bases + sturdy basalt haunches + sculpted stone crown
+    const edgeT = Math.min(t, 1 - t);
+    const footFlare = Math.exp(-edgeT * 9.0);
+    const waveNotch = -Math.exp(-Math.pow((edgeT - 0.065) / 0.032, 2)) * 2.4;
     const crownDist = Math.abs(t - 0.5) * 2.0; // 0 at crown, 1 at feet
-    const radInPlane = 17.5 + crownDist * 7.5 + footFactor * 11.5;
-    const radZ = 21.0 + crownDist * 8.0 + footFactor * 11.0;
+    const crownMask = 1.0 - crownDist; // 1 at crown, 0 at feet
+    const pillarMask = THREE.MathUtils.smoothstep(crownDist, 0.38, 0.88);
+    // Slight asymmetry between left & right pillar massing
+    const legMass = 1.0 + (0.5 - t) * 0.14;
+
+    const radInPlane = (16.2 + crownDist * 8.2 + footFlare * 12.0 + waveNotch) * legMass;
+    const radZ = (20.5 + crownDist * 8.4 + footFlare * 11.5 + waveNotch) * legMass;
 
     for (let j = 0; j <= ringSegs; j++) {
       const u = j / ringSegs;
@@ -938,37 +1278,35 @@ function createNaturalArchGeometry(): THREE.BufferGeometry {
       const cPhi = Math.cos(phi);
       const sPhi = Math.sin(phi);
 
-      const nIdx = i * (ringSegs + 1) + (j % ringSegs);
-      const crag = cragNoise[nIdx];
-      // Slight flat sandstone cap along top outer crest of the arch
-      const rA = radInPlane * crag;
-      const rB = radZ * (0.92 + 0.16 * Math.cos(phi * 3 + i * 0.5));
+      // Continuous multi-frequency organic ocean-eroded sculpting (zero spiky single-vertex noise)
+      const pillarRib =
+        (Math.pow(Math.abs(Math.sin(phi * 3.0 + t * 2.4)), 0.65) - 0.55) * 0.16 * pillarMask;
+      const organicCrag =
+        Math.cos(phi * 2.0 + t * 9.5) * 0.085 +
+        Math.sin(phi * 3.0 - t * 14.0 + 1.2) * 0.065 +
+        Math.cos(phi * 5.0 + t * 21.0 - 0.7) * 0.036 +
+        Math.sin(phi * 7.0 - t * 29.0) * 0.018;
+
+      // Natural flat weathered bridge deck on outer top crown + carved concave vault on underside
+      // Note: normalVec points outward along arch outer rim when cPhi > 0, inward toward archway when cPhi < 0
+      const topFlatten = cPhi > 0.25 ? -Math.pow((cPhi - 0.25) / 0.75, 2.0) * 0.16 * crownMask : 0;
+      const underVault = cPhi < -0.2 ? -Math.pow((-cPhi - 0.2) / 0.8, 1.8) * 0.14 * crownMask : 0;
+
+      const rA = radInPlane * (1.0 + organicCrag + pillarRib + topFlatten + underVault);
+      const rB = radZ * (1.0 + organicCrag * 0.92 + pillarRib * 0.85 + Math.cos(phi * 3.0 + t * 8.0) * 0.07);
 
       const vx = center.x + normalVec.x * cPhi * rA + binormalVec.x * sPhi * rB;
       const vy = center.y + normalVec.y * cPhi * rA + binormalVec.y * sPhi * rB;
       const vz = center.z + normalVec.z * cPhi * rA + binormalVec.z * sPhi * rB;
 
-      // Waterline sea-spray + wet basalt base + sunlit warm sandstone span
-      let cr = 0.96;
-      let cg = 0.91;
-      let cb = 0.84;
-      if (vy < 4.5) {
-        cr = 1.12;
-        cg = 1.14;
-        cb = 1.16;
-      } else if (vy < 14.0) {
-        cr = 0.62;
-        cg = 0.65;
-        cb = 0.69;
-      } else if (vy > 118.0) {
-        cr = 1.04;
-        cg = 0.96;
-        cb = 0.84;
-      }
+      // Subtle structural AO: deeper shadow inside the vaulted archway underside & vertical flutes
+      const undersideAo = cPhi < 0 ? 1.0 - Math.min(1.0, -cPhi) * 0.24 * (0.4 + 0.6 * crownMask) : 1.0;
+      const fluteAo = 1.0 - Math.max(0, -pillarRib) * 0.9;
+      const ao = THREE.MathUtils.clamp(undersideAo * fluteAo, 0.70, 1.04);
 
       positions.push(vx, vy, vz);
-      uvs.push(u * 2.5, t * 7.5);
-      colors.push(cr, cg, cb);
+      uvs.push(u * 3.5, t * 9.5);
+      colors.push(ao, ao, ao);
     }
   }
 
@@ -984,16 +1322,14 @@ function createNaturalArchGeometry(): THREE.BufferGeometry {
     }
   }
 
-  const indexedGeo = new THREE.BufferGeometry();
-  indexedGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  indexedGeo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-  indexedGeo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  indexedGeo.setIndex(indices);
-
-  const faceted = indexedGeo.toNonIndexed();
-  indexedGeo.dispose();
-  faceted.computeVertexNormals();
-  return faceted;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  weldSeamNormals(geo, spineSegs + 1, ringSegs);
+  return geo;
 }
 
 /**
@@ -1014,13 +1350,171 @@ function createArchipelagoTerrain(sunDirection: THREE.Vector3): {
 
   const cliffMat = new THREE.MeshStandardMaterial({
     map: cliffMaps.map,
-    bumpMap: cliffMaps.bumpMap,
-    bumpScale: 2.2,
-    roughness: 0.88,
-    metalness: 0.06,
+    normalMap: cliffMaps.normalMap,
+    normalScale: new THREE.Vector2(1.45, 1.45),
+    roughnessMap: cliffMaps.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.04,
+    envMapIntensity: 0.35,
     vertexColors: true,
-    flatShading: true,
+    flatShading: false,
   });
+
+  cliffMat.customProgramCacheKey = () => 'aegis_archipelago_cliff_pbr_v2';
+  cliffMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uCliffSunDir = { value: sunDirection.clone() };
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec3 vCliffWorldPos;
+        varying vec3 vCliffWorldNormal;
+        `
+      )
+      .replace(
+        '#include <project_vertex>',
+        /* glsl */ `
+        #include <project_vertex>
+        vec4 cliffPosLocal = vec4( transformed, 1.0 );
+        vec3 cliffNormLocal = objectNormal;
+        #ifdef USE_INSTANCING
+          cliffPosLocal = instanceMatrix * cliffPosLocal;
+          // Exact inverse-transpose normal transform for orthogonal rotation + non-uniform scale
+          vec3 instC0 = instanceMatrix[0].xyz;
+          vec3 instC1 = instanceMatrix[1].xyz;
+          vec3 instC2 = instanceMatrix[2].xyz;
+          cliffNormLocal =
+            (instC0 / max(dot(instC0, instC0), 1e-6)) * objectNormal.x +
+            (instC1 / max(dot(instC1, instC1), 1e-6)) * objectNormal.y +
+            (instC2 / max(dot(instC2, instC2), 1e-6)) * objectNormal.z;
+        #endif
+        vCliffWorldPos = ( modelMatrix * cliffPosLocal ).xyz;
+        vCliffWorldNormal = normalize( mat3( modelMatrix ) * cliffNormLocal );
+        `
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        uniform vec3 uCliffSunDir;
+        varying vec3 vCliffWorldPos;
+        varying vec3 vCliffWorldNormal;
+
+        float cliffHash21(vec2 p) {
+          p = fract(p * vec2(127.1, 311.7));
+          p += dot(p, p + 34.23);
+          return fract(p.x * p.y);
+        }
+
+        float cliffNoise2(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = cliffHash21(i);
+          float b = cliffHash21(i + vec2(1.0, 0.0));
+          float c = cliffHash21(i + vec2(0.0, 1.0));
+          float d = cliffHash21(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+        `
+      )
+      .replace(
+        '#include <color_fragment>',
+        /* glsl */ `
+        #include <color_fragment>
+        vec3 cwNorm = normalize(vCliffWorldNormal);
+        float cliffH = vCliffWorldPos.y;
+
+        // World-space multi-scale geological variation to break repetition across all sea-stacks
+        float worldPatch = cliffNoise2(vCliffWorldPos.xz * 0.011 + vec2(cliffH * 0.006, -cliffH * 0.005));
+        float worldFracture = cliffNoise2(vec2(vCliffWorldPos.x * 0.032 + vCliffWorldPos.z * 0.024, cliffH * 0.018 + worldPatch * 2.2));
+        float microVar = cliffNoise2(vCliffWorldPos.xz * 0.068 + vec2(cliffH * 0.044));
+
+        // Natural dark volcanic slate (#2d333b) & warm sunlit coastal sandstone highlights (#8a7965)
+        vec3 basaltSlateLin = vec3(0.028, 0.036, 0.048);
+        vec3 sandstoneLin = vec3(0.245, 0.184, 0.124);
+        float sunFacing = clamp(dot(cwNorm, uCliffSunDir) * 0.5 + 0.5, 0.0, 1.0);
+        float sandMask =
+          smoothstep(0.32, 0.78, worldPatch * 0.62 + worldFracture * 0.38) *
+          smoothstep(10.0, 44.0, cliffH);
+        vec3 geoTint = mix(
+          basaltSlateLin * 2.3,
+          sandstoneLin * 1.44,
+          sandMask * (0.58 + 0.42 * sunFacing)
+        );
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * (0.72 + geoTint * 2.4), 0.52);
+
+        // Soft mossy / coastal lichen accents (#3d4a3a) on upward-facing upper terraces & mesa plateaus
+        float upFacing = smoothstep(0.46, 0.80, cwNorm.y);
+        float mossHeight = smoothstep(24.0, 68.0, cliffH);
+        float mossPatch = smoothstep(0.34, 0.72, worldPatch * 0.55 + microVar * 0.45);
+        float cliffMossMask = upFacing * mossHeight * mossPatch;
+        vec3 mossLichenLin = vec3(0.048, 0.072, 0.042);
+        diffuseColor.rgb = mix(
+          diffuseColor.rgb,
+          mossLichenLin * (0.86 + 0.42 * microVar),
+          cliffMossMask * 0.84
+        );
+
+        // Subtle dark damp wave-lashed tide-line (#161d24) at ocean base (y = 0..15)
+        float tideWave = (worldFracture - 0.5) * 3.8 + (microVar - 0.5) * 1.8;
+        float tideY = cliffH + tideWave;
+        float cliffWetMask = 1.0 - smoothstep(4.0, 15.5, tideY);
+        vec3 dampTideLin = vec3(0.0085, 0.0135, 0.020);
+        diffuseColor.rgb = mix(
+          diffuseColor.rgb,
+          dampTideLin + diffuseColor.rgb * 0.24,
+          cliffWetMask * 0.86
+        );
+
+        // Thin frothy white sea-salt & breaking spray rim clinging irregularly right at the waterline
+        float sprayLine = (1.0 - smoothstep(0.5, 3.0, tideY)) * smoothstep(-2.5, 0.4, tideY);
+        float sprayBreak = smoothstep(0.28, 0.74, microVar * 0.7 + worldFracture * 0.3);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.64, 0.70, 0.74), sprayLine * sprayBreak * 0.50);
+        `
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        /* glsl */ `
+        #include <roughnessmap_fragment>
+        // Damp tide-line gleams naturally in golden-hour sunlight; upper moss terraces stay matte
+        roughnessFactor = mix(roughnessFactor, 0.24, cliffWetMask * 0.86);
+        roughnessFactor = mix(roughnessFactor, 0.96, cliffMossMask * 0.68);
+        `
+      )
+      .replace(
+        '#include <opaque_fragment>',
+        /* glsl */ `
+        #include <opaque_fragment>
+        // Golden-hour coastal aerial perspective haze so distant sea-stacks recede into warm mist
+        vec3 cliffToFrag = vCliffWorldPos - cameraPosition;
+        float cliffDist = length(cliffToFrag);
+        vec3 cliffViewDir = cliffToFrag / max(cliffDist, 0.001);
+        vec3 cliffViewHoriz = normalize(vec3(cliffViewDir.x, 0.0, cliffViewDir.z) + vec3(0.0001));
+        vec3 cliffSunHoriz = normalize(vec3(uCliffSunDir.x, 0.0, uCliffSunDir.z));
+        float cliffHorizSun = clamp(dot(cliffViewHoriz, cliffSunHoriz) * 0.5 + 0.5, 0.0, 1.0);
+        float cliffSunAlign = clamp(dot(cliffViewHoriz, cliffSunHoriz), 0.0, 1.0);
+        float cliffSunForward = pow(clamp(dot(cliffViewDir, uCliffSunDir), 0.0, 1.0), 4.0);
+
+        vec3 cliffCoolMist = vec3(0.48, 0.66, 0.78);
+        vec3 cliffWarmMist = vec3(0.96, 0.70, 0.44);
+        vec3 cliffHazeCol = mix(
+          cliffCoolMist,
+          cliffWarmMist,
+          pow(cliffHorizSun, 1.72) * 0.82 + pow(cliffSunAlign, 3.0) * 0.24
+        );
+        cliffHazeCol += vec3(0.42, 0.25, 0.11) * cliffSunForward * 0.45;
+
+        float cliffHeightAtten = mix(1.0, 0.64, smoothstep(0.0, 240.0, vCliffWorldPos.y));
+        float cliffHazeAmt = (1.0 - exp(-max(cliffDist - 110.0, 0.0) * 0.00056)) * cliffHeightAtten;
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, cliffHazeCol, clamp(cliffHazeAmt * 0.82, 0.0, 0.84));
+        `
+      );
+  };
 
   const spires: SpireCollider[] = [];
   const arches: ArchCollider[] = [];
@@ -1050,7 +1544,7 @@ function createArchipelagoTerrain(sunDirection: THREE.Vector3): {
     dummy.updateMatrix();
     archMesh.setMatrixAt(i, dummy.matrix);
 
-    rockColor.setHex(i === 1 ? 0xf2dfc8 : 0xe4d6c5);
+    rockColor.setHex(i === 1 ? 0xf6eadc : 0xe9e1d8);
     archMesh.setColorAt(i, rockColor);
 
     const cosY = Math.cos(a.yaw);
@@ -1108,11 +1602,11 @@ function createArchipelagoTerrain(sunDirection: THREE.Vector3): {
 
   const placements: RockPlacement[] = [];
   const rockTints = [
-    0xeadbc8, // warm sunlit coastal sandstone
-    0xdcc8b2, // golden weathered cliff
-    0xc9beb4, // basalt-sandstone mix
-    0xbec2c8, // weathered sea-basalt
-    0xe5cdb2, // warm ochre canyon rock
+    0xf4ebe0, // warm sunlit coastal sandstone-basalt
+    0xe8dfd4, // weathered golden-slate cliff
+    0xdadfe4, // cool volcanic sea-basalt
+    0xe6e2dc, // weathered coastal granite-slate
+    0xf0e3d2, // warm sunlit cliff face
   ];
 
   // Helper to verify a candidate rock never obstructs spawn corridor, mothership lagoon, or arch lanes
@@ -1759,14 +2253,25 @@ export function createPlanetaryArena(): PlanetaryArena {
   const sunDirection = new THREE.Vector3(0.55, 0.34, -0.76).normalize();
 
   // --- Golden-Hour Coastal Lighting (inside arena.group so toggling group.visible switches lighting cleanly) ---
-  const sunLight = new THREE.DirectionalLight(0xfff1d6, 3.2);
-  sunLight.position.copy(sunDirection).multiplyScalar(1800);
+  const sunLight = new THREE.DirectionalLight(0xfff0d4, 3.4);
+  sunLight.position.copy(sunDirection).multiplyScalar(65);
+  sunLight.castShadow = true;
+  sunLight.shadow.mapSize.set(1024, 1024);
+  sunLight.shadow.camera.left = -14;
+  sunLight.shadow.camera.right = 14;
+  sunLight.shadow.camera.top = 14;
+  sunLight.shadow.camera.bottom = -14;
+  sunLight.shadow.camera.near = 1;
+  sunLight.shadow.camera.far = 240;
+  sunLight.shadow.bias = -0.0005;
+  sunLight.shadow.normalBias = 0.025;
   group.add(sunLight);
+  group.add(sunLight.target);
 
-  const hemiLight = new THREE.HemisphereLight(0x7cc8ff, 0x164a5e, 1.05);
+  const hemiLight = new THREE.HemisphereLight(0x7cc8ff, 0x164a5e, 1.15);
   group.add(hemiLight);
 
-  const rimLight = new THREE.DirectionalLight(0xffcc88, 0.75);
+  const rimLight = new THREE.DirectionalLight(0xffcc88, 0.72);
   rimLight.position.set(-0.62, 0.28, 0.73).normalize().multiplyScalar(1100);
   group.add(rimLight);
 
@@ -1984,6 +2489,7 @@ export function createPlanetaryArena(): PlanetaryArena {
   return {
     group,
     sunDirection,
+    sunLight,
     getFloorHeight,
     getCanyonPushout,
     update,

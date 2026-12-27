@@ -391,15 +391,14 @@ body,
   box-shadow: 0 0 6px rgba(255, 59, 78, 0.65);
 }
 
-/* 1v1 Ace Rival Boss Bar (Duel Mode) */
+/* 1v1 Ace Rival Clean Duel Strip (No Boss HP/Shield Bars) */
 .hud-mission-strip.is-duel {
   border-color: rgba(255, 59, 78, 0.34);
   border-top-color: rgba(255, 59, 78, 0.72);
-  background: linear-gradient(180deg, rgba(22, 8, 16, 0.78), rgba(5, 10, 20, 0.72));
+  background: linear-gradient(180deg, rgba(22, 8, 16, 0.76), rgba(5, 10, 20, 0.7));
   box-shadow:
-    0 6px 26px rgba(0, 0, 0, 0.44),
-    0 0 22px rgba(255, 59, 78, 0.14);
-  transition: border-color 110ms ease, box-shadow 110ms ease, background-color 110ms ease;
+    0 6px 26px rgba(0, 0, 0, 0.42),
+    0 0 20px rgba(255, 59, 78, 0.14);
 }
 
 .hud-mission-strip.is-duel .hud-wave-badge {
@@ -409,137 +408,23 @@ body,
   box-shadow: 0 0 10px rgba(255, 59, 78, 0.28);
 }
 
-.hud-mission-strip.is-boss-hit {
-  border-color: rgba(255, 214, 128, 0.92);
-  border-top-color: #ffffff;
-  box-shadow:
-    0 0 24px rgba(255, 176, 46, 0.62),
-    inset 0 0 16px rgba(255, 224, 150, 0.22);
-}
-
 .hud-boss-block {
   flex: 1 1 auto;
-  min-width: 148px;
+  min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 3.5px;
-}
-
-.hud-boss-header {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  line-height: 1;
+  align-items: center;
+  justify-content: center;
 }
 
 .hud-boss-name {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
-  letter-spacing: 0.11em;
+  letter-spacing: 0.12em;
   color: #ffe8ec;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  text-shadow: 0 0 10px rgba(255, 59, 78, 0.4);
-}
-
-.hud-boss-readout {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: baseline;
-  gap: 4px;
-  font-size: 9.5px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-}
-
-.hud-boss-shd-pct {
-  color: var(--cyan-hyper);
-}
-
-.hud-boss-sep {
-  color: var(--ice-faint);
-}
-
-.hud-boss-hull-pct {
-  color: #ff6e7d;
-}
-
-.hud-boss-bars {
-  display: flex;
-  flex-direction: column;
-  gap: 2.5px;
-}
-
-.hud-boss-shield-track,
-.hud-boss-hull-track {
-  position: relative;
-  border-radius: 2px;
-}
-
-.hud-boss-shield-track {
-  height: 5.5px;
-  background: rgba(56, 232, 255, 0.13);
-}
-
-.hud-boss-hull-track {
-  height: 6.5px;
-  background: rgba(255, 59, 78, 0.15);
-}
-
-.hud-boss-hull-track::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: 3;
-  background: repeating-linear-gradient(
-    90deg,
-    transparent 0,
-    transparent calc(20% - 1.5px),
-    rgba(6, 9, 16, 0.72) calc(20% - 1.5px),
-    rgba(6, 9, 16, 0.72) 20%
-  );
-  pointer-events: none;
-}
-
-.hud-boss-trail {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  background: linear-gradient(90deg, rgba(255, 200, 96, 0.85), rgba(255, 250, 230, 0.96));
-  transition: transform 360ms cubic-bezier(0.22, 1, 0.36, 1) 110ms;
-}
-
-.hud-boss-shield-fill,
-.hud-boss-hull-fill {
-  position: relative;
-  z-index: 2;
-  transition: transform 65ms linear, background 90ms ease;
-}
-
-.hud-boss-shield-fill {
-  background: linear-gradient(90deg, var(--cyan) 0%, #6894ff 55%, #ff3b6b 100%);
-  box-shadow: 0 0 10px rgba(56, 232, 255, 0.55);
-}
-
-.hud-boss-hull-fill {
-  background: linear-gradient(90deg, #c9142c 0%, var(--crimson) 72%, #ff7a6b 100%);
-  box-shadow: 0 0 10px rgba(255, 59, 78, 0.6);
-}
-
-.hud-boss-shield-track.is-hit .hud-boss-shield-fill,
-.hud-boss-hull-track.is-hit .hud-boss-hull-fill {
-  background: linear-gradient(90deg, #ffe394, #ffffff);
-  box-shadow: 0 0 16px #ffffff, 0 0 22px var(--amber);
-}
-
-.hud-boss-shield-track.is-depleted {
-  background: rgba(238, 246, 255, 0.08);
-}
-
-.hud-boss-hull-track.is-crit .hud-boss-hull-fill {
-  box-shadow: 0 0 14px rgba(255, 59, 78, 0.95);
+  text-shadow: 0 0 10px rgba(255, 59, 78, 0.42);
 }
 
 .hud-sandbox-banner {
@@ -1411,6 +1296,49 @@ body,
   50% {
     box-shadow: 0 0 28px rgba(255, 176, 46, 1), 0 0 12px rgba(255, 92, 24, 0.85), inset 0 0 14px rgba(255, 224, 150, 0.55);
     border-color: #ffe39a;
+  }
+}
+
+.touch-btn-missile.is-ready-lock {
+  border-color: var(--crimson);
+  background: radial-gradient(circle, rgba(255, 59, 78, 0.56), rgba(58, 12, 18, 0.9));
+  color: #ffffff;
+  animation: missile-ready-lock-pulse 0.5s ease-in-out infinite;
+}
+
+.touch-btn-missile.is-ready-lock .touch-msl-hint {
+  color: #ffe39a;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  text-shadow: 0 0 8px rgba(255, 59, 78, 0.95);
+}
+
+.touch-btn-missile.is-ready-lock .touch-msl-label {
+  color: #ffffff;
+}
+
+.touch-btn-missile.is-ready-lock:active,
+.touch-btn-missile.is-ready-lock.is-pressed {
+  animation: none;
+  transform: scale(0.92);
+}
+
+@keyframes missile-ready-lock-pulse {
+  0%, 100% {
+    border-color: var(--crimson);
+    box-shadow:
+      0 0 14px rgba(255, 59, 78, 0.82),
+      0 0 26px rgba(255, 176, 46, 0.42),
+      inset 0 0 12px rgba(255, 59, 78, 0.44);
+    transform: scale(1);
+  }
+  50% {
+    border-color: var(--amber);
+    box-shadow:
+      0 0 24px rgba(255, 59, 78, 1),
+      0 0 36px rgba(255, 176, 46, 0.82),
+      inset 0 0 16px rgba(255, 212, 120, 0.58);
+    transform: scale(1.045);
   }
 }
 
@@ -2552,25 +2480,8 @@ body,
     gap: 8px;
   }
 
-  .hud-boss-block {
-    gap: 2.5px;
-    min-width: 132px;
-  }
-
   .hud-boss-name {
     font-size: 9.5px;
-  }
-
-  .hud-boss-readout {
-    font-size: 8.5px;
-  }
-
-  .hud-boss-shield-track {
-    height: 4.5px;
-  }
-
-  .hud-boss-hull-track {
-    height: 5.5px;
   }
 
   .hud-radio-banner {

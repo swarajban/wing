@@ -15,6 +15,7 @@ import { createPlanetaryArena } from './world/planetaryArena';
 import { createInitialPlayerState, FlightController } from './flight/flightController';
 import { StomachDropCameraRig } from './flight/cameraRig';
 import { InputManager } from './input/inputManager';
+import { HapticsEngine } from './input/haptics';
 import { SoundEngine } from './audio/soundEngine';
 import { VFXSystem } from './combat/vfx';
 import { CombatSystem } from './combat/combatSystem';
@@ -122,9 +123,10 @@ function bootstrap(): void {
     stencil: false,
   });
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.12;
+  renderer.toneMappingExposure = 1.04;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.shadowMap.enabled = false;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x02040a);
@@ -144,9 +146,9 @@ function bootstrap(): void {
   const renderPass = new RenderPass(scene, camera);
   const bloomPass = new UnrealBloomPass(
     new THREE.Vector2(window.innerWidth, window.innerHeight),
-    0.34,
-    0.40,
-    0.92
+    0.28,
+    0.36,
+    1.18
   );
   const outputPass = new OutputPass();
   composer.addPass(renderPass);
@@ -167,17 +169,30 @@ function bootstrap(): void {
   const audio = new SoundEngine();
   audio.setEnabled(tuning.audioEnabled);
 
+  const haptics = new HapticsEngine();
+  haptics.setEnabled(tuning.hapticsEnabled);
+
   const vfx = new VFXSystem(scene);
   const flightController = new FlightController();
   const cameraRig = new StomachDropCameraRig(camera);
   const inputManager = new InputManager();
+  inputManager.setHaptics(haptics);
 
   const player = createInitialPlayerState();
   const mission = createInitialMissionState(cruiser.position, tuning.arena);
 
-  const combat = new CombatSystem(scene, envMap, vfx, audio, (shake) => {
-    cameraRig.addShake(shake);
-  });
+  const combat = new CombatSystem(
+    scene,
+    envMap,
+    vfx,
+    audio,
+    (shake) => {
+      cameraRig.addShake(shake);
+    },
+    (ev) => {
+      haptics.pulse(ev);
+    }
+  );
 
   function applyArenaBiome(arena: ArenaBiome, resetFlight: boolean): void {
     tuning = { ...tuning, arena };
@@ -190,6 +205,9 @@ function bootstrap(): void {
     const isPlanetary = arena === 'planetary';
     orbitalArena.group.visible = !isPlanetary;
     planetaryArena.group.visible = isPlanetary;
+    const shadowsAllowed = tuning.graphicsQuality !== 'performance';
+    orbitalArena.sunLight.castShadow = !isPlanetary && shadowsAllowed;
+    planetaryArena.sunLight.castShadow = isPlanetary && shadowsAllowed;
     scene.background = new THREE.Color(isPlanetary ? 0x2c689c : 0x02040b);
 
     const targetCruiserPos = isPlanetary ? PLANETARY_CRUISER_POS : ORBITAL_CRUISER_POS;
@@ -249,6 +267,11 @@ function bootstrap(): void {
 
   const hud = new TacticalHUD(hudRoot, {
     onStartMission: (mode, arena) => startSession(mode, arena),
+    onSelectArena: (arena) => {
+      if (mission.phase === 'title') {
+        applyArenaBiome(arena, true);
+      }
+    },
     onRestart: () => startSession(mission.mode, tuning.arena),
     onNextWave: () => {
       audio.unlock();
@@ -288,6 +311,7 @@ function bootstrap(): void {
       const arenaChanged = nextTuning.arena !== tuning.arena;
       tuning = nextTuning;
       audio.setEnabled(tuning.audioEnabled);
+      haptics.setEnabled(tuning.hapticsEnabled);
       hud.setAudioMuted(!tuning.audioEnabled);
       hud.setMechanics(tuning.mechanics);
       applyGraphicsQuality();
@@ -331,21 +355,27 @@ function bootstrap(): void {
   function applyGraphicsQuality(): void {
     const nativeDpr = window.devicePixelRatio || 1;
     let maxDpr = 1.65;
+    const shadowsEnabled = tuning.graphicsQuality !== 'performance';
+    renderer.shadowMap.enabled = shadowsEnabled;
+    const isPlanetary = tuning.arena === 'planetary';
+    orbitalArena.sunLight.castShadow = !isPlanetary && shadowsEnabled;
+    planetaryArena.sunLight.castShadow = isPlanetary && shadowsEnabled;
+
     if (tuning.graphicsQuality === 'performance') {
       maxDpr = 1.15;
       bloomPass.enabled = false;
     } else if (tuning.graphicsQuality === 'ultra') {
       maxDpr = 2.0;
       bloomPass.enabled = true;
-      bloomPass.strength = 0.42;
-      bloomPass.radius = 0.46;
-      bloomPass.threshold = 0.90;
+      bloomPass.strength = 0.32;
+      bloomPass.radius = 0.40;
+      bloomPass.threshold = 1.14;
     } else {
       maxDpr = 1.65;
       bloomPass.enabled = true;
-      bloomPass.strength = 0.34;
-      bloomPass.radius = 0.40;
-      bloomPass.threshold = 0.92;
+      bloomPass.strength = 0.28;
+      bloomPass.radius = 0.36;
+      bloomPass.threshold = 1.18;
     }
 
     const w = window.innerWidth;
@@ -369,6 +399,14 @@ function bootstrap(): void {
 
   const tempVel = new THREE.Vector3();
 
+  function syncHeroShadowLight(targetPos: THREE.Vector3): void {
+    const activeArena = tuning.arena === 'planetary' ? planetaryArena : orbitalArena;
+    const sun = activeArena.sunLight;
+    sun.target.position.copy(targetPos);
+    sun.position.copy(targetPos).addScaledVector(activeArena.sunDirection, 60);
+    sun.target.updateMatrixWorld();
+  }
+
   function updateActiveArena(
     dt: number,
     playerPos: THREE.Vector3,
@@ -381,6 +419,7 @@ function bootstrap(): void {
     } else {
       orbitalArena.update(dt, playerPos, playerVel, boostFactor, time);
     }
+    syncHeroShadowLight(valkyrie.group.position);
   }
 
   function frame(now: number): void {
@@ -417,6 +456,7 @@ function bootstrap(): void {
     } else if (mission.phase === 'active') {
       // Pause active simulation cleanly whenever Flight Feel Lab drawer is open!
       if (tuningLab.isOpen()) {
+        syncHeroShadowLight(valkyrie.group.position);
         audio.updateEngine(0.12, false, 1.0, false);
         cameraRig.update(realDt, player, tuning, 'gameplay', elapsed);
         const enemies = combat.getEnemySnapshots(player.position);
@@ -428,6 +468,7 @@ function bootstrap(): void {
       } else if (player.hitstopTimer > 0) {
         // Visceral micro-hitstop on Perfect Deflect
         player.hitstopTimer = Math.max(0, player.hitstopTimer - realDt);
+        syncHeroShadowLight(valkyrie.group.position);
         cameraRig.update(realDt * 0.25, player, tuning, 'gameplay', elapsed);
         const enemies = combat.getEnemySnapshots(player.position);
         const pickups = combat.getPickupSnapshots();
@@ -461,16 +502,19 @@ function bootstrap(): void {
         if (flightResult.maneuverStarted === 'loop') {
           audio.playManeuverWhoosh('loop');
           cameraRig.addShake(0.35);
+          haptics.pulse('maneuver');
         } else if (
           flightResult.maneuverStarted === 'roll_left' ||
           flightResult.maneuverStarted === 'roll_right'
         ) {
           audio.playManeuverWhoosh('roll');
           cameraRig.addShake(0.18);
+          haptics.pulse('maneuver');
         }
         if (flightResult.driftStarted) {
           audio.playDriftWhoosh();
           cameraRig.addShake(0.16);
+          haptics.pulse('maneuver');
         }
 
         const isBoosting = input.boost && player.boostEnergy > 4;
