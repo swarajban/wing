@@ -3845,7 +3845,7 @@ export class TacticalHUD {
               1v1 ACE DUEL
             </button>
             <button type="button" class="hud-cta hud-btn-secondary" data-action="start-mission1">
-              MISSION 1 · 3v1
+              MISSION 1 · 4v1 SQUAD
             </button>
             <button type="button" class="hud-cta hud-btn-ghost hud-btn-tertiary" data-action="start-sandbox">
               SANDBOX

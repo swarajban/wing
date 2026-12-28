@@ -119,11 +119,11 @@ function createInitialMissionState(
       arena === 'planetary'
         ? 'MISSION 01 // AEGIS CANYON INTERCEPT'
         : 'MISSION 01 // ORBITAL INTERCEPT',
-    objectiveText: 'Defend CVN-77 Reasonable Force from 3 incoming interceptors',
+    objectiveText: 'Defend CVN-77 Reasonable Force from 4 hostile bandits',
     cruiserPosition: cruiserPosition.clone(),
     cruiserHull: 100,
     cruiserMaxHull: 100,
-    enemiesTotal: 3,
+    enemiesTotal: 4,
     enemiesDestroyed: 0,
     waveNumber: 1,
     elapsedSeconds: 0,
@@ -131,7 +131,7 @@ function createInitialMissionState(
     kills: 0,
     radioSpeaker: 'F-9X SUBTLETY OPTIONAL // AI',
     radioMessage:
-      'S-foils calibrated. Three bandits harassing CVN-77 Reasonable Force—shall we ruin their afternoon?',
+      'S-foils calibrated. Four unshielded bandits inbound on CVN-77—hold MSL to paint the whole formation!',
     radioTimer: 0,
     outOfBoundsWarning: false,
   };

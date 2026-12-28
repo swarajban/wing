@@ -198,6 +198,7 @@ const MISSION1_RAIDER_NAMES = [
   'BANDIT-1 Aggressive Negotiations',
   'BANDIT-2 Unsolicited Advice',
   'BANDIT-3 Bad Manners',
+  'BANDIT-4 Mildly Inconvenient',
 ];
 
 const EXTRA_CULTURE_NAMES = [
@@ -1373,6 +1374,8 @@ export class CombatSystem {
   private limpetRegenTimer = 0;
   private bombRegenTimer = 0;
   private paintTimer = 0;
+  private multiKillCount = 0;
+  private multiKillTimer = 0;
   private lockBeepTimer = 0;
   private rwrHapticTimer = 0;
   private cruiserFlakTimer = 0.8;
@@ -1929,7 +1932,7 @@ export class CombatSystem {
         mission.arena === 'planetary'
           ? 'INTERCEPT: AEGIS CANYON DEFENSE'
           : 'INTERCEPT: DEFEND CVN-77 REASONABLE FORCE';
-      mission.objectiveText = 'Eliminate hostile interceptors (0/3)';
+      mission.objectiveText = 'Eliminate hostile bandit squadron (0/4)';
     } else {
       mission.missionTitle = 'FLIGHT LAB // LIVE-FIRE RANGE';
       mission.objectiveText = 'Test flight physics, Grid-Time & FPS arsenal';
@@ -2001,6 +2004,8 @@ export class CombatSystem {
     this.limpetRegenTimer = 0;
     this.bombRegenTimer = 0;
     this.paintTimer = 0;
+    this.multiKillCount = 0;
+    this.multiKillTimer = 0;
     this.lockBeepTimer = 0;
     this.rwrHapticTimer = 0;
     this.cruiserFlakTimer = 0.7;
@@ -2018,7 +2023,7 @@ export class CombatSystem {
     this.pendingRadio = null;
 
     if (mode === 'duel') {
-      // Spawn EXACTLY ONE imposing Ace Rival right ahead for a classic head-on pass!
+      // Spawn EXACTLY ONE imposing Shielded Ace Rival on a dramatic flank cross-pass!
       const ace = this.spawnAceDuelRival(mission, player.position, player.quaternion);
       this.setRadio(
         mission,
@@ -2027,27 +2032,27 @@ export class CombatSystem {
         5.4,
       );
     } else {
-      // Spawn initial wing of 3 raiders
-      this.spawnRaiderWave(mission, 3, true);
+      // Halo Enemy Hierarchy: Wave 1 launches a crisp 4-ship V-formation of fast unshielded Bandits!
+      this.spawnRaiderWave(mission, 4, true, false);
 
       if (mode === 'mission1') {
         this.setRadio(
           mission,
           SPEAKER_CRUISER,
-          'Subtlety Optional, three hostile bandits inbound on our flank—kindly discourage them.',
+          'Subtlety Optional, four unshielded bandits diving in formation—clear them off our bow!',
           4.6,
         );
         this.pendingRadio = {
           delay: 4.8,
           speaker: SPEAKER_MIND,
-          message: 'Three hostile pickets? Hold MSL to paint targets, Roll on red threat arcs. Weapons hot!',
-          duration: 4.4,
+          message: 'Four light fighters, zero shields! Hold MSL and sweep across the wing to multi-lock all four!',
+          duration: 4.8,
         };
       } else {
         this.setRadio(
           mission,
           SPEAKER_MIND,
-          'Flight Lab online. Grid-Time charged to 100%—go test Active Vents, Swarm Missiles & Limpets.',
+          'Flight Lab online. Four unshielded targets up ahead—test Hold-MSL Macross Multi-Lock!',
           5.0,
         );
       }
@@ -2057,6 +2062,8 @@ export class CombatSystem {
   public spawnNextWave(mission: MissionState): void {
     mission.waveNumber += 1;
     mission.phase = 'active';
+    this.multiKillCount = 0;
+    this.multiKillTimer = 0;
 
     if (mission.mode === 'duel') {
       const ace = this.spawnAceDuelRival(
@@ -2071,29 +2078,31 @@ export class CombatSystem {
       return;
     }
 
-    const count =
-      mission.mode === 'sandbox' ? 3 : Math.min(6, 2 + mission.waveNumber);
-    this.spawnRaiderWave(mission, count, false);
+    // Wave 2+: Halo "Elite + Grunts" hierarchy — 3–5 unshielded Bandits + 1 Shielded Ace Squadron Leader!
+    const banditCount =
+      mission.mode === 'sandbox' ? 4 : Math.min(5, 2 + mission.waveNumber);
+    const includeAceLeader = mission.mode === 'mission1';
+    this.spawnRaiderWave(mission, banditCount, false, includeAceLeader);
 
     if (mission.mode === 'mission1') {
-      mission.objectiveText = `Wave ${mission.waveNumber}: Intercept raiders (${mission.enemiesDestroyed}/${mission.enemiesTotal})`;
+      mission.objectiveText = `Wave ${mission.waveNumber}: Intercept Ace + Squadron (${mission.enemiesDestroyed}/${mission.enemiesTotal})`;
       this.setRadio(
         mission,
         SPEAKER_CRUISER,
-        `Wave ${mission.waveNumber} raiders dropping out of slipspace. Encore, Subtlety Optional.`,
+        `Wave ${mission.waveNumber} inbound—shielded Ace Leader escorting ${banditCount} light bandits!`,
         4.6,
       );
       this.pendingRadio = {
         delay: 4.8,
         speaker: SPEAKER_MIND,
-        message: `${count} fresh contacts. Let's remind them why politeness matters.`,
-        duration: 4.0,
+        message: 'Sweep the light bandits with a multi-lock swarm, then crack the Ace Leader’s shield!',
+        duration: 4.4,
       };
     } else {
       this.setRadio(
         mission,
         SPEAKER_MIND,
-        'Fresh target wing spawned off the port bow. Try sticking a Plasma Limpet or popping Grid-Time.',
+        'Fresh four-ship bandit wing spawned ahead. Hold MSL to sweep-lock the formation!',
         4.2,
       );
     }
@@ -2186,6 +2195,13 @@ export class CombatSystem {
       this.updateIonSparks(realStep);
       this.updatePickups(step, time, player, mission, false);
       return;
+    }
+
+    if (this.multiKillTimer > 0) {
+      this.multiKillTimer = Math.max(0, this.multiKillTimer - realStep);
+      if (this.multiKillTimer <= 0) {
+        this.multiKillCount = 0;
+      }
     }
 
     // Track maneuver timing (for Perfect Deflect window, Behind Enemy Lines missile break & loop quips)
@@ -3055,10 +3071,15 @@ export class CombatSystem {
             player.paintedTargetIds.push(picked.id);
             this.audio.playPaintLock(player.paintedTargetIds.length);
             this.onHaptic?.('lockAcquired');
-            const basePaintDelay = player.gridTimeActive ? 0.22 : 0.52;
-            this.paintTimer = picked.shield <= 0 ? basePaintDelay / 1.4 : basePaintDelay;
+            if (player.gridTimeActive) {
+              this.paintTimer = 0.16;
+            } else if (picked.maxShield <= 0) {
+              this.paintTimer = 0.26;
+            } else {
+              this.paintTimer = picked.shield <= 0 ? 0.32 : 0.46;
+            }
           } else {
-            this.paintTimer = 0.08;
+            this.paintTimer = 0.06;
           }
         }
       } else {
@@ -3079,7 +3100,7 @@ export class CombatSystem {
       } else if (player.paintedTargetIds.length > 0 && player.missileAmmo > 0) {
         const launchCount = Math.min(player.paintedTargetIds.length, player.missileAmmo);
         player.missileAmmo -= launchCount;
-        player.missileCooldown = 2.6 + (launchCount - 1) * 0.45;
+        player.missileCooldown = 2.2 + (launchCount - 1) * 0.25;
 
         for (let i = 0; i < launchCount; i++) {
           const targetId = player.paintedTargetIds[i];
@@ -3094,7 +3115,7 @@ export class CombatSystem {
             );
           } else {
             this.pendingMissileQueue.push({
-              delay: i * 0.11,
+              delay: i * 0.1,
               targetId,
               splayIndex: i,
               totalCount: launchCount,
@@ -3103,7 +3124,7 @@ export class CombatSystem {
         }
 
         if (launchCount >= 2) {
-          this.triggerCallout(player, `FOX 2 // ×${launchCount} LOCKED`, 'amber', 1.3);
+          this.triggerCallout(player, `FOX 2 // ×${launchCount} SWARM`, 'amber', 1.35);
         } else {
           this.triggerCallout(player, 'FOX 2 // LOCKED', 'amber', 1.05);
         }
@@ -3111,7 +3132,7 @@ export class CombatSystem {
       } else if (player.missileAmmo > 0) {
         // Quick-tap: ONLY home if primary reticle already has full lock (lockProgress >= 1); otherwise dumb-fire!
         player.missileAmmo -= 1;
-        player.missileCooldown = 2.6;
+        player.missileCooldown = 2.2;
         let targetId: string | null = null;
         if (player.lockTargetId && player.lockProgress >= 1) {
           const locked = this.findEnemyById(player.lockTargetId);
@@ -3187,7 +3208,8 @@ export class CombatSystem {
     player: PlayerState,
     forward: THREE.Vector3,
   ): EnemyEntity | null {
-    const cosLimit = Math.cos(THREE.MathUtils.degToRad(12));
+    // 16° Macross sweep cone so painting a 4-ship formation feels crisp & intoxicating
+    const cosLimit = Math.cos(THREE.MathUtils.degToRad(16));
     const candidates: Array<{ enemy: EnemyEntity; dot: number; count: number }> = [];
 
     for (let i = 0; i < this.enemies.length; i++) {
@@ -3195,7 +3217,7 @@ export class CombatSystem {
       if (!e.alive || e.dying) continue;
       this.tmpVecA.subVectors(e.position, player.position);
       const dist = this.tmpVecA.length();
-      if (dist > 1100 || dist < 4) continue;
+      if (dist > 1150 || dist < 4) continue;
       const dot = this.tmpVecA.dot(forward) / dist;
       if (dot < cosLimit) continue;
 
@@ -3203,6 +3225,12 @@ export class CombatSystem {
       for (let j = 0; j < player.paintedTargetIds.length; j++) {
         if (player.paintedTargetIds[j] === e.id) count += 1;
       }
+
+      // Smart Halo Hierarchy Cap: unshielded 1-shot Bandits cap at 1 missile lock (never waste 2 missiles on a grunt!),
+      // while Shielded Aces can stack up to 3 locks.
+      const maxLocksForTarget = e.maxShield > 0 ? 3 : 1;
+      if (count >= maxLocksForTarget) continue;
+
       candidates.push({ enemy: e, dot, count });
     }
 
@@ -4547,8 +4575,8 @@ export class CombatSystem {
     rig.group.quaternion.copy(quat);
 
     const roundScale = Math.max(0, mission.waveNumber - 1);
-    const aceMaxHp = 230 + roundScale * 35;
-    const aceMaxShield = 175 + roundScale * 25;
+    const aceMaxHp = 195 + roundScale * 25;
+    const aceMaxShield = 125 + roundScale * 20;
 
     const ace: EnemyEntity = {
       id,
@@ -4609,9 +4637,23 @@ export class CombatSystem {
     mission: MissionState,
     count: number,
     isWaveOne: boolean,
+    includeAceLeader = false,
   ): void {
     const cruiserPos = mission.cruiserPosition;
     const isPlanetary = mission.arena === 'planetary';
+
+    // Spawn Bandits in a dramatic forward V-echelon formation ahead of the player so you can
+    // sweep Hold-MSL across the entire wing for Macross multi-lock kills!
+    const playerForward = this.getForwardVector(this.lastPlayerQuat, this.tmpForward).clone();
+    const playerRight = new THREE.Vector3()
+      .crossVectors(playerForward, this.worldUp)
+      .normalize();
+    if (playerRight.lengthSq() < 0.01) playerRight.set(1, 0, 0);
+
+    const formOrigin = this.lastPlayerPos
+      .clone()
+      .addScaledVector(playerForward, isWaveOne ? 410 : 460)
+      .addScaledVector(this.worldUp, isPlanetary ? 45 : 32);
 
     for (let i = 0; i < count; i++) {
       this.entityCounter += 1;
@@ -4624,27 +4666,27 @@ export class CombatSystem {
         this.nameIndex += 1;
       }
 
-      const angle = (i / count) * Math.PI * 2 + (isWaveOne ? 0.55 : Math.random() * 2);
-      const radius = 260 + Math.random() * 130;
-      const alt = isPlanetary
-        ? -80 + (i - (count - 1) * 0.5) * 42 + (Math.random() - 0.5) * 28
-        : (i - (count - 1) * 0.5) * 46 + (Math.random() - 0.5) * 24;
+      // Tight, photogenic V-echelon spacing (~52u lateral, ~26u stepped back)
+      const centeredIdx = i - (count - 1) * 0.5;
+      const latOffset = centeredIdx * 54 + (Math.random() - 0.5) * 14;
+      const depthOffset = Math.abs(centeredIdx) * 34 + (Math.random() - 0.5) * 16;
+      const vertOffset = (i % 2 === 0 ? 1 : -1) * 16 + (Math.random() - 0.5) * 12;
 
-      const spawnY = isPlanetary
-        ? THREE.MathUtils.clamp(cruiserPos.y + alt, 72, 295)
-        : cruiserPos.y + alt;
+      const pos = formOrigin
+        .clone()
+        .addScaledVector(playerRight, latOffset)
+        .addScaledVector(playerForward, depthOffset)
+        .addScaledVector(this.worldUp, vertOffset);
 
-      const pos = new THREE.Vector3(
-        cruiserPos.x + Math.cos(angle) * radius,
-        spawnY,
-        cruiserPos.z + Math.sin(angle) * radius,
-      );
+      if (isPlanetary) {
+        pos.y = THREE.MathUtils.clamp(pos.y, 82, 295);
+      }
 
-      // Swoop tangentially toward the cruiser flank at brisk jet combat pace
-      const tangent = new THREE.Vector3(-Math.sin(angle), 0, Math.cos(angle));
+      // Swoop dynamically toward the carrier/player flank on a crisp oblique intercept
       const toCruiser = new THREE.Vector3().subVectors(cruiserPos, pos).normalize();
-      const dir = tangent.multiplyScalar(0.55).addScaledVector(toCruiser, 0.45).normalize();
-      const speed = 56 + Math.random() * 10;
+      const cross = playerRight.clone().multiplyScalar(centeredIdx >= 0 ? -0.35 : 0.35);
+      const dir = toCruiser.multiplyScalar(0.75).add(cross).normalize();
+      const speed = 62 + Math.random() * 10;
 
       const rig = createRaider(this.envMap);
       rig.group.position.copy(pos);
@@ -4654,6 +4696,9 @@ export class CombatSystem {
       this.orientShipQuaternion(dir, this.worldUp, quat);
       rig.group.quaternion.copy(quat);
 
+      // HALO ENEMY HIERARCHY: Squadron Bandits are UNSHIELDED glass-cannon fighters (58 HP, 0 shield)!
+      // 1 locked missile (62 dmg) or 3 clean twin-laser bursts = instant fiery kill!
+      const angle = Math.atan2(pos.z - cruiserPos.z, pos.x - cruiserPos.x);
       this.enemies.push({
         id,
         name,
@@ -4662,10 +4707,10 @@ export class CombatSystem {
         velocity: dir.multiplyScalar(speed),
         quaternion: quat,
         speed,
-        hp: 90,
-        maxHp: 90,
-        shield: 55,
-        maxShield: 55,
+        hp: 58,
+        maxHp: 58,
+        shield: 0,
+        maxShield: 0,
         shieldRegenDelay: 0,
         shieldFlash: 0,
         shieldBrokenSparkTimer: 0,
@@ -4674,18 +4719,18 @@ export class CombatSystem {
         alive: true,
         isAceDuel: false,
         halfHullAnnounced: false,
-        aiState: i === 2 && !isWaveOne ? 'dogfight' : 'strafe_cruiser',
-        stateTimer: 4.5 + Math.random() * 4.5,
+        aiState: i % 2 === 0 ? 'dogfight' : 'strafe_cruiser',
+        stateTimer: 4.0 + Math.random() * 3.5,
         stunnedTimer: 0,
         stunSparkTimer: 0,
-        fireCooldown: 1.5 + Math.random() * 1.4,
-        torpedoCooldown: 4.2 + Math.random() * 2.5,
-        flareCooldown: 5.0 + Math.random() * 3.0,
+        fireCooldown: 1.4 + Math.random() * 1.4,
+        torpedoCooldown: 4.5 + Math.random() * 2.5,
+        flareCooldown: 9.0,
         burstRemaining: 0,
         burstTimer: 0,
         orbitAngle: angle,
         orbitDir: i % 2 === 0 ? 1 : -1,
-        altitudeOffset: isPlanetary ? THREE.MathUtils.clamp(alt, -140, 35) : alt * 0.6,
+        altitudeOffset: isPlanetary ? THREE.MathUtils.clamp(vertOffset, -80, 45) : vertOffset,
         evadeDir: new THREE.Vector3(1, 0.3, 0).normalize(),
         limpetAttached: false,
         limpetTimer: 0,
@@ -4695,7 +4740,89 @@ export class CombatSystem {
         hitRevealTimer: 0,
         damageSmokeTimer: 0,
         lockOnPlayer: 0,
-        hunterMissileCooldown: 5.5 + Math.random() * 4.0,
+        hunterMissileCooldown: 14.0 + Math.random() * 6.0,
+        dying: false,
+        deathSpiralTimer: 0,
+        deathSpinVel: new THREE.Vector3(),
+        deathSmokeTimer: 0,
+        killedByPlayer: false,
+      });
+    }
+
+    // Wave 2+ Halo "Elite" Squadron Leader: 1 larger Shielded Ace leading the unshielded Bandits!
+    if (includeAceLeader) {
+      this.entityCounter += 1;
+      const leaderId = `ace-ldr-${this.entityCounter}`;
+      const leaderName =
+        DUEL_ACE_NAMES[(mission.waveNumber - 2) % DUEL_ACE_NAMES.length];
+      const leaderPos = formOrigin
+        .clone()
+        .addScaledVector(playerForward, 65)
+        .addScaledVector(this.worldUp, 44);
+      if (isPlanetary) {
+        leaderPos.y = THREE.MathUtils.clamp(leaderPos.y, 115, 295);
+      }
+      const leaderDir = new THREE.Vector3()
+        .subVectors(this.lastPlayerPos, leaderPos)
+        .addScaledVector(playerRight, (mission.waveNumber % 2 === 0 ? 1 : -1) * 90)
+        .normalize();
+      const leaderSpeed = 82;
+
+      const leaderRig = createRaider(this.envMap);
+      leaderRig.group.scale.setScalar(1.22);
+      leaderRig.group.position.copy(leaderPos);
+      this.combatRoot.add(leaderRig.group);
+
+      const leaderQuat = new THREE.Quaternion();
+      this.orientShipQuaternion(leaderDir, this.worldUp, leaderQuat);
+      leaderRig.group.quaternion.copy(leaderQuat);
+
+      const waveScale = Math.max(0, mission.waveNumber - 2);
+      const ldrShield = 125 + waveScale * 20;
+      const ldrHp = 185 + waveScale * 25;
+
+      this.enemies.push({
+        id: leaderId,
+        name: leaderName,
+        rig: leaderRig,
+        position: leaderPos,
+        velocity: leaderDir.multiplyScalar(leaderSpeed),
+        quaternion: leaderQuat,
+        speed: leaderSpeed,
+        hp: ldrHp,
+        maxHp: ldrHp,
+        shield: ldrShield,
+        maxShield: ldrShield,
+        shieldRegenDelay: 0,
+        shieldFlash: 0,
+        shieldBrokenSparkTimer: 0,
+        shieldBrokenArcTimer: 0,
+        shieldStaggerTimer: 0,
+        alive: true,
+        isAceDuel: true,
+        halfHullAnnounced: false,
+        aiState: 'dogfight',
+        stateTimer: 4.5,
+        stunnedTimer: 0,
+        stunSparkTimer: 0,
+        fireCooldown: 1.3,
+        torpedoCooldown: 3.2,
+        flareCooldown: 2.0,
+        burstRemaining: 0,
+        burstTimer: 0,
+        orbitAngle: 0,
+        orbitDir: mission.waveNumber % 2 === 0 ? -1 : 1,
+        altitudeOffset: 38,
+        evadeDir: new THREE.Vector3(1, 0.35, 0).normalize(),
+        limpetAttached: false,
+        limpetTimer: 0,
+        limpetBeepTimer: 0,
+        limpetMesh: null,
+        paintCount: 0,
+        hitRevealTimer: 0,
+        damageSmokeTimer: 0,
+        lockOnPlayer: 0,
+        hunterMissileCooldown: 3.5,
         dying: false,
         deathSpiralTimer: 0,
         deathSpinVel: new THREE.Vector3(),
@@ -6745,7 +6872,8 @@ export class CombatSystem {
     }
 
     if (remaining > 0) {
-      enemy.hp = Math.max(0, enemy.hp - remaining);
+      const exposedMult = enemy.maxShield > 0 && enemy.shield <= 0 ? 1.2 : 1.0;
+      enemy.hp = Math.max(0, enemy.hp - remaining * exposedMult);
     }
 
     // Reactive Top Gun break-turn when Ace is taking sustained player fire in front of you
@@ -6885,6 +7013,25 @@ export class CombatSystem {
       player.killConfirmTimer = 1.0;
       if (!player.gridTimeActive) {
         player.mindSync = Math.min(100, player.mindSync + 18);
+      }
+      // Keep multi-lock swarm flow rolling: +1 missile refill on every kill!
+      player.missileAmmo = Math.min(player.maxMissileAmmo, player.missileAmmo + 1);
+      this.multiKillCount += 1;
+      this.multiKillTimer = 2.8;
+      if (this.multiKillCount === 2) {
+        player.boostEnergy = Math.min(100, player.boostEnergy + 15);
+        this.triggerCallout(player, '⚡ DOUBLE KILL! · +15 BOOST', 'amber', 1.3);
+      } else if (this.multiKillCount === 3) {
+        player.boostEnergy = Math.min(100, player.boostEnergy + 20);
+        this.triggerCallout(player, '⚡ TRIPLE KILL! · +20 BOOST', 'amber', 1.45);
+      } else if (this.multiKillCount >= 4) {
+        player.boostEnergy = Math.min(100, player.boostEnergy + 30);
+        this.triggerCallout(
+          player,
+          `★ SQUAD WIPE ×${this.multiKillCount}! · +30 BOOST ★`,
+          'amber',
+          1.65,
+        );
       }
       this.audio.playHitConfirm(true);
       this.onHaptic?.('kill');
