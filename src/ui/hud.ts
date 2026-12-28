@@ -1116,13 +1116,17 @@ export class TacticalHUD {
       'is-pressed',
       player.activeManeuver === 'roll_left' || player.activeManeuver === 'roll_right',
     );
-    // Crisp instant gold-white glint ring on ROLL ONLY during the active parry window
-    const parryWindowActive =
-      player.incomingMissileZone === 'perfect' ||
-      player.incomingMissileZone === 'good' ||
-      player.threatIncoming;
-    this.touchElements.rollBtn.classList.toggle('is-evade-perfect', parryWindowActive);
-    this.touchElements.rollBtn.classList.remove('is-evade-good', 'is-evade-now', 'is-threat-alert');
+    // Distinct two-stage cue on DODGE button:
+    // - Early shrinking ring (good): crisp cyan-amber ready glow
+    // - Tight bullseye ring on wings (perfect): blazing white-gold glint pulse!
+    const dodgePerfectActive =
+      player.incomingMissileZone === 'perfect' || player.threatIncoming;
+    const dodgeGoodActive =
+      !dodgePerfectActive &&
+      (player.incomingMissileZone === 'good' || player.incomingMissileZone === 'approach');
+    this.touchElements.rollBtn.classList.toggle('is-evade-perfect', dodgePerfectActive);
+    this.touchElements.rollBtn.classList.toggle('is-evade-good', dodgeGoodActive);
+    this.touchElements.rollBtn.classList.remove('is-evade-now', 'is-threat-alert');
     this.touchElements.loopBtn.classList.remove('is-evade-good', 'is-evade-perfect', 'is-evade-now');
 
     // Mind Grid-Time button

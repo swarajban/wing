@@ -749,21 +749,10 @@ function createOceanSurface(sunDirection: THREE.Vector3): {
         return vec3(val, grad);
       }
 
-      // Analytical asymmetric trochoidal wind-wave: steep pitched windward crests + broad smooth troughs
-      // Returns vec3(grad.x, grad.y, signedCrestHeight)
-      vec3 asymWave(vec2 p, vec2 dir, float freq, float phase, float gradAmp, float crestAmp, float skew, float sharpExp) {
-        float ph = dot(p, dir) * freq + phase;
-        float s0 = sin(ph);
-        float c0 = cos(ph);
-        float phS = ph + skew * s0;
-        float u = clamp(0.5 + 0.5 * sin(phS), 0.0001, 1.0);
-        float h = pow(u, sharpExp);
-        float dh = sharpExp * pow(u, sharpExp - 1.0) * 0.5 * cos(phS) * (1.0 + skew * c0);
-        return vec3(dir * (dh * gradAmp), (h - 0.36) * crestAmp);
-      }
-
-      // Evaluates 6 crisp directional Gerstner waves (4 primary swells/chops + 2 fine capillary waves)
-      // plus 2-octave domain-warped quintic gradient-noise micro-ripples
+      // Organic open-ocean wave spectrum:
+      // 5 rotated, wind-anisotropic, domain-warped quintic gradient-noise octaves + 1 heavily warped
+      // deep Pacific groundswell. Eliminates straight parallel/orthogonal grid lines at every altitude
+      // while delivering realistic short-crested curving swells, steep wind chop, and fine shimmer!
       vec4 sampleOceanWaves(
         vec2 p,
         float t,
@@ -774,82 +763,87 @@ function createOceanSurface(sunDirection: THREE.Vector3): {
         out float windwardSlope,
         out float microVal
       ) {
-        vec2 grad = vec2(0.0);
-        float crest = 0.0;
+        // Primary Pacific wind axis (slightly diagonal) + across-wind tangent
+        vec2 windDir = vec2(0.819, 0.574);
+        vec2 windPerp = vec2(-0.574, 0.819);
 
-        // Swell 1 (dominant asymmetric coastal groundswell: steep sunlit windward crest, broad smooth trough)
-        vec2 d1 = vec2(0.84, 0.54);
-        vec3 w1 = asymWave(p, d1, 0.039, t * 1.14, 0.148, 0.55, 0.32, 1.88);
-        grad += w1.xy;
-        crest += w1.z;
+        // Project into wind-aligned coordinates (short-crested elongation perpendicular to wind)
+        vec2 wp = vec2(dot(p, windDir), dot(p, windPerp));
 
-        // Swell 2 (cross-swell modulated by Swell 1 crest)
-        vec2 d2 = vec2(-0.56, 0.83);
-        vec3 w2 = asymWave(p, d2, 0.072, -t * 1.46 + w1.z * 0.85, 0.128, 0.43, 0.26, 1.78);
-        grad += w2.xy;
-        crest += w2.z;
+        // 1. Macro organic current & swell warp (breaks up any long-range straight bands!)
+        vec3 warpN = gNoise2Deriv(vec2(wp.x * 0.0085 - t * 0.045, wp.y * 0.0055 + t * 0.018));
+        vec2 pWarped = wp + vec2(warpN.y, warpN.z) * 18.0;
 
-        // Chop 3 (asymmetric mid wind-waves riding groundswells)
-        vec2 d3 = vec2(0.32, -0.95);
-        vec3 w3 = asymWave(
-          p,
-          d3,
-          0.144,
-          t * 2.22 + w1.z * 1.15,
-          0.136 * mix(0.42, 1.0, detailFade),
-          0.35 * mix(0.52, 1.0, detailFade),
-          0.28,
-          1.70
-        );
-        grad += w3.xy;
-        crest += w3.z;
+        // Octave 1: Broad short-crested Pacific groundswells (curved wave packets, ~85–130m wavelength)
+        vec2 uv1 = vec2(pWarped.x * 0.0145 - t * 0.19, pWarped.y * 0.0082 + t * 0.04);
+        vec3 s1 = gNoise2Deriv(uv1);
+        vec2 g1 = vec2(s1.y * 0.0145, s1.z * 0.0082) * 12.2;
 
-        // Chop 4 (cross wind-waves)
-        vec2 d4 = vec2(-0.91, -0.41);
-        vec3 w4 = asymWave(
-          p,
-          d4,
-          0.288,
-          -t * 3.08 + w2.z * 1.05,
-          0.116 * detailFade,
-          0.25 * detailFade,
-          0.22,
-          1.58
-        );
-        grad += w4.xy;
-        crest += w4.z;
+        // Asymmetric gentle warped deep swell riding under the packets (heavily phase-warped by warpN + s1 — zero straight lines!)
+        float swellPhase = wp.x * 0.024 - t * 0.72 + warpN.x * 3.8 + s1.x * 1.45;
+        float swellS = sin(swellPhase);
+        float swellC = cos(swellPhase);
+        float swellSkew = swellPhase + 0.30 * swellS;
+        float swellU = clamp(0.5 + 0.5 * sin(swellSkew), 0.0001, 1.0);
+        float swellH = pow(swellU, 1.72);
+        float swellDH = 1.72 * pow(swellU, 0.72) * 0.5 * cos(swellSkew) * (1.0 + 0.30 * swellC);
+        vec2 gSwell = vec2(swellDH * 0.072, swellDH * warpN.z * 0.022);
 
-        // Track macro windward slope before adding isotropic high-frequency ripples
-        windwardSlope = max(dot(grad, d1), 0.0) + max(dot(grad, d3), 0.0) * 0.45;
+        // Octave 2: Oblique rotated medium swells (~35–55m, 37° golden rotation — zero axis alignment!)
+        mat2 rot2 = mat2(0.7986, -0.6018, 0.6018, 0.7986);
+        vec2 p2 = rot2 * (wp + vec2(s1.y, s1.z) * 10.5);
+        vec2 uv2 = vec2(p2.x * 0.036 - t * 0.34, p2.y * 0.021 - t * 0.14);
+        vec3 s2 = gNoise2Deriv(uv2);
+        vec2 g2Local = vec2(s2.y * 0.036, s2.z * 0.021) * 5.6;
+        vec2 g2 = g2Local * rot2;
 
-        // 2 crisp fine cross-directional capillary wind-waves (frequencies 1.35 & 4.60, AA-attenuated)
-        vec2 d5 = vec2(0.74, -0.67);
-        float ph5 = dot(p, d5) * 1.35 + t * 5.8 + w3.z * 0.78;
-        float c5 = cos(ph5);
+        // Octave 3: Steep short-crested wind chop (~14–22m, rotated -29° and pinched on swell crests)
+        mat2 rot3 = mat2(0.8746, 0.4848, -0.4848, 0.8746);
+        vec2 p3 = rot3 * (wp + vec2(s2.y, s2.z) * 5.2);
+        vec2 uv3 = vec2(p3.x * 0.095 - t * 0.68, p3.y * 0.056 + t * 0.28);
+        vec3 s3 = gNoise2Deriv(uv3);
+        float chopAmp3 = mix(0.45, 1.0, detailFade) * (0.85 + 0.30 * swellH);
+        vec2 g3Local = vec2(s3.y * 0.095, s3.z * 0.056) * (2.55 * chopAmp3);
+        vec2 g3 = g3Local * rot3;
 
-        vec2 d6 = vec2(-0.48, 0.88);
-        float c6 = cos(dot(p, d6) * 4.60 - t * 10.4 + w4.z * 0.52);
+        // Octave 4: Fine choppy wavelets (~4–7m, rotated +61°, AA-attenuated with distance)
+        mat2 rot4 = mat2(0.4848, -0.8746, 0.8746, 0.4848);
+        vec2 p4 = rot4 * (wp + vec2(s3.y, s3.z) * 2.2);
+        vec2 uv4 = vec2(p4.x * 0.29 - t * 1.18, p4.y * 0.19 - t * 0.62);
+        vec3 s4 = gNoise2Deriv(uv4);
+        vec2 g4Local = vec2(s4.y * 0.29, s4.z * 0.19) * (0.64 * aaChop);
+        vec2 g4 = g4Local * rot4;
 
-        vec2 highWaveGrad =
-          d5 * (c5 * 0.082 * aaChop) +
-          d6 * (c6 * 0.068 * aaMicro);
+        // Octave 5: Crisp capillary micro-ripples & sun-glitter facets (~1–2m, rotated -53°)
+        mat2 rot5 = mat2(0.6018, 0.7986, -0.7986, 0.6018);
+        vec2 p5 = rot5 * (wp + vec2(s4.y, s4.z) * 0.75);
+        vec2 uv5 = vec2(p5.x * 1.05 + t * 1.75, p5.y * 0.78 - t * 1.24);
+        vec3 s5 = gNoise2Deriv(uv5);
+        vec2 g5Local = vec2(s5.y * 1.05, s5.z * 0.78) * (0.145 * aaMicro);
+        vec2 g5 = g5Local * rot5;
+        microVal = s5.x * 0.5 + 0.5;
 
-        // 2-octave domain-warped animated quintic gradient-noise micro-ripples (0.62, 1.95)
-        vec3 ripA = gNoise2Deriv(p * 0.62 + vec2(t * 1.32, t * 0.82));
-        vec2 warpUV = p + ripA.yz * 0.44;
-        vec3 ripB = gNoise2Deriv(warpUV * 1.95 + vec2(-t * 1.72, t * 1.48));
-        microVal = ripB.x * 0.5 + 0.5;
+        // Combine wind-space gradients cleanly back into world XZ
+        vec2 macroWindGrad = g1 + gSwell + g2 + g3;
+        windwardSlope = max(macroWindGrad.x, 0.0) * 1.15 + max(g3.x, 0.0) * 0.45;
 
-        vec2 rippleGrad =
-          ripA.yz * (0.088 * aaChop) +
-          ripB.yz * (0.084 * aaMicro);
+        vec2 totalWindGrad = macroWindGrad + g4 * 0.85 + g5 * 0.72;
+        vec2 glintWindGrad = totalWindGrad + g4 * 1.35 + g5 * 1.85;
 
-        grad += highWaveGrad * 0.72 + rippleGrad * 0.78;
-        crest += sin(ph5) * 0.045 * aaChop + ripA.x * 0.085 * aaChop + ripB.x * 0.045 * aaMicro;
+        vec2 gradXZ = windDir * totalWindGrad.x + windPerp * totalWindGrad.y;
+        vec2 glintXZ = windDir * glintWindGrad.x + windPerp * glintWindGrad.y;
 
-        vec2 glintExtra = highWaveGrad * 1.45 + rippleGrad * 1.75;
-        vec3 N = normalize(vec3(-grad.x, 1.0, -grad.y));
-        glintNormal = normalize(vec3(-(grad.x + glintExtra.x), 1.0, -(grad.y + glintExtra.y)));
+        // Rich organic crest height for backlit emerald-jade SSS & natural patchy whitecaps
+        float crest =
+          (swellH - 0.36) * 0.42 +
+          s1.x * 0.46 +
+          s2.x * 0.34 +
+          s3.x * (0.24 * chopAmp3) +
+          s4.x * (0.10 * aaChop) +
+          s5.x * (0.04 * aaMicro);
+
+        vec3 N = normalize(vec3(-gradXZ.x, 1.0, -gradXZ.y));
+        glintNormal = normalize(vec3(-glintXZ.x, 1.0, -glintXZ.y));
         return vec4(N, crest);
       }
 

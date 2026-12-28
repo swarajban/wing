@@ -594,6 +594,10 @@ function bootstrap(): void {
     },
   });
 
+  // Mount transparent native <label><input type="checkbox" switch> overlays on iOS buttons
+  // so every thumb tap natively fires the iPhone Taptic Engine on iOS 26.5+!
+  haptics.attachDirectTapOverlays(document);
+
   pwa.onChange((state) => {
     hud.setPWAState(state);
     tuningLab.setPWAState(state);

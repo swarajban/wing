@@ -245,13 +245,13 @@ const ENEMY_LASER_SPEED = 215;
 const ENEMY_TORPEDO_SPEED = 195;
 const ENEMY_MISSILE_SPEED = 162;
 const ENEMY_MISSILE_TURN_RATE = 3.6;
-const PARRY_WINDOW_DURATION = 0.85;  // seconds (tti = 0.85s -> 0.0, tti = 0.0s -> 1.0)
-const PARRY_PERFECT_PROGRESS = 0.20; // progress >= 0.20 (tti <= 0.68s) -> blinding white-gold + SHING!
+const PARRY_WINDOW_DURATION = 0.95;  // seconds (tti = 0.95s -> 0.0, tti = 0.0s -> 1.0)
+const PARRY_PERFECT_PROGRESS = 0.56; // progress >= 0.56 (last ~0.42s, ring touching wings) -> blinding white-gold PERFECT!
 const BARREL_ROLL_PARRY_WINDOW = 0.36;
-const BARREL_ROLL_PARRY_RANGE = 120;
-const BARREL_ROLL_PARRY_TTI = 0.70;
+const BARREL_ROLL_PARRY_RANGE = 155;
+const BARREL_ROLL_PARRY_TTI = 0.95;
 const BARREL_ROLL_LASER_RANGE = 42;
-const MISSILE_SPOOF_BREAK_RANGE = 150;
+const MISSILE_SPOOF_BREAK_RANGE = 170;
 const CRUISER_FLAK_SPEED = 360;
 const MISSILE_SPEED = 295;
 const LIMPET_SPEED = 260;
@@ -2641,71 +2641,111 @@ export class CombatSystem {
     valkyrie: ValkyrieRig | null,
     mission: MissionState,
     evadedMissile: boolean,
+    tier: 'good' | 'perfect',
   ): void {
     const fwd = this.getForwardVector(player.quaternion, this.tmpForward);
+    const isPerfect = tier === 'perfect';
 
-    if (this.deflectRewardCooldown <= 0) {
+    if (this.deflectRewardCooldown <= 0 || (isPerfect && player.parryFeedback === 'good')) {
       this.deflectRewardCooldown = 0.35;
 
-      // Crisp 45ms impact hitstop
-      player.hitstopTimer = Math.max(player.hitstopTimer, 0.045);
+      if (isPerfect) {
+        // PERFECT DODGE: 55ms crisp hitstop, blazing gold 3D shockwave, 6 hot flares, full Power Surge!
+        player.hitstopTimer = Math.max(player.hitstopTimer, 0.055);
+        this.vfx.spawnDeflectRing(player.position, fwd);
+        this.vfx.spawnImpactSparks(player.position, 0xffe066, 24);
+        if (valkyrie) {
+          this.spawnMagnesiumFlares(
+            player,
+            valkyrie,
+            [
+              [-34, 10, 38],
+              [34, 10, 38],
+              [-52, -8, 30],
+              [52, -8, 30],
+              [-18, -18, 26],
+              [18, -18, 26],
+            ],
+            2.1,
+          );
+        }
 
-      // Blazing golden shock-ring + wingtip sparks + 6 hot countermeasure flares popping off your tail!
-      this.vfx.spawnDeflectRing(player.position, fwd);
-      this.vfx.spawnImpactSparks(player.position, 0xffe066, 22);
-      if (valkyrie) {
-        this.spawnMagnesiumFlares(
-          player,
-          valkyrie,
-          [
-            [-34, 10, 38],
-            [34, 10, 38],
-            [-52, -8, 30],
-            [52, -8, 30],
-            [-18, -18, 26],
-            [18, -18, 26],
-          ],
-          2.1,
-        );
-      }
+        player.parryFeedback = 'perfect';
+        player.parryFeedbackTimer = 0.45;
+        player.parryFeedbackPos = player.incomingMissileProgress;
+        player.perfectDeflectTimer = 0.45;
 
-      // Drive 3D Valkyrie ring shock-burst & crisp 0.25s post-fx flash
-      player.parryFeedback = 'perfect';
-      player.parryFeedbackTimer = 0.45;
-      player.parryFeedbackPos = player.incomingMissileProgress;
-      player.perfectDeflectTimer = 0.45;
+        this.audio.playPerfectParry();
+        this.audio.playFlarePop();
+        if (evadedMissile) {
+          this.audio.playMissileFlyby();
+        }
+        this.onHaptic?.('evade');
+        this.onCameraShake(0.32);
 
-      // Crisp chime + flare pop + rocket flyby whoosh + haptic + punchy camera snap
-      this.audio.playPerfectParry();
-      this.audio.playFlarePop();
-      if (evadedMissile) {
-        this.audio.playMissileFlyby();
-      }
-      this.onHaptic?.('evade');
-      this.onCameraShake(0.28);
+        // Full Power Surge: big speed kick, +45 Boost, +25 Shield + instant regen, 3.5s Gold Overcharge!
+        player.speed = Math.min(290, player.speed + 48);
+        player.velocity.copy(fwd).multiplyScalar(player.speed);
+        player.boostEnergy = Math.min(100, player.boostEnergy + 45);
+        player.shieldRegenDelay = 0;
+        player.shield = Math.min(player.maxShield, player.shield + 25);
+        player.shieldFlash = 0.9;
+        player.overchargeTimer = Math.max(player.overchargeTimer, 3.5);
+        player.mindSync = Math.min(100, player.mindSync + 22);
 
-      // Pure Dodge Power Surge: instant speed kick, +40 boost, shield recharge kickstart (+20), 3.0s Gold Overcharge!
-      player.speed = Math.min(285, player.speed + 42);
-      player.velocity.copy(fwd).multiplyScalar(player.speed);
-      player.boostEnergy = Math.min(100, player.boostEnergy + 40);
-      player.shieldRegenDelay = 0;
-      player.shield = Math.min(player.maxShield, player.shield + 20);
-      player.shieldFlash = 0.85;
-      player.overchargeTimer = Math.max(player.overchargeTimer, 3.0);
-      player.mindSync = Math.min(100, player.mindSync + 20);
+        this.triggerCallout(player, 'PERFECT DODGE!', 'amber', 0.92);
 
-      // Minimal zero-clutter 1-word callout
-      this.triggerCallout(player, 'EVADED!', 'amber', 0.78);
+        if (this.deflectQuipCooldown <= 0 && mission.radioTimer <= 0.35) {
+          const line = DEFLECT_QUIPS[this.deflectQuipIndex % DEFLECT_QUIPS.length];
+          this.deflectQuipIndex += 1;
+          this.setRadio(mission, SPEAKER_MIND, line, 3.6);
+          this.deflectQuipCooldown = 12;
+        }
+      } else {
+        // OK / Early DODGE: safe flare slip, lighter cyan ring, modest +15 Boost (wait for gold ring for PERFECT!)
+        this.vfx.spawnImpactSparks(player.position, 0x5ae8ff, 12);
+        if (valkyrie) {
+          this.spawnMagnesiumFlares(
+            player,
+            valkyrie,
+            [
+              [-32, 8, 34],
+              [32, 8, 34],
+              [-46, -10, 26],
+              [46, -10, 26],
+            ],
+            1.8,
+          );
+        }
 
-      if (this.deflectQuipCooldown <= 0 && mission.radioTimer <= 0.35) {
-        const line = DEFLECT_QUIPS[this.deflectQuipIndex % DEFLECT_QUIPS.length];
-        this.deflectQuipIndex += 1;
-        this.setRadio(mission, SPEAKER_MIND, line, 3.6);
-        this.deflectQuipCooldown = 12;
+        player.parryFeedback = 'good';
+        player.parryFeedbackTimer = 0.28;
+        player.parryFeedbackPos = player.incomingMissileProgress;
+
+        this.audio.playFlarePop();
+        if (evadedMissile) {
+          this.audio.playMissileFlyby();
+        }
+        this.onHaptic?.('maneuver');
+        this.onCameraShake(0.15);
+
+        player.boostEnergy = Math.min(100, player.boostEnergy + 15);
+        this.triggerCallout(player, 'DODGED', 'cyan', 0.65);
       }
     } else if (evadedMissile) {
       this.audio.playMissileFlyby();
     }
+  }
+
+  private computeDodgeProgress(tti: number, dist: number): number {
+    return THREE.MathUtils.clamp(
+      Math.max(
+        1 - tti / PARRY_WINDOW_DURATION,
+        dist <= 165 ? (1 - dist / 165) * 0.55 : 0,
+      ),
+      0,
+      1,
+    );
   }
 
   private handleBarrelRollParry(
@@ -2716,6 +2756,7 @@ export class CombatSystem {
   ): boolean {
     let evadedHeavyThreat = false;
     let evadedMissile = false;
+    let hitPerfect = false;
     let missileIndex = 0;
 
     for (let i = 0; i < this.projectiles.length; i++) {
@@ -2725,6 +2766,10 @@ export class CombatSystem {
       if (p.kind === 'enemy_missile') {
         const { dist, tti, closingSpeed } = this.computeMissileTimeToImpact(p, player);
         if (dist <= BARREL_ROLL_PARRY_RANGE || (closingSpeed > 20 && tti <= BARREL_ROLL_PARRY_TTI)) {
+          const prog = this.computeDodgeProgress(tti, dist);
+          if (prog >= PARRY_PERFECT_PROGRESS || dist <= 52) {
+            hitPerfect = true;
+          }
           this.evadeMissilePastWingtip(p, missileIndex, player, valkyrie);
           missileIndex += 1;
           evadedMissile = true;
@@ -2741,9 +2786,13 @@ export class CombatSystem {
         const withinDodge =
           dist <= BARREL_ROLL_LASER_RANGE ||
           ((closingSpeed > 20 || projClosing > 20) &&
-            missDist <= 50 &&
+            missDist <= 52 &&
             (dist <= BARREL_ROLL_PARRY_RANGE || tti <= BARREL_ROLL_PARRY_TTI));
         if (withinDodge) {
+          const prog = this.computeDodgeProgress(tti, dist);
+          if (prog >= PARRY_PERFECT_PROGRESS || dist <= 52) {
+            hitPerfect = true;
+          }
           this.evadeTorpedoPastWingtip(p, player, valkyrie);
           evadedHeavyThreat = true;
         }
@@ -2757,7 +2806,13 @@ export class CombatSystem {
     }
 
     if (evadedHeavyThreat) {
-      this.grantDeflectFlowPayoff(player, valkyrie, mission, evadedMissile);
+      this.grantDeflectFlowPayoff(
+        player,
+        valkyrie,
+        mission,
+        evadedMissile,
+        hitPerfect ? 'perfect' : 'good',
+      );
     }
     return evadedHeavyThreat;
   }
@@ -2776,7 +2831,7 @@ export class CombatSystem {
     }
     if (chasingMissiles.length === 0) return;
 
-    // Pop 5 crisp magnesium flares & spoof chasing missile cleanly past wingtip (zero nag text!)
+    // Pop 4 crisp magnesium flares & spoof chasing missile cleanly past wingtip (OK early dodge)
     this.spawnMagnesiumFlares(
       player,
       valkyrie,
@@ -2785,7 +2840,6 @@ export class CombatSystem {
         [34, 8, 34],
         [-50, -10, 26],
         [50, -10, 26],
-        [0, -22, 20],
       ],
       1.6,
     );
@@ -2834,16 +2888,21 @@ export class CombatSystem {
       }
       this.vfx.spawnImpactSparks(
         player.position.clone().addScaledVector(right, sideSign * 7.5).addScaledVector(fwd, 2.5),
-        0xff9442,
+        0x5ae8ff,
         12,
       );
       this.announcedThreatIds.delete(p.id);
     }
 
+    player.parryFeedback = 'good';
+    player.parryFeedbackTimer = 0.28;
+    player.boostEnergy = Math.min(100, player.boostEnergy + 12);
+    this.triggerCallout(player, 'DODGED', 'cyan', 0.65);
+
     this.audio.playFlarePop();
     this.audio.playMissileFlyby();
-    this.onHaptic?.('evade');
-    this.onCameraShake(0.20);
+    this.onHaptic?.('maneuver');
+    this.onCameraShake(0.16);
   }
 
   private updateGridTime(
@@ -6281,8 +6340,11 @@ export class CombatSystem {
           this.currentValkyrie &&
           p.position.distanceTo(player.position) <= BARREL_ROLL_PARRY_RANGE
         ) {
+          const { dist, tti } = this.computeMissileTimeToImpact(p, player);
+          const prog = this.computeDodgeProgress(tti, dist);
+          const tier = prog >= PARRY_PERFECT_PROGRESS || dist <= 52 ? 'perfect' : 'good';
           this.evadeMissilePastWingtip(p, 0, player, this.currentValkyrie);
-          this.grantDeflectFlowPayoff(player, this.currentValkyrie, mission, true);
+          this.grantDeflectFlowPayoff(player, this.currentValkyrie, mission, true, tier);
           continue;
         } else if (
           !p.spoofed &&
@@ -6327,11 +6389,15 @@ export class CombatSystem {
         const dodgeRadius =
           p.kind === 'enemy_torpedo' ? BARREL_ROLL_PARRY_RANGE : BARREL_ROLL_LASER_RANGE;
 
-        // Clean wingtip dodge: heavy plasma torpedoes grant the Power Surge, stray lasers graze harmlessly!
+        // Clean wingtip dodge: heavy plasma torpedoes grant OK or PERFECT tier, stray lasers graze harmlessly!
         if (inRoll && ((inParryWindow && distToPlayer <= dodgeRadius) || struckShip)) {
           if (p.kind === 'enemy_torpedo') {
+            const { dist, tti } = this.computeProjectileInterceptMetrics(p, player);
+            const prog = this.computeDodgeProgress(tti, dist);
+            const tier =
+              struckShip || prog >= PARRY_PERFECT_PROGRESS || dist <= 52 ? 'perfect' : 'good';
             this.evadeTorpedoPastWingtip(p, player, this.currentValkyrie);
-            this.grantDeflectFlowPayoff(player, this.currentValkyrie, mission, false);
+            this.grantDeflectFlowPayoff(player, this.currentValkyrie, mission, false, tier);
           } else {
             this.grazeLaserPastWingtip(p, player, this.currentValkyrie);
           }
@@ -6620,8 +6686,8 @@ export class CombatSystem {
     }
 
     if (closestImminent !== null) {
-      const zone: 'approach' | 'perfect' =
-        closestImminentProgress >= PARRY_PERFECT_PROGRESS ? 'perfect' : 'approach';
+      const zone: 'good' | 'perfect' =
+        closestImminentProgress >= PARRY_PERFECT_PROGRESS ? 'perfect' : 'good';
       closestImminent.parryApproachSmooth = closestImminentProgress;
 
       player.incomingMissileProgress = closestImminentProgress;
@@ -6631,7 +6697,7 @@ export class CombatSystem {
       player.incomingMissileEvadeNow = zone === 'perfect';
       player.threatIncoming = zone === 'perfect';
 
-      // One crisp crystalline SHING! glint per incoming missile or torpedo entering white-gold parry zone
+      // One crisp crystalline SHING! glint right as the shrinking ring snaps gold onto your wings!
       if (zone === 'perfect' && !closestImminent.parryCuePlayed) {
         closestImminent.parryCuePlayed = true;
         this.audio.playParryCue();

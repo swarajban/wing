@@ -58,8 +58,66 @@ export class HapticsEngine {
     }
   }
 
+  public isIOSDevice(): boolean {
+    return this.isIOS;
+  }
+
   public setEnabled(enabled: boolean): void {
     this.enabled = enabled;
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.classList.toggle('wing-haptics-off', !enabled);
+    }
+  }
+
+  /**
+   * iOS 26.5+ WebKit silenced scripted label.click() calls on <input type="checkbox" switch>.
+   * Mounting a transparent <label> wrapping a hidden native switch directly over a button lets
+   * the user's real finger tap toggle the switch natively and fire the iPhone Taptic Engine.
+   */
+  public attachDirectTapOverlay(el: HTMLElement): void {
+    if (!this.isIOS || typeof document === 'undefined') return;
+    if (el.dataset.iosHapticAttached === '1') return;
+    el.dataset.iosHapticAttached = '1';
+    el.classList.add('has-ios-haptic');
+
+    const label = document.createElement('label');
+    label.className = 'wing-ios-haptic-overlay';
+    label.setAttribute('aria-hidden', 'true');
+
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.setAttribute('switch', '');
+    input.tabIndex = -1;
+    input.setAttribute('aria-hidden', 'true');
+    input.className = 'wing-ios-haptic-switch';
+
+    // Prevent the label's forwarded click on the switch from bubbling and double-firing button onClick
+    input.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
+
+    label.appendChild(input);
+    el.appendChild(label);
+  }
+
+  public attachDirectTapOverlays(root: ParentNode): void {
+    if (!this.isIOS) return;
+    const selector = [
+      '.touch-btn',
+      '.touch-pill-btn',
+      '.hud-cta',
+      '.hud-icon-btn',
+      '.hud-arena-btn',
+      '.hud-refresh-btn',
+      '.lab-action-btn',
+      '.lab-test-haptic-btn',
+      '.lab-respawn-btn',
+      '.lab-preset-btn',
+      '.lab-quality-btn',
+    ].join(', ');
+    root.querySelectorAll<HTMLElement>(selector).forEach((el) => {
+      this.attachDirectTapOverlay(el);
+    });
   }
 
   public pulse(event: HapticEvent): void {
@@ -94,7 +152,7 @@ export class HapticsEngine {
 
   private lastGestureTapAt = 0;
 
-  /** Call synchronously inside touchstart/touchend & click for crisp iOS Taptic Engine feedback. */
+  /** Call synchronously inside touchstart/touchend & click for crisp Taptic / Vibration feedback. */
   public gestureTap(): void {
     if (!this.enabled) return;
     const now = performance.now();
@@ -103,7 +161,7 @@ export class HapticsEngine {
 
     if (this.canVibrate) {
       try {
-        navigator.vibrate(8);
+        navigator.vibrate(10);
       } catch {
         // Ignore
       }
@@ -124,8 +182,7 @@ export class HapticsEngine {
       return;
     }
 
-    // Keep native UISwitch unclipped and painted in-viewport (never display:none, visibility:hidden,
-    // overflow:hidden 1px, or zIndex:-1) so iOS 17.4+/18+ WebKit instantiates its Taptic Engine generator.
+    // Legacy iOS 18–26.4 fallback bridge (kept alongside per-button iOS 26.5+ direct-tap overlays)
     const container = document.createElement('div');
     container.setAttribute('aria-hidden', 'true');
     container.style.position = 'fixed';

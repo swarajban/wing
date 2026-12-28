@@ -437,6 +437,23 @@ export class TuningLab {
       this.tuning.hapticsEnabled = this.hapticsInput.checked;
       this.emitChange();
     });
+    const testHapticBtn = this.q<HTMLButtonElement>('[data-action="test-haptic"]');
+    const testHapticLabel = this.q<HTMLSpanElement>('.lab-test-haptic-label');
+    testHapticBtn.addEventListener('click', () => {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try {
+          navigator.vibrate(25);
+        } catch {
+          // Ignore
+        }
+      }
+      testHapticLabel.textContent = 'TAPPED!';
+      testHapticBtn.classList.add('is-flashed');
+      window.setTimeout(() => {
+        testHapticLabel.textContent = 'TEST HAPTIC';
+        testHapticBtn.classList.remove('is-flashed');
+      }, 420);
+    });
 
     // Graphics quality pills
     for (let i = 0; i < GRAPHICS_OPTIONS.length; i++) {
@@ -737,13 +754,19 @@ export class TuningLab {
               <label class="lab-toggle-row lab-mechanic-row">
                 <span class="lab-toggle-text">
                   <span class="lab-toggle-label">Haptics / Vibration</span>
-                  <span class="lab-toggle-hint">Light tactile feedback on taps &amp; hits</span>
+                  <span class="lab-toggle-hint">iPhone Taptic button clicks · Android vibration</span>
                 </span>
                 <span class="lab-switch">
                   <input type="checkbox" data-toggle="hapticsEnabled" />
                   <span class="lab-switch-track"></span>
                 </span>
               </label>
+              <div class="lab-haptic-test-row">
+                <span class="lab-toggle-hint">Tap to verify iPhone Taptic click (needs System Haptics ON)</span>
+                <button type="button" class="lab-test-haptic-btn" data-action="test-haptic">
+                  <span class="lab-test-haptic-label">TEST HAPTIC</span>
+                </button>
+              </div>
               <label class="lab-toggle-row">
                 <span class="lab-toggle-label">Auto S-Foils</span>
                 <span class="lab-switch">

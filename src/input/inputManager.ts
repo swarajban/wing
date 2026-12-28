@@ -592,17 +592,24 @@ export class InputManager {
       if (e.pointerType === 'touch') this.detectedTouch = true;
       if (this.tuningOpen) return;
 
-      e.preventDefault();
+      const isIOS = this.haptics?.isIOSDevice() ?? false;
+      // On iOS, let the browser complete the native tap on our transparent <label><input switch>
+      // overlay (CSS touch-action: manipulation + user-select: none already blocks zoom/callout).
+      if (!isIOS) {
+        e.preventDefault();
+      }
       e.stopPropagation();
       this.haptics?.gestureTap();
       pointerSet.add(e.pointerId);
       element.classList.add('active');
       callbacks?.onPress?.();
 
-      try {
-        element.setPointerCapture(e.pointerId);
-      } catch {
-        // Ignore if capture is unavailable
+      if (!isIOS) {
+        try {
+          element.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore if capture is unavailable
+        }
       }
     };
 
@@ -631,8 +638,8 @@ export class InputManager {
     this.addTouchListener(element, 'touchstart', onTouchTap, { passive: true });
     this.addTouchListener(element, 'touchend', onTouchTap, { passive: true });
     this.addTouchListener(element, 'pointerdown', onDown, { passive: false });
-    this.addTouchListener(element, 'pointerup', onUp);
-    this.addTouchListener(element, 'pointercancel', onUp);
+    this.addTouchListener(window, 'pointerup', onUp);
+    this.addTouchListener(window, 'pointercancel', onUp);
     this.addTouchListener(element, 'lostpointercapture', onUp);
     this.addTouchListener(element, 'contextmenu', suppressDefault, { passive: false });
   }
@@ -646,17 +653,22 @@ export class InputManager {
       if (e.pointerType === 'touch') this.detectedTouch = true;
       if (this.tuningOpen) return;
 
-      e.preventDefault();
+      const isIOS = this.haptics?.isIOSDevice() ?? false;
+      if (!isIOS) {
+        e.preventDefault();
+      }
       e.stopPropagation();
       this.haptics?.gestureTap();
       activePointers.add(e.pointerId);
       element.classList.add('active');
       onTrigger();
 
-      try {
-        element.setPointerCapture(e.pointerId);
-      } catch {
-        // Ignore if capture is unavailable
+      if (!isIOS) {
+        try {
+          element.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore if capture is unavailable
+        }
       }
     };
 
@@ -681,8 +693,8 @@ export class InputManager {
     this.addTouchListener(element, 'touchstart', onTouchTap, { passive: true });
     this.addTouchListener(element, 'touchend', onTouchTap, { passive: true });
     this.addTouchListener(element, 'pointerdown', onDown, { passive: false });
-    this.addTouchListener(element, 'pointerup', onUp);
-    this.addTouchListener(element, 'pointercancel', onUp);
+    this.addTouchListener(window, 'pointerup', onUp);
+    this.addTouchListener(window, 'pointercancel', onUp);
     this.addTouchListener(element, 'lostpointercapture', onUp);
     this.addTouchListener(element, 'contextmenu', suppressDefault, { passive: false });
   }

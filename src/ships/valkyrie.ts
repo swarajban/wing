@@ -2638,6 +2638,19 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   parryRingGroup.add(parryRingMesh);
   group.add(parryRingGroup);
 
+  // Fixed snug target ring hugging Valkyrie's wings so the player sees the exact bullseye timing!
+  const parryTargetGroup = new THREE.Group();
+  parryTargetGroup.name = 'Parry_Target_Ring';
+  parryTargetGroup.position.set(0, 0.1, -0.4);
+  parryTargetGroup.scale.setScalar(4.7);
+  parryTargetGroup.visible = false;
+  const parryTargetMat = createParryRingShaderMaterial();
+  const parryTargetMesh = new THREE.Mesh(parryRingGeo, parryTargetMat);
+  parryTargetMesh.renderOrder = 6;
+  parryTargetMesh.frustumCulled = false;
+  parryTargetGroup.add(parryTargetMesh);
+  group.add(parryTargetGroup);
+
   // --- Dynamic Animation State ---
   const minDihedral = THREE.MathUtils.degToRad(3);
   const maxDihedral = THREE.MathUtils.degToRad(14);
@@ -2896,43 +2909,77 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
       shieldMat.uniforms.uHealth.value = healthRatio;
     }
 
-    // 6. Sleek 3D in-world shrinking parry glint ring (zero 2D UI clutter)
+    // 6. Sleek 3D in-world 2-ring dodge bullseye: inner wing target ring + outer shrinking timing ring
     const parryColor = parryRingMat.uniforms.uColor.value as THREE.Vector3;
+    const targetColor = parryTargetMat.uniforms.uColor.value as THREE.Vector3;
     if (state.parryFeedback === 'perfect' && state.parryFeedbackTimer > 0.01) {
-      // State A — Deflect Shock-Burst: blinding white-gold shock ring blasts outward
+      // State A1 — PERFECT DODGE Shock-Burst: blinding white-gold shockwave blasts outward
       parryRingGroup.visible = true;
+      parryTargetGroup.visible = false;
       const burst = 1 - Math.min(1, state.parryFeedbackTimer / 0.45);
-      const burstScale = THREE.MathUtils.lerp(4.6, 15.5, burst);
+      const burstScale = THREE.MathUtils.lerp(4.7, 16.5, burst);
       parryRingGroup.scale.setScalar(burstScale);
-      parryRingGroup.rotation.z += safeDt * 2.6;
-      parryColor.set(2.6, 2.35, 1.55);
+      parryRingGroup.rotation.z += safeDt * 2.8;
+      parryColor.set(2.8, 2.4, 1.45);
       parryRingMat.uniforms.uGlint.value = 1.0;
-      parryRingMat.uniforms.uOpacity.value = Math.pow(Math.max(0, 1 - burst), 1.6);
+      parryRingMat.uniforms.uOpacity.value = Math.pow(Math.max(0, 1 - burst), 1.5);
+      parryRingMat.uniforms.uTime.value = time;
+    } else if (state.parryFeedback === 'good' && state.parryFeedbackTimer > 0.01) {
+      // State A2 — OK / Early DODGED Slip-Burst: crisp lighter cyan slip ring (clearly distinct from gold PERFECT)
+      parryRingGroup.visible = true;
+      parryTargetGroup.visible = false;
+      const burst = 1 - Math.min(1, state.parryFeedbackTimer / 0.28);
+      const burstScale = THREE.MathUtils.lerp(4.7, 9.8, burst);
+      parryRingGroup.scale.setScalar(burstScale);
+      parryRingGroup.rotation.z += safeDt * 1.4;
+      parryColor.set(0.55, 1.85, 2.35);
+      parryRingMat.uniforms.uGlint.value = 0.25;
+      parryRingMat.uniforms.uOpacity.value = Math.pow(Math.max(0, 1 - burst), 1.6) * 0.82;
       parryRingMat.uniforms.uTime.value = time;
     } else if (
       state.incomingMissileZone === 'approach' ||
       state.incomingMissileZone === 'good' ||
       state.incomingMissileZone === 'perfect'
     ) {
-      // State B — Incoming Shot/Missile Shrinking Glint collapsing onto Valkyrie's wings
+      // State B — Incoming Missile/Plasma Shrinking Ring converging onto the fixed inner wing target ring
       parryRingGroup.visible = true;
+      parryTargetGroup.visible = true;
       const prog = THREE.MathUtils.clamp(state.incomingMissileProgress, 0, 1);
-      const shrinkScale = THREE.MathUtils.lerp(10.2, 4.6, prog);
+      const shrinkScale = THREE.MathUtils.lerp(11.8, 4.7, prog);
       parryRingGroup.scale.setScalar(shrinkScale);
-      parryRingGroup.rotation.z = (1 - prog) * 0.45;
-      if (state.incomingMissileZone === 'good' || state.incomingMissileZone === 'perfect') {
-        parryColor.set(2.4, 2.05, 1.05);
-        parryRingMat.uniforms.uOpacity.value = 0.95;
+      parryRingGroup.rotation.z = (1 - prog) * 0.52;
+      parryTargetGroup.rotation.z = -time * 0.35;
+
+      if (state.incomingMissileZone === 'perfect') {
+        // Sweet spot (outer ring snapped onto wings): BOTH rings flash blazing white-gold!
+        parryColor.set(2.85, 2.32, 1.12);
+        parryRingMat.uniforms.uOpacity.value = 0.98;
         parryRingMat.uniforms.uGlint.value = 1.0;
+
+        targetColor.set(2.75, 2.35, 1.25);
+        parryTargetMat.uniforms.uOpacity.value = 0.94;
+        parryTargetMat.uniforms.uGlint.value = 1.0;
       } else {
-        parryColor.set(1.8, 0.55, 0.35);
-        parryRingMat.uniforms.uOpacity.value = 0.55;
-        parryRingMat.uniforms.uGlint.value = 0.0;
+        // Early / OK approach: cool cyan inner bullseye + shrinking outer ring warming toward gold as it nears wings
+        const nearGold = THREE.MathUtils.smoothstep(prog, 0.32, 0.56);
+        parryColor.set(
+          THREE.MathUtils.lerp(0.65, 2.1, nearGold),
+          THREE.MathUtils.lerp(1.75, 1.45, nearGold),
+          THREE.MathUtils.lerp(2.35, 0.65, nearGold),
+        );
+        parryRingMat.uniforms.uOpacity.value = 0.72 + nearGold * 0.16;
+        parryRingMat.uniforms.uGlint.value = 0.12 + nearGold * 0.32;
+
+        targetColor.set(0.52, 1.68, 2.25);
+        parryTargetMat.uniforms.uOpacity.value = 0.56 + nearGold * 0.16;
+        parryTargetMat.uniforms.uGlint.value = 0.18;
       }
       parryRingMat.uniforms.uTime.value = time;
+      parryTargetMat.uniforms.uTime.value = time;
     } else {
       // State C — Normal Flight: completely hidden, zero clutter
       parryRingGroup.visible = false;
+      parryTargetGroup.visible = false;
     }
   }
 
