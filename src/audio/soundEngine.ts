@@ -100,17 +100,43 @@ export class SoundEngine {
 
   public unlock(): void {
     if (typeof window === 'undefined') return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
 
     try {
       // iOS 17+/18+ Safari & PWAs default Web Audio to 'ambient' (muted when hardware Silent Switch is on).
-      // Setting audioSession.type = 'playback' lets game SFX play even when the iPhone silent switch is enabled!
+      // Setting audioSession.type = 'playback' ONLY while foregrounded lets game SFX play even on Silent Mode;
+      // suspendForBackground() drops it back to 'ambient' on hide/close so iOS clears the Now Playing widget.
       const nav = navigator as Navigator & { audioSession?: { type: string } };
-      if (nav.audioSession && nav.audioSession.type !== 'playback') {
+      if (this.enabled && nav.audioSession && nav.audioSession.type !== 'playback') {
         try {
           nav.audioSession.type = 'playback';
         } catch {
           // Ignore if browser rejects audioSession mutation
         }
+      }
+      if ('mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.metadata = null;
+          navigator.mediaSession.playbackState = 'none';
+        } catch {
+          // Ignore
+        }
+      }
+
+      if (this.ctx && this.ctx.state === 'closed') {
+        this.ctx = null;
+        this.masterGain = null;
+        this.dryBus = null;
+        this.engineBus = null;
+        this.reverbSend = null;
+        this.reverbReturn = null;
+        this.convolver = null;
+        this.ionGain = null;
+        this.plasmaGain = null;
+        this.plasmaAirGain = null;
+        this.gRushGain = null;
+        this.gHarmGain = null;
+        this.unlocked = false;
       }
 
       if (!this.ctx) {
@@ -220,6 +246,12 @@ export class SoundEngine {
         this.initEngineLoop();
       }
 
+      if (this.masterGain) {
+        const now = this.ctx.currentTime;
+        this.masterGain.gain.cancelScheduledValues(now);
+        this.masterGain.gain.setTargetAtTime(this.enabled ? 0.88 : 0, now, 0.03);
+      }
+
       // Resume both 'suspended' and iOS 'interrupted' AudioContext states
       if (this.ctx.state !== 'running') {
         void this.ctx.resume().catch(() => {
@@ -243,8 +275,77 @@ export class SoundEngine {
     }
   }
 
+  /**
+   * Cleanly silence and suspend/release Web Audio when the PWA is backgrounded or closed
+   * so iOS immediately dismisses any Lock Screen / Dynamic Island "Now Playing" media widget.
+   */
+  public suspendForBackground(teardown = false): void {
+    if (typeof window === 'undefined') return;
+    this.wasBoosting = false;
+    this.iosHardwareWarmed = false;
+
+    try {
+      if (this.ctx) {
+        const now = this.ctx.currentTime;
+        this.ionGain?.gain.cancelScheduledValues(now);
+        this.ionGain?.gain.setValueAtTime(0, now);
+        this.plasmaGain?.gain.cancelScheduledValues(now);
+        this.plasmaGain?.gain.setValueAtTime(0, now);
+        this.plasmaAirGain?.gain.cancelScheduledValues(now);
+        this.plasmaAirGain?.gain.setValueAtTime(0, now);
+        this.gRushGain?.gain.cancelScheduledValues(now);
+        this.gRushGain?.gain.setValueAtTime(0, now);
+        this.gHarmGain?.gain.cancelScheduledValues(now);
+        this.gHarmGain?.gain.setValueAtTime(0, now);
+        this.masterGain?.gain.cancelScheduledValues(now);
+        this.masterGain?.gain.setValueAtTime(0, now);
+
+        if (teardown) {
+          const closingCtx = this.ctx;
+          this.ctx = null;
+          this.unlocked = false;
+          void closingCtx.close().catch(() => {
+            // Ignore close errors during page teardown
+          });
+        } else if (this.ctx.state === 'running') {
+          void this.ctx.suspend().catch(() => {
+            // Ignore suspend errors
+          });
+        }
+      }
+
+      // Release iOS Now Playing ownership by switching audioSession back to 'ambient'
+      const nav = navigator as Navigator & { audioSession?: { type: string } };
+      if (nav.audioSession && nav.audioSession.type !== 'ambient') {
+        try {
+          nav.audioSession.type = 'ambient';
+        } catch {
+          // Ignore
+        }
+      }
+      if ('mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.metadata = null;
+          navigator.mediaSession.playbackState = 'none';
+        } catch {
+          // Ignore
+        }
+      }
+    } catch {
+      // Safe no-op
+    }
+  }
+
   public setEnabled(enabled: boolean): void {
     this.enabled = enabled;
+    const nav = navigator as Navigator & { audioSession?: { type: string } };
+    if (nav.audioSession) {
+      try {
+        nav.audioSession.type = enabled ? 'playback' : 'ambient';
+      } catch {
+        // Ignore
+      }
+    }
     if (this.ctx && this.masterGain) {
       const now = this.ctx.currentTime;
       this.masterGain.gain.cancelScheduledValues(now);

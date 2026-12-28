@@ -414,6 +414,16 @@ function bootstrap(): void {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       audio.unlock();
+    } else {
+      audio.suspendForBackground(false);
+    }
+  });
+  window.addEventListener('pagehide', (ev) => {
+    audio.suspendForBackground(!ev.persisted);
+  });
+  window.addEventListener('pageshow', () => {
+    if (document.visibilityState === 'visible') {
+      audio.unlock();
     }
   });
   // Crisp iOS Taptic feedback on title & HUD button taps
