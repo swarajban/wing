@@ -8,12 +8,15 @@ import type {
   MechanicsToggles,
 } from '../types';
 
+import type { PWAState } from '../pwa/pwaManager';
+
 export interface TuningLabCallbacks {
   onChange: (tuning: FlightTuning) => void;
   onSwitchMode: (mode: GameMode) => void;
   onSwitchArena: (arena: ArenaBiome) => void;
   onRespawnWave: () => void;
   onReturnToTitle: () => void;
+  onRefreshApp?: () => Promise<void>;
   onClose: () => void;
 }
 
@@ -287,6 +290,8 @@ export class TuningLab {
   private readonly sFoilInput: HTMLInputElement;
   private readonly hapticsInput: HTMLInputElement;
   private readonly savedBadgeEl: HTMLElement;
+  private readonly labVersionEl: HTMLElement;
+  private readonly labRefreshBtn: HTMLButtonElement;
   private savedFlashTimeout: number | null = null;
 
   constructor(root: HTMLElement, initial: FlightTuning, callbacks: TuningLabCallbacks) {
@@ -301,6 +306,8 @@ export class TuningLab {
     this.sFoilInput = this.q<HTMLInputElement>('[data-toggle="sFoilAutoOpen"]');
     this.hapticsInput = this.q<HTMLInputElement>('[data-toggle="hapticsEnabled"]');
     this.savedBadgeEl = this.q<HTMLElement>('.lab-saved-badge');
+    this.labVersionEl = this.q<HTMLElement>('.lab-version-text');
+    this.labRefreshBtn = this.q<HTMLButtonElement>('[data-action="refresh-app"]');
 
     // Prevent touch/pointer interaction inside drawer from triggering flight stick underneath
     const stopProp = (e: Event): void => {
@@ -313,6 +320,14 @@ export class TuningLab {
     this.q<HTMLButtonElement>('[data-action="return-title"]').addEventListener('click', () => {
       this.setOpen(false);
       this.callbacks.onReturnToTitle();
+    });
+
+    // 1-Tap PWA Refresh / Update button
+    this.labRefreshBtn.addEventListener('click', () => {
+      if (!this.callbacks.onRefreshApp) return;
+      this.labRefreshBtn.disabled = true;
+      this.labRefreshBtn.classList.add('is-spinning');
+      void this.callbacks.onRefreshApp();
     });
 
     // Close button
@@ -744,9 +759,33 @@ export class TuningLab {
                 ${qualityHtml}
               </div>
             </div>
+
+            <div class="lab-version-row">
+              <div class="lab-version-meta">
+                <span class="lab-version-eyebrow">APP BUILD</span>
+                <span class="lab-version-text hud-mono">v0.9.5</span>
+              </div>
+              <button type="button" class="lab-refresh-btn" data-action="refresh-app">
+                <span class="refresh-glyph" aria-hidden="true">↻</span>
+                <span class="lab-refresh-label">REFRESH</span>
+              </button>
+            </div>
           </section>
         </div>
       </aside>
     `;
+  }
+
+  public setPWAState(state: PWAState): void {
+    const timePart = state.build.buildTime ? ` · ${state.build.buildTime}` : '';
+    this.labVersionEl.textContent = `${state.build.label}${timePart}`;
+    this.labRefreshBtn.classList.toggle('is-update-ready', state.updateAvailable);
+    this.labRefreshBtn.classList.toggle('is-spinning', state.checkingUpdate);
+    const lbl = this.labRefreshBtn.querySelector('.lab-refresh-label');
+    if (lbl) {
+      lbl.textContent = state.updateAvailable
+        ? `UPDATE${state.remoteLabel ? ` (${state.remoteLabel.split(' ')[0]})` : ''}`
+        : 'REFRESH';
+    }
   }
 }

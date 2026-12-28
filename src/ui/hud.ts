@@ -26,6 +26,7 @@ export interface HUDCallbacks {
   onReturnToTitle?: () => void;
   onToggleFullscreen?: () => void;
   onInstallPWA?: () => Promise<'prompted' | 'ios-guide' | 'unsupported'>;
+  onRefreshApp?: () => Promise<void>;
 }
 
 const COLOR_ICE = '#eef6ff';
@@ -201,10 +202,12 @@ export class TacticalHUD {
   private readonly debriefRestartBtn: HTMLButtonElement;
   private readonly debriefAltBtn: HTMLButtonElement;
 
-  // Fullscreen & PWA install elements
+  // Fullscreen, PWA install & version/update elements
   private readonly fullscreenBtn: HTMLButtonElement;
   private readonly pwaInstallBtn: HTMLButtonElement;
   private readonly pwaGuideModal: HTMLElement;
+  private readonly versionTagEl: HTMLElement;
+  private readonly pwaRefreshBtn: HTMLButtonElement;
 
   // Active mechanics toggles (controls clutter-free HUD & button visibility)
   private mechanics: MechanicsToggles = {
@@ -405,10 +408,12 @@ export class TacticalHUD {
     this.debriefRestartBtn = this.q<HTMLButtonElement>('[data-action="restart"]');
     this.debriefAltBtn = this.q<HTMLButtonElement>('[data-action="debrief-sandbox"]');
 
-    // Fullscreen & PWA install elements
+    // Fullscreen, PWA install & version/update elements
     this.fullscreenBtn = this.q<HTMLButtonElement>('.hud-btn-fullscreen');
     this.pwaInstallBtn = this.q<HTMLButtonElement>('[data-action="install-pwa"]');
     this.pwaGuideModal = this.q<HTMLElement>('.hud-pwa-modal');
+    this.versionTagEl = this.q<HTMLElement>('.hud-version-tag');
+    this.pwaRefreshBtn = this.q<HTMLButtonElement>('[data-action="refresh-app"]');
 
     // Title arena selector
     const arenas: ArenaBiome[] = ['orbital', 'planetary'];
@@ -466,6 +471,13 @@ export class TacticalHUD {
         }
       });
     });
+    this.pwaRefreshBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!this.callbacks.onRefreshApp) return;
+      this.pwaRefreshBtn.disabled = true;
+      this.pwaRefreshBtn.classList.add('is-spinning');
+      void this.callbacks.onRefreshApp();
+    });
     this.q<HTMLButtonElement>('[data-action="close-pwa-guide"]').addEventListener('click', () => {
       this.pwaGuideModal.classList.remove('is-visible');
     });
@@ -496,6 +508,17 @@ export class TacticalHUD {
     const labelSpan = this.pwaInstallBtn.querySelector('span');
     if (labelSpan) {
       labelSpan.textContent = state.isIOS ? 'FULLSCREEN APP' : 'INSTALL APP';
+    }
+
+    // Update live build version readout & 1-tap Refresh / Update button
+    this.versionTagEl.textContent = state.build.label;
+    this.pwaRefreshBtn.classList.toggle('is-update-ready', state.updateAvailable);
+    this.pwaRefreshBtn.classList.toggle('is-spinning', state.checkingUpdate);
+    const refreshLabel = this.pwaRefreshBtn.querySelector('.hud-refresh-label');
+    if (refreshLabel) {
+      refreshLabel.textContent = state.updateAvailable
+        ? `UPDATE${state.remoteLabel ? ` · ${state.remoteLabel.split(' ')[0]}` : ''}`
+        : 'REFRESH';
     }
   }
 
@@ -3862,6 +3885,14 @@ export class TacticalHUD {
             <span><kbd>E</kbd> Roll</span>
             <span><kbd>T</kbd> Flight Lab</span>
           </div>
+        </div>
+
+        <div class="hud-version-bar" aria-label="Build version and update controls">
+          <span class="hud-version-tag hud-mono">v0.9.5</span>
+          <button type="button" class="hud-refresh-btn" data-action="refresh-app" title="Clear cache and reload latest build">
+            <span class="refresh-glyph" aria-hidden="true">↻</span>
+            <span class="hud-refresh-label">REFRESH</span>
+          </button>
         </div>
       </div>
 

@@ -3813,4 +3813,155 @@ body,
   color: var(--cyan);
 }
 
+/* ==========================================================================
+   PWA Build Version Badge & 1-Tap Refresh / Update Pill (Title + Lab)
+   ========================================================================== */
+.hud-version-bar {
+  position: absolute;
+  left: max(18px, var(--safe-left));
+  bottom: max(12px, var(--safe-bottom));
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 10px;
+  border-radius: 999px;
+  background: rgba(6, 12, 24, 0.72);
+  border: 1px solid rgba(56, 232, 255, 0.24);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.36);
+}
+
+.hud-version-tag {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  color: rgba(186, 218, 244, 0.84);
+  white-space: nowrap;
+}
+
+.hud-refresh-btn,
+.lab-refresh-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 232, 255, 0.42);
+  background: rgba(56, 232, 255, 0.12);
+  color: #aef4ff;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform 120ms ease, background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease, color 150ms ease;
+}
+
+.hud-refresh-btn:active,
+.lab-refresh-btn:active {
+  transform: scale(0.95);
+}
+
+.hud-refresh-btn:hover,
+.lab-refresh-btn:hover {
+  background: rgba(56, 232, 255, 0.22);
+  border-color: var(--cyan);
+  color: #ffffff;
+}
+
+.hud-refresh-btn.is-update-ready,
+.lab-refresh-btn.is-update-ready {
+  background: linear-gradient(90deg, rgba(46, 242, 162, 0.28), rgba(56, 232, 255, 0.28));
+  border-color: var(--emerald);
+  color: #ffffff;
+  box-shadow: 0 0 14px rgba(46, 242, 162, 0.55);
+  animation: pwa-update-pulse 1.6s ease-in-out infinite;
+}
+
+.refresh-glyph {
+  display: inline-block;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.is-spinning .refresh-glyph {
+  animation: pwa-spin 0.8s linear infinite;
+}
+
+.lab-version-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: rgba(8, 16, 30, 0.72);
+  border: 1px solid rgba(56, 232, 255, 0.18);
+}
+
+.lab-version-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lab-version-eyebrow {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: rgba(142, 184, 216, 0.7);
+}
+
+.lab-version-text {
+  font-size: 10px;
+  color: rgba(220, 238, 255, 0.9);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lab-refresh-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 6px;
+}
+
+@media (max-height: 460px) {
+  .hud-version-bar {
+    left: auto;
+    right: max(14px, var(--safe-right));
+    bottom: max(8px, var(--safe-bottom));
+    padding: 3px 5px 3px 9px;
+    gap: 6px;
+  }
+
+  .hud-version-tag {
+    font-size: 9px;
+  }
+
+  .hud-refresh-btn {
+    height: 22px;
+    padding: 0 8px;
+    font-size: 8.5px;
+  }
+}
+
+@keyframes pwa-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes pwa-update-pulse {
+  0%, 100% { box-shadow: 0 0 10px rgba(46, 242, 162, 0.45); }
+  50% { box-shadow: 0 0 22px rgba(46, 242, 162, 0.92); }
+}
+
+
 

@@ -225,7 +225,37 @@ const FilmicLensShader = {
   `,
 };
 
+function setBootProgress(pct: number, statusText: string): void {
+  const fillEl = document.getElementById('wing-boot-fill');
+  const statusEl = document.getElementById('wing-boot-status');
+  const pctEl = document.getElementById('wing-boot-pct');
+  const clamped = Math.max(5, Math.min(100, Math.round(pct)));
+  if (fillEl) {
+    fillEl.style.transform = `scaleX(${(clamped / 100).toFixed(3)})`;
+  }
+  if (statusEl) {
+    statusEl.textContent = statusText;
+  }
+  if (pctEl) {
+    pctEl.textContent = `${String(clamped).padStart(2, '0')}%`;
+  }
+}
+
+function dismissBootScreen(): void {
+  const bootEl = document.getElementById('wing-boot-screen');
+  if (!bootEl) return;
+  setBootProgress(100, 'AVIONICS ONLINE · READY FOR SORTIE');
+  window.setTimeout(() => {
+    bootEl.classList.add('is-ready');
+    window.setTimeout(() => {
+      bootEl.remove();
+    }, 480);
+  }, 160);
+}
+
 function bootstrap(): void {
+  setBootProgress(16, 'MOUNTING WEBGL2 RENDER CORE...');
+
   const canvas = document.getElementById('game-canvas') as HTMLCanvasElement | null;
   const hudRoot = document.getElementById('hud-root');
   const tuningRoot = document.getElementById('tuning-root');
@@ -261,6 +291,8 @@ function bootstrap(): void {
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.info.autoReset = false;
+
+  setBootProgress(38, 'SYNTHESIZING ORBITAL & CANYON ARENAS...');
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x02040a);
@@ -503,9 +535,9 @@ function bootstrap(): void {
       void pwa.toggleFullscreen();
     },
     onInstallPWA: () => pwa.triggerInstall(),
+    onRefreshApp: () => pwa.forceRefreshApp(),
   });
 
-  pwa.onChange((state) => hud.setPWAState(state));
   hud.setAudioMuted(!tuning.audioEnabled);
   hud.setMechanics(tuning.mechanics);
   inputManager.bindTouchControls(hud.getTouchElements());
@@ -555,11 +587,19 @@ function bootstrap(): void {
       }
     },
     onReturnToTitle: returnToTitle,
+    onRefreshApp: () => pwa.forceRefreshApp(),
     onClose: () => {
       tuningLab.setOpen(false);
       inputManager.setTuningOpen(false);
     },
   });
+
+  pwa.onChange((state) => {
+    hud.setPWAState(state);
+    tuningLab.setPWAState(state);
+  });
+
+  setBootProgress(68, 'CALIBRATING F-9X VALKYRIE & WEAPONS...');
 
   // Read-only debug telemetry for automated performance verification
   const perfTelemetry: WingPerfTelemetry = {
@@ -664,9 +704,13 @@ function bootstrap(): void {
   }
 
   applyGraphicsQuality();
-  prewarmSceneShaders();
-  initialPrewarmDone = true;
-  perfTelemetry.programs = renderer.info.programs?.length ?? 0;
+  setBootProgress(86, 'PRE-WARMING METAL SHADERS...');
+  window.requestAnimationFrame(() => {
+    prewarmSceneShaders();
+    initialPrewarmDone = true;
+    perfTelemetry.programs = renderer.info.programs?.length ?? 0;
+    dismissBootScreen();
+  });
 
   window.addEventListener('resize', applyGraphicsQuality);
   window.visualViewport?.addEventListener('resize', applyGraphicsQuality);
