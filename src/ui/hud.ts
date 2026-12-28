@@ -2586,55 +2586,100 @@ export class TacticalHUD {
 
     for (let i = 0; i < threats.length; i++) {
       const threat = threats[i];
+      // Focus strictly on heavy dodgeable attacks (missiles & plasma torpedoes) — zero stray laser noise!
+      const isMissile = threat.kind === 'missile';
+      const isTorpedo = threat.kind === 'torpedo';
+      if (!isMissile && !isTorpedo) continue;
+
       // Transform threat relative position into camera-local axes:
-      // +X = right, +Y = up (so screen down = -Y)
+      // +X = right, +Y = up (so screen down = -Y), +Z = behind camera
       _vDelta.copy(threat.position).sub(_vCamPos).applyQuaternion(_qInvCam);
       let dx = _vDelta.x;
       let dy = -_vDelta.y;
+      if (_vDelta.z > 0) {
+        // Threats directly behind tail bias cleanly toward bottom-center ("on your six")
+        const lateralMag = Math.hypot(dx, dy);
+        if (lateralMag < _vDelta.z * 0.42) {
+          dy = Math.max(dy, _vDelta.z * 0.58);
+        }
+      }
       if (Math.hypot(dx, dy) < 0.01) {
         dx = 0;
         dy = _vDelta.z > 0 ? 1 : -1;
       }
       const angle = Math.atan2(dy, dx);
 
-      // Urgency climbs steeply as timeToImpact drops under 2.2s
-      const urgency = clamp(1 - threat.timeToImpact / 2.2, 0.15, 1);
-      const pulse = 0.65 + 0.35 * Math.sin(this.animClock * (10 + urgency * 14));
-      const arcR = 46 + (1 - urgency) * 14;
-      const halfSpan = 0.22 + urgency * 0.2;
-      const lw = 2.4 + urgency * 3.8;
+      // Urgency climbs steeply as timeToImpact drops under 2.4s
+      const urgency = clamp(1 - threat.timeToImpact / 2.4, 0.2, 1);
+      const pulse = 0.72 + 0.28 * Math.sin(this.animClock * (12 + urgency * 16));
+      const arcR = 56 + (1 - urgency) * 16;
+      const halfSpan = 0.24 + urgency * 0.18;
+      const lw = 3.0 + urgency * 3.4;
 
-      const isTorpedo = threat.kind === 'torpedo';
-      const isMissile = threat.kind === 'missile';
-      const isUrgent = threat.timeToImpact < 1.1 || threat.evadeNow || isMissile;
-      const evadeFlash = threat.evadeNow && Math.sin(this.animClock * 26) > 0;
-      const color = evadeFlash ? COLOR_GOLD : isUrgent ? COLOR_CRIMSON : COLOR_AMBER;
+      const evadeNow = threat.evadeNow;
+      const evadeFlash = evadeNow && Math.sin(this.animClock * 26) > -0.25;
+      const color = evadeFlash ? COLOR_GOLD : isMissile ? COLOR_CRIMSON : COLOR_AMBER;
 
-      ctx.strokeStyle = color;
-      ctx.globalAlpha = clamp((0.42 + urgency * 0.58) * pulse, 0.25, 1);
-      ctx.lineWidth = isMissile ? lw + 1.1 : lw;
+      // Dark smoked backing arc for crisp contrast against bright sky/clouds
+      ctx.strokeStyle = 'rgba(8, 4, 8, 0.72)';
+      ctx.globalAlpha = 0.85;
+      ctx.lineWidth = lw + 3.2;
       ctx.lineCap = 'round';
-      ctx.shadowColor = color;
-      ctx.shadowBlur = 8 + urgency * 10;
-
+      ctx.shadowBlur = 0;
       ctx.beginPath();
       ctx.arc(0, 0, arcR, angle - halfSpan, angle + halfSpan);
       ctx.stroke();
 
-      // Secondary inner chevron tick on urgent, missile, or torpedo threats
-      if (isTorpedo || isMissile || isUrgent) {
-        ctx.save();
-        ctx.rotate(angle);
-        ctx.fillStyle = evadeFlash ? COLOR_GOLD : isUrgent ? '#ffffff' : COLOR_AMBER;
-        const tipX = arcR - 5;
-        ctx.beginPath();
-        ctx.moveTo(tipX - 5, 0);
-        ctx.lineTo(tipX + 2, -4);
-        ctx.lineTo(tipX + 2, 4);
-        ctx.closePath();
-        ctx.fill();
-        ctx.restore();
-      }
+      // Main glowing directional threat arc
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = clamp((0.62 + urgency * 0.38) * pulse, 0.45, 1);
+      ctx.lineWidth = isMissile ? lw + 0.8 : lw;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 10 + urgency * 12;
+      ctx.beginPath();
+      ctx.arc(0, 0, arcR, angle - halfSpan, angle + halfSpan);
+      ctx.stroke();
+
+      // Bold outward-pointing directional arrowhead showing exact incoming bearing
+      ctx.save();
+      ctx.rotate(angle);
+      const arrowBase = arcR + 4;
+      const arrowTip = arrowBase + 11 + urgency * 3;
+      ctx.fillStyle = evadeFlash ? '#ffffff' : color;
+      ctx.strokeStyle = 'rgba(8, 4, 8, 0.85)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(arrowTip, 0);
+      ctx.lineTo(arrowBase - 1, -6.5);
+      ctx.lineTo(arrowBase + 2.5, 0);
+      ctx.lineTo(arrowBase - 1, 6.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      // Crisp micro-tag ("MSL" or "PLASMA") right outside the pointer so you always know WHAT is coming
+      const tagDist = arcR + 25;
+      const tagX = Math.cos(angle) * tagDist;
+      const tagY = Math.sin(angle) * tagDist;
+      const tagText = isMissile ? 'MSL' : 'PLASMA';
+      ctx.save();
+      ctx.globalAlpha = 0.96;
+      ctx.shadowBlur = 0;
+      ctx.font = '800 9.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const tw = ctx.measureText(tagText).width + 8;
+      ctx.fillStyle = 'rgba(8, 6, 12, 0.84)';
+      ctx.strokeStyle = evadeFlash ? COLOR_GOLD : color;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(tagX - tw * 0.5, tagY - 7.5, tw, 15, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = evadeFlash ? '#fff9d6' : '#ffffff';
+      ctx.fillText(tagText, tagX, tagY + 0.5);
+      ctx.restore();
     }
 
     ctx.restore();
@@ -2649,20 +2694,22 @@ export class TacticalHUD {
   ): void {
     for (let i = 0; i < threats.length; i++) {
       const threat = threats[i];
-      if (threat.kind !== 'missile') continue;
+      if (threat.kind !== 'missile' && threat.kind !== 'torpedo') continue;
 
+      const isMissile = threat.kind === 'missile';
       const p = this.projectToScreen(threat.position, camera, w, h);
       const pulse = Math.sin(this.animClock * 18 + i * 1.3);
+      const markerColor = threat.evadeNow ? COLOR_GOLD : isMissile ? COLOR_CRIMSON : COLOR_AMBER;
 
       if (p.onScreen) {
-        // Minimal crisp pulsing crimson diamond pip on active in-view missile (no text pills)
+        // Crisp pulsing threat diamond right on the incoming missile or plasma torpedo in 3D space
         const mx = p.x;
         const my = p.y;
-        const r = 6.2 + pulse * 0.9;
+        const r = (isMissile ? 8.0 : 6.8) + pulse * 1.1;
 
         ctx.save();
-        ctx.strokeStyle = 'rgba(10, 4, 8, 0.8)';
-        ctx.lineWidth = 3;
+        ctx.strokeStyle = 'rgba(10, 4, 8, 0.86)';
+        ctx.lineWidth = 3.2;
         ctx.beginPath();
         ctx.moveTo(mx, my - r);
         ctx.lineTo(mx + r, my);
@@ -2671,24 +2718,40 @@ export class TacticalHUD {
         ctx.closePath();
         ctx.stroke();
 
-        ctx.strokeStyle = COLOR_CRIMSON;
-        ctx.fillStyle = 'rgba(255, 59, 78, 0.24)';
-        ctx.shadowColor = COLOR_CRIMSON;
-        ctx.shadowBlur = 9;
-        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = markerColor;
+        ctx.fillStyle = threat.evadeNow
+          ? 'rgba(255, 212, 82, 0.30)'
+          : isMissile
+            ? 'rgba(255, 59, 78, 0.28)'
+            : 'rgba(255, 176, 46, 0.24)';
+        ctx.shadowColor = markerColor;
+        ctx.shadowBlur = 10;
+        ctx.lineWidth = 2.0;
         ctx.fill();
         ctx.stroke();
 
         ctx.shadowBlur = 0;
         ctx.fillStyle = '#ffffff';
         ctx.beginPath();
-        ctx.arc(mx, my, 1.8, 0, Math.PI * 2);
+        ctx.arc(mx, my, 2.0, 0, Math.PI * 2);
         ctx.fill();
+
+        // Compact tag above the projectile diamond so you immediately spot what's flying in
+        const label = isMissile ? 'MSL' : 'PLASMA';
+        ctx.font = '800 8.5px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        const tw = ctx.measureText(label).width + 6;
+        const ly = my - r - 3;
+        ctx.fillStyle = 'rgba(8, 4, 8, 0.82)';
+        ctx.fillRect(mx - tw * 0.5, ly - 10, tw, 10.5);
+        ctx.fillStyle = threat.evadeNow ? '#fff4b8' : markerColor;
+        ctx.fillText(label, mx, ly);
         ctx.restore();
         continue;
       }
 
-      // Off-screen chasing enemy missile: tiny crisp pulsing crimson chevron on screen edge (no text pill)
+      // Off-screen chasing enemy missile/torpedo: crisp pulsing chevron on screen edge
       const cx = w * 0.5;
       const cy = h * 0.5;
       _vDelta.copy(threat.position).sub(_vCamPos).applyQuaternion(_qInvCam);
@@ -2719,7 +2782,7 @@ export class TacticalHUD {
 
       const ex = cx + cos * t;
       const ey = cy + sin * t;
-      const chevSize = 10.5 + pulse * 1.2;
+      const chevSize = (isMissile ? 11.5 : 9.5) + pulse * 1.2;
 
       ctx.save();
       ctx.translate(ex, ey);
@@ -2735,8 +2798,8 @@ export class TacticalHUD {
       ctx.closePath();
       ctx.stroke();
 
-      ctx.fillStyle = COLOR_CRIMSON;
-      ctx.shadowColor = COLOR_CRIMSON;
+      ctx.fillStyle = markerColor;
+      ctx.shadowColor = markerColor;
       ctx.shadowBlur = 10;
       ctx.fill();
 
@@ -3134,7 +3197,7 @@ export class TacticalHUD {
         ctx,
         0,
         topCursorY,
-        'ROLL TO DEFLECT',
+        'TAP DODGE',
         pulse ? '#ffffff' : COLOR_CYAN_HYPER,
         pulse ? COLOR_AMBER : COLOR_CYAN,
         '700 11px "Rajdhani", sans-serif',
@@ -3147,8 +3210,8 @@ export class TacticalHUD {
         player.activeManeuver === 'loop'
           ? 'IMMELMANN LOOP'
           : player.activeManeuver === 'roll_left'
-            ? 'BARREL ROLL L'
-            : 'BARREL ROLL R';
+            ? 'DODGE L'
+            : 'DODGE R';
       ctx.font = '700 9.5px "Rajdhani", sans-serif';
       ctx.fillStyle = COLOR_AMBER;
       ctx.textAlign = 'center';
@@ -3460,7 +3523,8 @@ export class TacticalHUD {
               </button>
 
               <button type="button" class="touch-btn touch-btn-maneuver touch-btn-roll" data-touch="roll">
-                <span class="touch-btn-label">ROLL</span>
+                <span class="touch-speed-chev" aria-hidden="true">⇄</span>
+                <span class="touch-btn-label">DODGE</span>
               </button>
 
               <button type="button" class="touch-btn touch-btn-boost" data-touch="boost">
