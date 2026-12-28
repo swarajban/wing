@@ -51,6 +51,7 @@ export class SoundEngine {
   private explosionBufs: AudioBuffer[] = [];
   private laserBufs: AudioBuffer[] = [];
   private enemyLaserBufs: AudioBuffer[] = [];
+  private shieldShatterBuf: AudioBuffer | null = null;
   private ionEngineBuf: AudioBuffer | null = null;
   private afterburnerIgniteBuf: AudioBuffer | null = null;
 
@@ -81,6 +82,8 @@ export class SoundEngine {
 
   // Lightweight rate-limiters to keep overlapping combat audio crisp and punchy
   private lastEnemyLaserAt = 0;
+  private lastEnemyShieldHitAt = 0;
+  private lastEnemyShieldBreakAt = 0;
   private lastExplosionAt = 0;
   private lastMissileImpactAt = 0;
   private lastHitConfirmAt = 0;
@@ -202,14 +205,15 @@ export class SoundEngine {
           this.bakeExplosionBuffer(ctx, 1.55, 'reactor', 0x1e8f7749),
         ];
         this.laserBufs = [
-          this.bakeStarWarsLaserBuffer(ctx, 0.26, 0x2468ace1, 1.0),
-          this.bakeStarWarsLaserBuffer(ctx, 0.26, 0x6284bd33, 1.045),
-          this.bakeStarWarsLaserBuffer(ctx, 0.26, 0x9135cf77, 0.96),
+          this.bakeStarWarsLaserBuffer(ctx, 0.24, 0x2468ace1, 1.0),
+          this.bakeStarWarsLaserBuffer(ctx, 0.24, 0x6284bd33, 1.045),
+          this.bakeStarWarsLaserBuffer(ctx, 0.24, 0x9135cf77, 0.96),
         ];
         this.enemyLaserBufs = [
-          this.bakeEnemyLaserBuffer(ctx, 0.28, 0x4f71b235, 1.0),
-          this.bakeEnemyLaserBuffer(ctx, 0.28, 0x8d19e451, 1.07),
+          this.bakeEnemyLaserBuffer(ctx, 0.26, 0x4f71b235, 1.0),
+          this.bakeEnemyLaserBuffer(ctx, 0.26, 0x8d19e451, 1.07),
         ];
+        this.shieldShatterBuf = this.bakeShieldShatterBuffer(ctx, 0.95, 0x7a3e91c5);
         this.ionEngineBuf = this.bakeIonEngineLoopBuffer(ctx, 2.0, 0x1144aa88);
         this.afterburnerIgniteBuf = this.bakeAfterburnerIgnitionBuffer(ctx, 0.65, 0x66cc3399);
 
@@ -323,7 +327,8 @@ export class SoundEngine {
   }
 
   /**
-   * Physical Ben Burtt Guy-Wire Star Wars X-Wing Blaster Cannon (Pre-baked PCM).
+   * Heavy Ballistic Starfighter Plasma Cannon (Pre-baked 0.24s Physical PCM).
+   * Violent muzzle crack + hull-kicking chamber thump + snarling SVF plasma whip + airy ion sizzle.
    */
   public playLaser(): void {
     const ready = this.ensureReady();
@@ -331,24 +336,33 @@ export class SoundEngine {
     const { ctx, now } = ready;
 
     this.laserSide = -this.laserSide;
-    const pan = this.laserSide * 0.22;
+    const pan = this.laserSide * 0.24;
     const buf = this.laserBufs[Math.floor(Math.random() * this.laserBufs.length)];
-    const rate = 0.94 + Math.random() * 0.13;
+    const rate = 0.94 + Math.random() * 0.14;
 
     const src = ctx.createBufferSource();
     src.buffer = buf;
     src.playbackRate.value = rate;
 
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.46, now);
+    // Subtle low-mid peaking punch @ 210Hz so twin wingtip cannons kick hard on iPhone speakers
+    const punch = ctx.createBiquadFilter();
+    punch.type = 'peaking';
+    punch.frequency.value = 210;
+    punch.Q.value = 1.0;
+    punch.gain.value = 3.2;
 
-    src.connect(gain);
-    this.routeToMix(gain, 0.22, pan);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.58, now);
+
+    src.connect(punch);
+    punch.connect(gain);
+    this.routeToMix(gain, 0.24, pan);
     src.start(now);
   }
 
   /**
-   * Fierce Dual-Layered Golden Hyper-Plasma Rail-Cannon (Overcharged PCM Laser + Sizzling Electric Arc).
+   * GODLIKE Dual-Wing Hyper-Plasma Rail-Cannon:
+   * Heavy pitched-down rail-cannon boom + stereo dual-wing plasma tear + blinding electric arc crackle!
    */
   public playOverchargeLaser(): void {
     const ready = this.ensureReady();
@@ -356,75 +370,113 @@ export class SoundEngine {
     const { ctx, now } = ready;
 
     this.laserSide = -this.laserSide;
-    const pan = this.laserSide * 0.18;
-    const bufA = this.laserBufs[Math.floor(Math.random() * this.laserBufs.length)];
-    const bufB = this.laserBufs[(Math.floor(Math.random() * this.laserBufs.length) + 1) % this.laserBufs.length];
+    const pan = this.laserSide * 0.34;
+    const idxA = Math.floor(Math.random() * this.laserBufs.length);
+    const bufA = this.laserBufs[idxA];
+    const bufB = this.laserBufs[(idxA + 1) % this.laserBufs.length];
+    const bufC = this.laserBufs[(idxA + 2) % this.laserBufs.length];
     const jitter = 0.96 + Math.random() * 0.08;
 
-    // Layer 1: Heavy pitched-down hyper-plasma rail cannon core
-    const srcLow = ctx.createBufferSource();
-    srcLow.buffer = bufA;
-    srcLow.playbackRate.value = 0.84 * jitter;
+    // Layer 1: Heavy pitched-down rail-cannon core with saturated low-mid slam
+    const srcRail = ctx.createBufferSource();
+    srcRail.buffer = bufA;
+    srcRail.playbackRate.value = 0.78 * jitter;
 
     const shaper = ctx.createWaveShaper();
-    shaper.curve = this.createSoftClipCurve(2.2);
+    shaper.curve = this.createSoftClipCurve(2.6);
 
-    const lowGain = ctx.createGain();
-    lowGain.gain.setValueAtTime(0.48, now);
+    const railPunch = ctx.createBiquadFilter();
+    railPunch.type = 'peaking';
+    railPunch.frequency.value = 180;
+    railPunch.Q.value = 0.95;
+    railPunch.gain.value = 4.2;
 
-    srcLow.connect(shaper);
-    shaper.connect(lowGain);
-    this.routeToMix(lowGain, 0.34, pan);
-    srcLow.start(now);
+    const railGain = ctx.createGain();
+    railGain.gain.setValueAtTime(0.6, now);
 
-    // Layer 2: Upper-fifth golden overcharge harmonic bolt on opposite wing
-    const srcHigh = ctx.createBufferSource();
-    srcHigh.buffer = bufB;
-    srcHigh.playbackRate.value = 1.32 * jitter;
+    srcRail.connect(shaper);
+    shaper.connect(railPunch);
+    railPunch.connect(railGain);
+    this.routeToMix(railGain, 0.34, pan * 0.35);
+    srcRail.start(now);
 
-    const highGain = ctx.createGain();
-    highGain.gain.setValueAtTime(0.32, now);
+    // Physical rail-cannon recoil chest-boom underneath the discharge (saturated PCM slice)
+    if (this.explosionBufs.length > 0) {
+      const boom = ctx.createBufferSource();
+      boom.buffer = this.explosionBufs[0];
+      boom.playbackRate.value = 1.14 * jitter;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(420, now);
+      lp.frequency.exponentialRampToValueAtTime(115, now + 0.14);
+      const bGain = ctx.createGain();
+      bGain.gain.setValueAtTime(0.001, now);
+      bGain.gain.linearRampToValueAtTime(0.42, now + 0.005);
+      bGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.16);
+      boom.connect(lp);
+      lp.connect(bGain);
+      this.routeToMix(bGain, 0.18, 0);
+      boom.start(now, 0.002);
+      boom.stop(now + 0.18);
+    }
 
-    srcHigh.connect(highGain);
-    this.routeToMix(highGain, 0.38, -pan);
-    srcHigh.start(now + 0.004);
+    // Layer 2: Wide stereo dual-wing superheated plasma tear (staggered twin wingtip cannons)
+    const wingLeft = ctx.createBufferSource();
+    wingLeft.buffer = bufB;
+    wingLeft.playbackRate.value = 1.01 * jitter;
+    const wingLeftGain = ctx.createGain();
+    wingLeftGain.gain.setValueAtTime(0.42, now + 0.003);
+    wingLeft.connect(wingLeftGain);
+    this.routeToMix(wingLeftGain, 0.34, -pan);
+    wingLeft.start(now + 0.003);
 
-    // Layer 3: Sizzling high-voltage electric plasma arc tail
+    const wingRight = ctx.createBufferSource();
+    wingRight.buffer = bufC;
+    wingRight.playbackRate.value = 1.17 * jitter;
+    const wingRightGain = ctx.createGain();
+    wingRightGain.gain.setValueAtTime(0.36, now + 0.007);
+    wingRight.connect(wingRightGain);
+    this.routeToMix(wingRightGain, 0.38, pan);
+    wingRight.start(now + 0.007);
+
+    // Layer 3: Blinding high-voltage electric arc crackle & plasma discharge snap
     if (this.whiteNoiseBuffer) {
       const arc = ctx.createBufferSource();
       arc.buffer = this.whiteNoiseBuffer;
       const bp = ctx.createBiquadFilter();
       bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(4600 * jitter, now);
-      bp.frequency.exponentialRampToValueAtTime(1850, now + 0.16);
-      bp.Q.value = 1.4;
+      bp.frequency.setValueAtTime(6000 * jitter, now);
+      bp.frequency.exponentialRampToValueAtTime(1800, now + 0.18);
+      bp.Q.value = 1.5;
       const arcGain = ctx.createGain();
       arcGain.gain.setValueAtTime(0.001, now);
-      arcGain.gain.linearRampToValueAtTime(0.24, now + 0.005);
-      arcGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.17);
+      arcGain.gain.linearRampToValueAtTime(0.32, now + 0.004);
+      arcGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.19);
       arc.connect(bp);
       bp.connect(arcGain);
-      this.routeToMix(arcGain, 0.34, 0);
+      this.routeToMix(arcGain, 0.38, 0);
       arc.start(now, Math.random() * 0.4);
-      arc.stop(now + 0.19);
-    }
+      arc.stop(now + 0.21);
 
-    // Layer 4: Radiant golden crystal shimmer accent
-    const shimmer = ctx.createOscillator();
-    const sGain = ctx.createGain();
-    shimmer.type = 'sine';
-    shimmer.frequency.setValueAtTime(2349.32 * jitter, now);
-    shimmer.frequency.exponentialRampToValueAtTime(1174.66 * jitter, now + 0.14);
-    sGain.gain.setValueAtTime(0.095, now);
-    sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.16);
-    shimmer.connect(sGain);
-    this.routeToMix(sGain, 0.4, 0);
-    shimmer.start(now);
-    shimmer.stop(now + 0.17);
+      const snap = ctx.createBufferSource();
+      snap.buffer = this.whiteNoiseBuffer;
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.setValueAtTime(3800, now);
+      const snapGain = ctx.createGain();
+      snapGain.gain.setValueAtTime(0.001, now);
+      snapGain.gain.linearRampToValueAtTime(0.24, now + 0.002);
+      snapGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.1);
+      snap.connect(hp);
+      hp.connect(snapGain);
+      this.routeToMix(snapGain, 0.34, -pan * 0.6);
+      snap.start(now, Math.random() * 0.4);
+      snap.stop(now + 0.12);
+    }
   }
 
   /**
-   * Menacing TIE-Fighter Twin-Formant Howling Plasma Bolt (Pre-baked PCM).
+   * Menacing Metallic Turbulent Enemy Plasma Bolt (Pre-baked PCM).
    */
   public playEnemyLaser(): void {
     const ready = this.ensureReady();
@@ -443,7 +495,7 @@ export class SoundEngine {
     src.playbackRate.value = rate;
 
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.32, now);
+    gain.gain.setValueAtTime(0.36, now);
 
     src.connect(gain);
     this.routeToMix(gain, 0.26, pan);
@@ -959,6 +1011,168 @@ export class SoundEngine {
         tone.stop(start + 0.105);
         harm.stop(start + 0.105);
       }
+    }
+  }
+
+  /**
+   * Crisp, taut crystalline enemy energy-barrier impact ping + plasma sizzle.
+   * Pitch rises smoothly (1100Hz -> 2150Hz) as shieldRatio drops (1.0 -> 0.0) so you hear the shield straining!
+   */
+  public playEnemyShieldHit(shieldRatio: number): void {
+    const ready = this.ensureReady();
+    if (!ready) return;
+    const { ctx, now } = ready;
+
+    if (now - this.lastEnemyShieldHitAt < 0.045) return;
+    this.lastEnemyShieldHitAt = now;
+
+    const clamped = Math.max(0, Math.min(1, shieldRatio));
+    const strain = 1 - clamped; // 0 at full shield -> 1 right before crack
+    const baseFreq = 1100 + strain * 1050; // 1100Hz -> 2150Hz
+
+    // 1. Taut Crystalline Energy-Barrier Impact Ping (FM glass-barrier shimmer)
+    const partials: Array<[number, number, number, number]> = [
+      [baseFreq, 0.145 + strain * 0.035, 0.095, -0.18],
+      [baseFreq * 1.498, 0.095 + strain * 0.03, 0.08, 0.18],
+      [baseFreq * 2.0, 0.065 + strain * 0.025, 0.065, 0],
+    ];
+    if (strain > 0.65) {
+      // Extra taut high-tension stress glint right before the shield cracks!
+      partials.push([baseFreq * 2.5, 0.055 * ((strain - 0.65) / 0.35), 0.075, 0]);
+    }
+
+    for (const [freq, peak, dur, pan] of partials) {
+      const car = ctx.createOscillator();
+      const mod = ctx.createOscillator();
+      const modG = ctx.createGain();
+      const g = ctx.createGain();
+
+      car.type = 'sine';
+      car.frequency.setValueAtTime(freq * 1.045, now);
+      car.frequency.exponentialRampToValueAtTime(freq, now + 0.018);
+
+      mod.type = 'sine';
+      mod.frequency.value = freq * 2.414;
+      modG.gain.setValueAtTime(Math.min(2200, freq * (0.42 + strain * 0.25)), now);
+      modG.gain.exponentialRampToValueAtTime(4.0, now + 0.028);
+
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(peak, now + 0.0025);
+      g.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+
+      mod.connect(modG);
+      modG.connect(car.frequency);
+      car.connect(g);
+      this.routeToMix(g, 0.3, pan);
+
+      car.start(now);
+      mod.start(now);
+      car.stop(now + dur + 0.015);
+      mod.stop(now + dur + 0.015);
+    }
+
+    // 2. Brief Plasma Barrier Deflection Sizzle
+    if (this.whiteNoiseBuffer) {
+      const sizzle = ctx.createBufferSource();
+      sizzle.buffer = this.whiteNoiseBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(3600 + strain * 2400, now);
+      bp.frequency.exponentialRampToValueAtTime(1700 + strain * 900, now + 0.06);
+      bp.Q.value = 2.0;
+
+      const sGain = ctx.createGain();
+      sGain.gain.setValueAtTime(0.001, now);
+      sGain.gain.linearRampToValueAtTime(0.15 + strain * 0.06, now + 0.0025);
+      sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.068);
+
+      sizzle.connect(bp);
+      bp.connect(sGain);
+      this.routeToMix(sGain, 0.24, 0);
+      sizzle.start(now, Math.random() * 0.4);
+      sizzle.stop(now + 0.08);
+    }
+  }
+
+  /**
+   * MASSIVE DOPAMINE ENEMY SHIELD SHATTER:
+   * 28ms engine micro-duck + pre-baked 0.95s Physical Glass-Plasma Shatter PCM Burst
+   * + triumphant crisp glass-cockpit "SHIELD CRACKED" E5 + B5 + E6 harmonic flare into reverb!
+   */
+  public playEnemyShieldBreak(): void {
+    const ready = this.ensureReady();
+    if (!ready) return;
+    const { ctx, now } = ready;
+
+    if (now - this.lastEnemyShieldBreakAt < 0.05) return;
+    this.lastEnemyShieldBreakAt = now;
+
+    // Brief 28ms engine micro-duck so the shield shatter cuts unmistakably through combat
+    this.duckEngine(0.22, 0.035, 0.28);
+
+    // 1. Pre-baked Physical Glass-Plasma Shatter PCM Burst (0.95s stereo):
+    // Capacitor pop + 130-340Hz chest-thump + 2.2-8.8kHz crystal splinter cascade + dying generator whine
+    if (this.shieldShatterBuf) {
+      const shatter = ctx.createBufferSource();
+      shatter.buffer = this.shieldShatterBuf;
+      shatter.playbackRate.value = 0.97 + Math.random() * 0.06;
+
+      // Subtle low-mid peaking punch so the chest-thump slams cleanly on iPhone speakers
+      const punch = ctx.createBiquadFilter();
+      punch.type = 'peaking';
+      punch.frequency.value = 215;
+      punch.Q.value = 1.0;
+      punch.gain.value = 3.5;
+
+      const sGain = ctx.createGain();
+      sGain.gain.setValueAtTime(0.8, now);
+
+      shatter.connect(punch);
+      punch.connect(sGain);
+      this.routeToMix(sGain, 0.42, 0);
+      shatter.start(now);
+    }
+
+    // 2. Triumphant Crisp Glass-Cockpit "SHIELD CRACKED" Harmonic Flare (E5 + B5 + E6 shimmer into reverb!)
+    const flareStart = now + 0.012;
+    const flareNotes: Array<[number, number, number, number, number]> = [
+      [0.0, 659.25, 0.2, 0.52, -0.36], // E5
+      [0.012, 987.77, 0.19, 0.48, 0.36], // B5
+      [0.022, 1318.51, 0.21, 0.54, 0.0], // E6
+      [0.03, 1975.53, 0.11, 0.42, -0.22], // B6 crystalline shimmer
+      [0.036, 2637.02, 0.085, 0.38, 0.22], // E7 diamond air sparkle
+    ];
+
+    for (const [offset, freq, peak, dur, pan] of flareNotes) {
+      const start = flareStart + offset;
+      const car = ctx.createOscillator();
+      const mod = ctx.createOscillator();
+      const modG = ctx.createGain();
+      const g = ctx.createGain();
+
+      car.type = 'sine';
+      car.frequency.setValueAtTime(freq * 1.015, start);
+      car.frequency.exponentialRampToValueAtTime(freq, start + 0.022);
+
+      // Brief crystalline glass-cockpit FM glint on attack
+      mod.type = 'sine';
+      mod.frequency.value = freq * 2.0;
+      modG.gain.setValueAtTime(Math.min(1400, freq * 0.38), start);
+      modG.gain.exponentialRampToValueAtTime(1.5, start + 0.038);
+
+      g.gain.setValueAtTime(0.001, start);
+      g.gain.linearRampToValueAtTime(peak, start + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.0008, start + dur);
+
+      mod.connect(modG);
+      modG.connect(car.frequency);
+      car.connect(g);
+      this.routeToMix(g, 0.54, pan);
+
+      car.start(start);
+      mod.start(start);
+      car.stop(start + dur + 0.03);
+      mod.stop(start + dur + 0.03);
     }
   }
 
@@ -3012,10 +3226,13 @@ export class SoundEngine {
   }
 
   /**
-   * 3. PHYSICAL SPRING-TANK / BEN BURTT GUY-WIRE STAR WARS BLASTER PCM (0.26s stereo)
-   * Real tensioned steel radio-tower guy wire physics: dispersive wave propagation with
-   * stiff-string inharmonic overtones f_n = n * f_0 * sqrt(1 + B * n^2) sweeping 3800Hz -> 180Hz,
-   * layered with hard-clipped plasma discharge transient + weighty 160–320Hz cannon recoil kick!
+   * 3. HEAVY BALLISTIC STARFIGHTER PLASMA CANNON PCM (0.24s stereo, 3 variations)
+   * ZERO cartoon high-pitched sine-sweep "pew"! Pure physical weapon lethality:
+   * - Layer A (0–12ms): Violent ballistic plasma-accelerator CRACK (asymmetric hard-clipped hpNoise * 7.5 + 2.0–6.2kHz electric snap)
+   * - Layer B (0–52ms): Heavy hull-kicking cannon chamber THUMP (110–275Hz saturated odd/even harmonic kinetic punch)
+   * - Layer C (3–115ms): Snarling, tearing superheated plasma whip (heavily overdriven resonant SVF bandpass turbulence 2100Hz -> 440Hz, Q=2.6)
+   *   blended with a SHORT (32ms max!) gritty metallic comb-resonated plasma bite (520Hz -> 195Hz)
+   * - Layer D (40–210ms): Crisp airy stereo-decorrelated ion-discharge sizzle tail
    */
   private bakeStarWarsLaserBuffer(
     ctx: AudioContext,
@@ -3027,117 +3244,281 @@ export class SoundEngine {
     const frameCount = Math.floor(sr * durationSec);
     const buffer = ctx.createBuffer(2, frameCount, sr);
     const invSr = 1 / sr;
+    const maxSvfFc = sr * 0.145;
     const twoPi = Math.PI * 2;
     const inv2p31 = 4.656612873077393e-10;
-    const nyqLimit = sr * 0.42;
-    const stiffnessB = 0.036;
 
-    // Precompute stiff-string inharmonic dispersion multipliers & multiplicative decays
-    const mMult = [1, 2, 3, 4, 5].map((n) => n * Math.sqrt(1 + stiffnessB * n * n));
-    const dM0 = Math.exp(-invSr / 0.068);
-    const dM1 = Math.exp(-invSr / 0.048);
-    const dM2 = Math.exp(-invSr / 0.032);
-    const dM3 = Math.exp(-invSr / 0.021);
-    const dM4 = Math.exp(-invSr / 0.014);
-    const dF0 = Math.exp(-invSr / 0.024);
-    const dSpark = Math.exp(-invSr / 0.01);
-    const dRecoilF = Math.exp(-invSr / 0.018);
-    const dRecoilEnv = Math.exp(-invSr / 0.032);
+    // Layer timing windows
+    const crackSamples = Math.floor(sr * 0.014);
+    const nWavePosSamples = Math.max(1, Math.floor(sr * 0.0018));
+    const crackAttSamples = Math.max(1, Math.floor(sr * 0.0003));
 
-    const fadeInSamples = Math.max(1, Math.floor(sr * 0.001));
-    const recoilAttSamples = Math.max(1, Math.floor(sr * 0.002));
-    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.022));
+    const thumpSamples = Math.floor(sr * 0.068);
+    const thumpAttSamples = Math.max(1, Math.floor(sr * 0.0015));
+
+    const whipStartSample = Math.floor(sr * 0.003);
+    const whipAttSamples = Math.max(1, Math.floor(sr * 0.003));
+    const whipEndSample = Math.min(frameCount, Math.floor(sr * 0.145));
+
+    // Strictly 32ms max metallic comb-resonated plasma bite (3ms -> 35ms)
+    const biteLenSamples = Math.max(1, Math.floor(sr * 0.032));
+    const biteEndSample = Math.min(frameCount, whipStartSample + biteLenSamples);
+    const biteFadeSamples = Math.max(1, Math.floor(sr * 0.004));
+    const biteFadeStart = biteEndSample - biteFadeSamples;
+    const invBiteFade = 1 / biteFadeSamples;
+    const combBufLen = Math.ceil(sr / 140) + 8;
+
+    const sizzleStartSample = Math.floor(sr * 0.026);
+    const sizzleRampSamples = Math.max(1, Math.floor(sr * 0.016));
+    const sizzleEndSample = Math.min(frameCount, Math.floor(sr * 0.228));
+
+    const fadeInSamples = Math.max(1, Math.floor(sr * 0.0005));
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.018));
     const fadeOutStart = frameCount - fadeOutSamples;
     const invFadeOut = 1 / fadeOutSamples;
+
+    // Multiplicative envelope & sweep decays (zero Math.exp inside inner loop)
+    const dRare = Math.exp(-invSr / 0.0024);
+    const dCrack = Math.exp(-invSr / 0.0044);
+    const dSnap = Math.exp(-invSr / 0.0048);
+    const dSnapFc16 = Math.exp((-16 * invSr) / 0.0052);
+
+    const dThumpEnv = Math.exp(-invSr / 0.021);
+    const dThumpTone = Math.exp(-invSr / 0.015);
+    const dThumpFc16 = Math.exp((-16 * invSr) / 0.018);
+
+    const dWhipEnv = Math.exp(-invSr / 0.042);
+    const dWhipFc16 = Math.exp((-16 * invSr) / 0.034);
+    const whipDamp = 1 / 2.6; // Q = 2.6 resonant plasma whip
+
+    const dBiteF = Math.exp(-invSr / 0.013);
+    const dBiteEnv = Math.exp(-invSr / 0.011);
+
+    const dSizzleEnv = Math.exp(-invSr / 0.062);
 
     for (let ch = 0; ch < 2; ch++) {
       const data = buffer.getChannelData(ch);
       let s = ((seed ^ (ch === 0 ? 0x11223344 : 0x55667788)) | 0) || 1;
 
-      let p0 = ch * 0.14;
-      let p1 = ch * 0.31;
-      let p2 = ch * 0.52;
-      let p3 = ch * 0.74;
-      let p4 = ch * 0.91;
-      let recoilPhase = ch * 0.08;
-      let sparkLp = 0;
+      const combBuf = new Float32Array(combBufLen);
+      let combWrite = 0;
 
-      let e0 = 0.62;
-      let e1 = 0.36;
-      let e2 = 0.22;
-      let e3 = 0.13;
-      let e4 = 0.08;
-      let f0Exp = 1;
-      let sparkEnv = 0.62;
-      let recFExp = 1;
-      let recEnv = 0.66;
+      // Noise & filter states
+      let brown = 0;
+      let pink0 = 0;
+      let pink1 = 0;
+      let hpLp = 0;
+      let ionLp1 = 0;
+      let ionLp2 = 0;
+      let crackleLp = 0;
+      let microArc = 0;
+      let sizzleArc = 0;
+
+      // SVF states: Layer A electric snap, Layer B chamber thump, Layer C plasma whip
+      let snapLow = 0;
+      let snapBand = 0;
+      let thumpLow = 0;
+      let thumpBand = 0;
+      let whipLow = 0;
+      let whipBand = 0;
+
+      // Envelopes & sweep states
+      let rareEnv = 1;
+      let crackEnv = 1;
+      let snapEnv = 1;
+      let snapFcExp = 1;
+      let fSnap = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 6200 * pitchScale) * invSr);
+
+      let thumpEnv = 1;
+      let thumpToneEnv = 1;
+      let thumpFcExp = 1;
+      let chamberPhase = ch * 0.22;
+      let fThump = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 275 * pitchScale) * invSr);
+
+      let whipEnv = 1;
+      let whipFcExp = 1;
+      let fWhip = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 2100 * pitchScale) * invSr);
+
+      let biteFExp = 1;
+      let biteEnv = 1;
+      let sizzleEnv = 1;
 
       for (let i = 0; i < frameCount; i++) {
+        // Inline xorshift32 PRNG
         s ^= s << 13;
         s ^= s >>> 17;
         s ^= s << 5;
         const white = (s | 0) * inv2p31;
 
-        const f0 = (175 + 3650 * f0Exp) * pitchScale;
-        const stepBase = twoPi * f0 * invSr;
-        let wire = 0;
+        brown = 0.985 * brown + white * 0.14;
+        pink0 = 0.99 * pink0 + white * 0.065;
+        pink1 = 0.94 * pink1 + white * 0.11;
+        const turb = pink0 + pink1 + white * 0.34;
 
-        if (e0 > 1e-6 && f0 * mMult[0] < nyqLimit) {
-          p0 += stepBase * mMult[0];
-          wire += fastSin(p0) * e0;
-        }
-        if (e1 > 1e-6 && f0 * mMult[1] < nyqLimit) {
-          p1 += stepBase * mMult[1];
-          wire += fastSin(p1) * e1;
-        }
-        if (e2 > 1e-6 && f0 * mMult[2] < nyqLimit) {
-          p2 += stepBase * mMult[2];
-          wire += fastSin(p2) * e2;
-        }
-        if (e3 > 1e-6 && f0 * mMult[3] < nyqLimit) {
-          p3 += stepBase * mMult[3];
-          wire += fastSin(p3) * e3;
-        }
-        if (e4 > 1e-6 && f0 * mMult[4] < nyqLimit) {
-          p4 += stepBase * mMult[4];
-          wire += fastSin(p4) * e4;
+        hpLp += 0.22 * (white - hpLp);
+        const hpNoise = white - hpLp;
+
+        // ── LAYER A (0–12ms): Violent Ballistic Plasma-Accelerator CRACK ──
+        let crack = 0;
+        if (i < crackSamples) {
+          if ((i & 15) === 0) {
+            const snapFc = Math.min(maxSvfFc, (2000 + 4200 * snapFcExp) * pitchScale);
+            fSnap = 2 * Math.sin(Math.PI * snapFc * invSr);
+            snapFcExp *= dSnapFc16;
+          }
+          let nWave: number;
+          if (i < nWavePosSamples) {
+            nWave = 1.0 - (i / nWavePosSamples) * 1.45;
+          } else {
+            nWave = -0.45 * rareEnv;
+            rareEnv *= dRare;
+          }
+
+          const rawCrack = hpNoise + 0.22 * hpNoise * hpNoise;
+          const crackCore = fastTanh(rawCrack * 7.5) * crackEnv;
+
+          const snapIn = fastTanh(white * 4.5);
+          const snapHigh = snapIn - snapLow - 0.72 * snapBand;
+          snapBand += fSnap * snapHigh;
+          snapLow += fSnap * snapBand;
+
+          const attA = i < crackAttSamples ? i / crackAttSamples : 1;
+          crack = (crackCore * 0.76 + snapBand * snapEnv * 0.72 + nWave * crackEnv * 0.45) * attA;
+
+          crackEnv *= dCrack;
+          snapEnv *= dSnap;
         }
 
-        const wireBite = fastTanh((wire + 0.14 * wire * wire) * 3.1);
+        // ── LAYER B (0–52ms): Heavy Hull-Kicking Cannon Chamber THUMP (110–275Hz) ──
+        let thump = 0;
+        if (i < thumpSamples) {
+          const chamberFreq = (110 + 165 * thumpFcExp) * pitchScale;
+          if ((i & 15) === 0) {
+            fThump = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, chamberFreq) * invSr);
+            thumpFcExp *= dThumpFc16;
+          }
+          chamberPhase += twoPi * chamberFreq * invSr;
 
-        // 0–16ms Hard-Clipped Electric Plasma Muzzle Crack
-        sparkLp += 0.26 * (white - sparkLp);
-        const spark = sparkEnv > 1e-6 ? fastTanh((white - sparkLp) * 5.5) * sparkEnv : 0;
+          const attB = i < thumpAttSamples ? i / thumpAttSamples : 1;
+          // Odd + even harmonic saturation so the cannon punch hits hard on iPhone speakers!
+          const chamberRaw = brown * 4.6 + fastSin(chamberPhase) * thumpToneEnv * 0.62;
+          const chamberSat = fastTanh((chamberRaw + 0.28 * chamberRaw * chamberRaw) * 3.8);
 
-        // 0–85ms Weighty Saturated 160–320Hz Cannon Recoil Kick (punchy on iPhone speakers!)
-        const recoilFreq = (145 + 175 * recFExp) * pitchScale;
-        recoilPhase += twoPi * recoilFreq * invSr;
-        const rAtt = i < recoilAttSamples ? i / recoilAttSamples : 1;
-        const recoil = recEnv > 1e-6 ? fastTanh(fastSin(recoilPhase) * 2.4) * recEnv * rAtt : 0;
+          const thHigh = chamberSat - thumpLow - 0.78 * thumpBand;
+          thumpBand += fThump * thHigh;
+          thumpLow += fThump * thumpBand;
+
+          thump = (thumpLow * 0.56 + thumpBand * 0.96) * thumpEnv * attB;
+          thumpEnv *= dThumpEnv;
+          thumpToneEnv *= dThumpTone;
+        }
+
+        // ── LAYER C (3–115ms): Snarling Superheated Plasma Whip + 32ms Comb-Resonated Bite ──
+        let plasmaWhip = 0;
+        let combBite = 0;
+        if (i >= whipStartSample && i < whipEndSample) {
+          const wi = i - whipStartSample;
+          if ((wi & 15) === 0) {
+            const whipFc = Math.min(maxSvfFc, (440 + 1660 * whipFcExp) * pitchScale);
+            fWhip = 2 * Math.sin(Math.PI * whipFc * invSr);
+            whipFcExp = whipFcExp > 1e-9 ? whipFcExp * dWhipFc16 : 0;
+          }
+
+          // Micro-shocklets inside the plasma stream for violent tearing texture
+          if ((white + 1) * 0.5 < 0.012) {
+            microArc += (white > 0 ? 1 : -1) * 0.85;
+          }
+          microArc *= 0.82;
+          if (microArc < 1e-9 && microArc > -1e-9) microArc = 0;
+
+          const attC = wi < whipAttSamples ? wi / whipAttSamples : 1;
+          const turbIn = fastTanh((turb * 1.95 + microArc * 0.9 + 0.18 * turb * turb) * 4.4);
+          const wHigh = turbIn - whipLow - whipDamp * whipBand;
+          whipBand += fWhip * wHigh;
+          whipLow += fWhip * whipBand;
+
+          plasmaWhip = fastTanh(whipBand * 2.5) * whipEnv * attC;
+          whipEnv = whipEnv > 1e-9 ? whipEnv * dWhipEnv : 0;
+
+          // SHORT (32ms max!) gritty metallic comb-resonated plasma bite (520Hz -> 195Hz)
+          if (i < biteEndSample) {
+            const biteFreq = (195 + 325 * biteFExp) * pitchScale;
+            let delay = sr / biteFreq;
+            if (delay < 2) delay = 2;
+            if (delay > combBufLen - 2) delay = combBufLen - 2;
+
+            let readPos = combWrite - delay;
+            if (readPos < 0) readPos += combBufLen;
+            const idx0 = readPos | 0;
+            const frac = readPos - idx0;
+            const idx1 = idx0 + 1 >= combBufLen ? 0 : idx0 + 1;
+            const delayed = combBuf[idx0] + (combBuf[idx1] - combBuf[idx0]) * frac;
+
+            const excite = fastTanh((hpNoise * 1.45 + microArc * 0.85) * 4.0);
+            const combOut = fastTanh(excite * 0.55 + delayed * 0.68);
+            combBuf[combWrite] = combOut;
+            combWrite++;
+            if (combWrite >= combBufLen) combWrite = 0;
+
+            const biteFade = i > biteFadeStart ? (biteEndSample - i) * invBiteFade : 1;
+            combBite = combOut * biteEnv * attC * biteFade;
+
+            biteFExp *= dBiteF;
+            biteEnv *= dBiteEnv;
+          }
+        }
+
+        // ── LAYER D (40–210ms): Crisp Airy Stereo-Decorrelated Ion-Discharge Sizzle Tail ──
+        let sizzle = 0;
+        if (i >= sizzleStartSample && i < sizzleEndSample) {
+          const si = i - sizzleStartSample;
+          const sAtt = si < sizzleRampSamples ? si / sizzleRampSamples : 1;
+
+          // Independent L/R stochastic high-voltage ionization micro-crackle
+          const uSp = (white + 1) * 0.5;
+          if (uSp < 0.0085 * sizzleEnv) {
+            s ^= s << 13;
+            s ^= s >>> 17;
+            s ^= s << 5;
+            const r2 = (s | 0) * inv2p31;
+            sizzleArc += (r2 > 0 ? 1 : -1) * (0.5 + (r2 < 0 ? -r2 : r2) * 0.85);
+          }
+          sizzleArc *= 0.82;
+          if (sizzleArc < 1e-9 && sizzleArc > -1e-9) sizzleArc = 0;
+          crackleLp += 0.36 * (sizzleArc - crackleLp);
+          const hvCrackle = sizzleArc - crackleLp * 0.65;
+
+          // Crisp airy ionization hiss (~2.8kHz–7.5kHz)
+          ionLp1 += 0.32 * (white - ionLp1);
+          const hiAir = white - ionLp1;
+          ionLp2 += 0.72 * (hiAir - ionLp2);
+          sizzle = (hvCrackle * 0.78 + ionLp2 * 0.52) * sizzleEnv * sAtt;
+
+          sizzleEnv = sizzleEnv > 1e-9 ? sizzleEnv * dSizzleEnv : 0;
+        }
 
         const fadeIn = i < fadeInSamples ? i / fadeInSamples : 1;
         const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
 
-        data[i] = fastTanh((wireBite * 0.84 + spark + recoil) * 1.28) * fadeIn * fadeOut;
+        const sum =
+          crack * 0.92 +
+          thump * 0.96 +
+          plasmaWhip * 0.88 +
+          combBite * 0.54 +
+          sizzle * 0.64;
 
-        f0Exp = f0Exp > 1e-9 ? f0Exp * dF0 : 0;
-        e0 = e0 > 1e-9 ? e0 * dM0 : 0;
-        e1 = e1 > 1e-9 ? e1 * dM1 : 0;
-        e2 = e2 > 1e-9 ? e2 * dM2 : 0;
-        e3 = e3 > 1e-9 ? e3 * dM3 : 0;
-        e4 = e4 > 1e-9 ? e4 * dM4 : 0;
-        sparkEnv = sparkEnv > 1e-9 ? sparkEnv * dSpark : 0;
-        recFExp = recFExp > 1e-9 ? recFExp * dRecoilF : 0;
-        recEnv = recEnv > 1e-9 ? recEnv * dRecoilEnv : 0;
+        data[i] = fastTanh(sum * 1.32) * fadeIn * fadeOut;
       }
     }
 
-    this.finalizeStereoBuffer(buffer, 0.94, false);
+    this.finalizeStereoBuffer(buffer, 0.95, false);
     return buffer;
   }
 
   /**
-   * 4. MENACING TIE-FIGHTER / SITH INTERCEPTOR TWIN-FORMANT PLASMA BOLT PCM (0.28s stereo)
+   * 4. MENACING METALLIC TURBULENT ENEMY PLASMA BOLT PCM (0.26s stereo)
+   * Aggressive plasma muzzle crack + turbulent twin-formant snarling alien-interceptor plasma
+   * + stereo metallic comb bite + sizzling ionization wake (far less synthetic, menacing & crisp!).
    */
   private bakeEnemyLaserBuffer(
     ctx: AudioContext,
@@ -3153,51 +3534,60 @@ export class SoundEngine {
     const twoPi = Math.PI * 2;
     const inv2p31 = 4.656612873077393e-10;
 
-    const dBase = Math.exp(-invSr / 0.055);
-    const dMod = Math.exp(-invSr / 0.06);
-    const dFm = Math.exp(-invSr / 0.075);
-    const dZip = Math.exp(-invSr / 0.014);
-    const dEnv = Math.exp(-invSr / 0.088);
-    const dFcA32 = Math.exp((-32 * invSr) / 0.068);
-    const dFcB32 = Math.exp((-32 * invSr) / 0.075);
-
-    const attSamples = Math.max(1, Math.floor(sr * 0.004));
-    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.025));
+    const crackSamples = Math.floor(sr * 0.012);
+    const attSamples = Math.max(1, Math.floor(sr * 0.002));
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.022));
     const fadeOutStart = frameCount - fadeOutSamples;
     const invFadeOut = 1 / fadeOutSamples;
+
+    const dCrack = Math.exp(-invSr / 0.0042);
+    const dSnarlF = Math.exp(-invSr / 0.042);
+    const dModF = Math.exp(-invSr / 0.048);
+    const dEnv = Math.exp(-invSr / 0.072);
+    const dWake = Math.exp(-invSr / 0.085);
+    const dFcA16 = Math.exp((-16 * invSr) / 0.055);
+    const dFcB16 = Math.exp((-16 * invSr) / 0.062);
 
     for (let ch = 0; ch < 2; ch++) {
       const data = buffer.getChannelData(ch);
       let s = ((seed ^ (ch === 0 ? 0x336699cc : 0xcc996633)) | 0) || 1;
 
-      let p1 = ch * 0.2;
-      let p2 = ch * 0.55;
-      let pm = ch * 0.1;
+      // Stereo-offset metallic barrel comb resonator (~2.05ms L / ~2.55ms R)
+      const combDelay = Math.max(12, Math.floor(sr * (ch === 0 ? 0.00205 : 0.00255)));
+      const combBuf = new Float32Array(combDelay);
+      let combIdx = 0;
 
+      let pink0 = 0;
+      let pink1 = 0;
+      let hpLp = 0;
       let fALow = 0;
       let fABand = 0;
       let fBLow = 0;
       let fBBand = 0;
-      let zipLp = 0;
+      let wakeArc = 0;
+      let wakeLp = 0;
 
-      let baseExp = 1;
-      let modExp = 1;
-      let fmExp = 420;
-      let zipEnv = 0.42;
+      let pCar = ch * 0.35;
+      let pMod = ch * 0.17;
+
+      let crackEnv = 1;
+      let snarlFExp = 1;
+      let modFExp = 1;
       let env = 1;
+      let wakeEnv = 0.52;
       let fcAExp = 1;
       let fcBExp = 1;
-      let fA = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 2100 * pitchScale) * invSr);
-      let fB = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 920 * pitchScale) * invSr);
+      let fA = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 1950 * pitchScale) * invSr);
+      let fB = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 840 * pitchScale) * invSr);
 
       for (let i = 0; i < frameCount; i++) {
-        if ((i & 31) === 0) {
-          const fcA = Math.min(maxSvfFc, (420 + 1680 * fcAExp) * pitchScale);
+        if ((i & 15) === 0) {
+          const fcA = Math.min(maxSvfFc, (480 + 1470 * fcAExp) * pitchScale);
           fA = 2 * Math.sin(Math.PI * fcA * invSr);
-          const fcB = Math.min(maxSvfFc, (210 + 710 * fcBExp) * pitchScale);
+          const fcB = Math.min(maxSvfFc, (230 + 610 * fcBExp) * pitchScale);
           fB = 2 * Math.sin(Math.PI * fcB * invSr);
-          fcAExp = fcAExp > 1e-9 ? fcAExp * dFcA32 : 0;
-          fcBExp = fcBExp > 1e-9 ? fcBExp * dFcB32 : 0;
+          fcAExp = fcAExp > 1e-9 ? fcAExp * dFcA16 : 0;
+          fcBExp = fcBExp > 1e-9 ? fcBExp * dFcB16 : 0;
         }
 
         s ^= s << 13;
@@ -3205,49 +3595,354 @@ export class SoundEngine {
         s ^= s << 5;
         const white = (s | 0) * inv2p31;
 
-        const base = (168 + 1480 * baseExp) * pitchScale;
-        const modFreq = (65 + 165 * modExp) * pitchScale;
-        pm += twoPi * modFreq * invSr;
-        const fm = fastSin(pm) * fmExp;
+        pink0 = 0.988 * pink0 + white * 0.07;
+        pink1 = 0.935 * pink1 + white * 0.12;
+        const turb = pink0 + pink1 + white * 0.36;
 
-        const f1 = base + fm;
-        const f2 = base * 1.072 - fm * 0.4;
-        p1 += twoPi * (f1 > 40 ? f1 : 40) * invSr;
-        p2 += twoPi * (f2 > 40 ? f2 : 40) * invSr;
+        hpLp += 0.24 * (white - hpLp);
+        const hpNoise = white - hpLp;
 
-        const raw =
-          fastSin(p1) * 0.55 +
-          fastSin(p1 * 2) * 0.3 +
-          fastSin(p1 * 3) * 0.18 +
-          fastSin(p2) * 0.45 +
-          fastSin(p2 * 2) * 0.22;
-        const buzz = fastTanh(raw * 2.6);
+        // 0–12ms: Sharp metallic plasma-bolt crack
+        let crack = 0;
+        if (i < crackSamples) {
+          crack = fastTanh((hpNoise + 0.2 * hpNoise * hpNoise) * 6.8) * crackEnv;
+          crackEnv *= dCrack;
+        }
 
-        const hA = buzz - fALow - 0.26 * fABand;
+        // Gritty metallic FM snarl heavily blended with turbulent plasma noise
+        const modFreq = (58 + 115 * modFExp) * pitchScale;
+        pMod += twoPi * modFreq * invSr;
+        const carFreq = (135 + 245 * snarlFExp) * pitchScale + fastSin(pMod) * (145 * snarlFExp);
+        pCar += twoPi * (carFreq > 45 ? carFreq : 45) * invSr;
+
+        const metalCore = fastTanh(
+          (fastSin(pCar) * 0.65 + fastSin(pCar * 2.41 + turb * 1.8) * 0.45) * 3.0,
+        );
+        const rawPlasma = fastTanh((turb * 1.85 + metalCore * 0.55 + 0.16 * turb * turb) * 3.6);
+
+        // Metallic stereo comb-resonated excitation
+        const combDelayed = combBuf[combIdx];
+        const combOut = fastTanh(rawPlasma * 0.72 + combDelayed * 0.56);
+        combBuf[combIdx] = combOut;
+        combIdx++;
+        if (combIdx >= combDelay) combIdx = 0;
+
+        // Twin menacing resonant SVF formants
+        const hA = combOut - fALow - 0.32 * fABand;
         fABand += fA * hA;
         fALow += fA * fABand;
 
-        const hB = buzz - fBLow - 0.29 * fBBand;
+        const hB = combOut - fBLow - 0.36 * fBBand;
         fBBand += fB * hB;
         fBLow += fB * fBBand;
 
-        zipLp += 0.24 * (white - zipLp);
-        const zip = zipEnv > 1e-6 ? (white - zipLp) * zipEnv : 0;
+        // Sizzling plasma wake micro-arcs
+        if ((white + 1) * 0.5 < 0.007 * wakeEnv) {
+          wakeArc += (white > 0 ? 1 : -1) * 0.75;
+        }
+        wakeArc *= 0.83;
+        if (wakeArc < 1e-9 && wakeArc > -1e-9) wakeArc = 0;
+        wakeLp += 0.34 * (wakeArc - wakeLp);
+        const wake = (wakeArc - wakeLp * 0.6 + hpNoise * 0.28) * wakeEnv;
 
         const att = i < attSamples ? i / attSamples : 1;
         const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
 
-        data[i] = fastTanh(((fABand * 0.62 + fBBand * 0.58) * env * att + zip) * 1.75) * fadeOut;
+        const body = fastTanh((fABand * 0.74 + fBBand * 0.62) * 1.9) * env * att;
+        data[i] = fastTanh((crack * 0.75 + body * 0.94 + wake * 0.45) * 1.4) * fadeOut;
 
-        baseExp = baseExp > 1e-9 ? baseExp * dBase : 0;
-        modExp = modExp > 1e-9 ? modExp * dMod : 0;
-        fmExp = fmExp > 1e-9 ? fmExp * dFm : 0;
-        zipEnv = zipEnv > 1e-9 ? zipEnv * dZip : 0;
+        snarlFExp = snarlFExp > 1e-9 ? snarlFExp * dSnarlF : 0;
+        modFExp = modFExp > 1e-9 ? modFExp * dModF : 0;
         env = env > 1e-9 ? env * dEnv : 0;
+        wakeEnv = wakeEnv > 1e-9 ? wakeEnv * dWake : 0;
       }
     }
 
-    this.finalizeStereoBuffer(buffer, 0.92, false);
+    this.finalizeStereoBuffer(buffer, 0.93, false);
+    return buffer;
+  }
+
+  /**
+   * 5. PHYSICAL GLASS-PLASMA ENEMY SHIELD SHATTER PCM BURST (0.95s stereo)
+   * Baked once in unlock() for an UNFORGETTABLE Halo/Apex-grade shield-break dopamine moment:
+   * - 0–20ms: Violent electromagnetic capacitor POP (asymmetric N-wave + hard-clipped HV arc crack)
+   * - 0–185ms: Punchy 130–340Hz saturated chest-thump (huge impact on iPhone speakers!)
+   * - 2–820ms: Blinding cascading high-voltage glass/crystal splinter crackle (2.2kHz–8.8kHz, 4 damped quadrature shard voices/ch!)
+   * - 18–840ms: Descending dying shield-generator power-down whine (1100Hz -> 180Hz with emitter sputter)
+   */
+  private bakeShieldShatterBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const maxSvfFc = sr * 0.14;
+    const maxShardFc = Math.min(8800, sr * 0.44);
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 4.656612873077393e-10;
+
+    // Timing windows
+    const popSamples = Math.floor(sr * 0.022);
+    const popPosSamples = Math.max(1, Math.floor(sr * 0.003));
+    const popAttSamples = Math.max(1, Math.floor(sr * 0.0003));
+
+    const thumpSamples = Math.floor(sr * 0.21);
+    const thumpAttSamples = Math.max(1, Math.floor(sr * 0.004));
+
+    const shardStart = Math.floor(sr * 0.002);
+    const shardDenseEnd = Math.floor(sr * 0.16);
+    const shardTriggerEnd = Math.floor(sr * 0.78);
+
+    const genStart = Math.floor(sr * 0.018);
+    const genAttSamples = Math.max(1, Math.floor(sr * 0.024));
+    const genEnd = Math.min(frameCount, Math.floor(sr * 0.86));
+
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.065));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    // Multiplicative decays
+    const dPopRare = Math.exp(-invSr / 0.0042);
+    const dPopEnv = Math.exp(-invSr / 0.0058);
+    const dThumpEnv = Math.exp(-invSr / 0.066);
+    const dThumpFc16 = Math.exp((-16 * invSr) / 0.048);
+    const dShardDens = Math.exp(-invSr / 0.24);
+    const dShardAmp = Math.exp(-invSr / 0.34);
+    const dArcEnv = Math.exp(-invSr / 0.22);
+    const dGenF = Math.exp(-invSr / 0.23);
+    const dGenEnv = Math.exp(-invSr / 0.28);
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      let s = ((seed ^ (ch === 0 ? 0x2a71e5c3 : 0xc5e17a29)) | 0) || 1;
+
+      let brown = 0;
+      let pink0 = 0;
+      let hpLp = 0;
+      let thumpLow = 0;
+      let thumpBand = 0;
+      let arcState = 0;
+      let arcLp = 0;
+
+      // 4 unconditionally-stable damped quadrature crystal-shard resonators (2.2kHz–8.8kHz)
+      let r0 = 0;
+      let im0 = 0;
+      let c0 = 1;
+      let s0 = 0;
+      let dec0 = 0.995;
+
+      let r1 = 0;
+      let im1 = 0;
+      let c1 = 1;
+      let s1 = 0;
+      let dec1 = 0.995;
+
+      let r2 = 0;
+      let im2 = 0;
+      let c2 = 1;
+      let s2 = 0;
+      let dec2 = 0.995;
+
+      let r3 = 0;
+      let im3 = 0;
+      let c3 = 1;
+      let s3 = 0;
+      let dec3 = 0.995;
+
+      let nextVoice = ch; // Stagger initial voice assignment L/R
+
+      // Dying emitter sputter quadrature LFO (~41Hz L / 45Hz R)
+      const wSput = twoPi * (ch === 0 ? 41 : 45) * invSr;
+      const cosSp = Math.cos(wSput);
+      const sinSp = Math.sin(wSput);
+      let spS = Math.sin(ch * 1.1);
+      let spC = Math.cos(ch * 1.1);
+
+      let popRareEnv = 1;
+      let popEnv = 1;
+      let thumpEnv = 1;
+      let thumpFcExp = 1;
+      let thumpPhase = ch * 0.25;
+      let fThump = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 340) * invSr);
+
+      let shardDensEnv = 1;
+      let shardAmpEnv = 1;
+      let arcEnv = 0.95;
+
+      let genFExp = 1;
+      let genEnv = 0.56;
+      let genPhase = ch * 0.4;
+
+      for (let i = 0; i < frameCount; i++) {
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+
+        brown = 0.987 * brown + white * 0.125;
+        pink0 = 0.975 * pink0 + white * 0.085;
+        hpLp += 0.28 * (white - hpLp);
+        const hpNoise = white - hpLp;
+
+        // ── 0–20ms: Violent Electromagnetic Capacitor POP ──
+        let capPop = 0;
+        if (i < popSamples) {
+          let nWave: number;
+          if (i < popPosSamples) {
+            nWave = 1.0 - (i / popPosSamples) * 1.5;
+          } else {
+            nWave = -0.5 * popRareEnv;
+            popRareEnv *= dPopRare;
+          }
+          const rawPop = nWave * 1.35 + hpNoise * 1.95;
+          const attP = i < popAttSamples ? i / popAttSamples : 1;
+          capPop = fastTanh((rawPop + 0.24 * rawPop * rawPop) * 7.8) * popEnv * attP;
+          popEnv *= dPopEnv;
+        }
+
+        // ── 0–185ms: Punchy 130–340Hz Saturated Chest-Thump ──
+        let chestThump = 0;
+        if (i < thumpSamples) {
+          const thumpFc = 130 + 210 * thumpFcExp;
+          if ((i & 15) === 0) {
+            fThump = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, thumpFc) * invSr);
+            thumpFcExp = thumpFcExp > 1e-9 ? thumpFcExp * dThumpFc16 : 0;
+          }
+          thumpPhase += twoPi * thumpFc * invSr;
+          const attT = i < thumpAttSamples ? i / thumpAttSamples : 1;
+          const bRaw = brown * 4.8 + fastSin(thumpPhase) * 0.65;
+          const bSat = fastTanh((bRaw + 0.26 * bRaw * bRaw) * 3.8);
+          const tHigh = bSat - thumpLow - 0.72 * thumpBand;
+          thumpBand += fThump * tHigh;
+          thumpLow += fThump * thumpBand;
+
+          chestThump = (thumpLow * 0.58 + thumpBand * 0.94) * thumpEnv * attT;
+          thumpEnv = thumpEnv > 1e-9 ? thumpEnv * dThumpEnv : 0;
+        }
+
+        // ── 2–820ms: Blinding Cascading High-Voltage Glass/Crystal Splinter Crackle (2.2kHz–8.8kHz) ──
+        if (i >= shardStart && i < shardTriggerEnd) {
+          const trigProb = i < shardDenseEnd ? 0.0052 : 0.0017 * shardDensEnv;
+          if (i >= shardDenseEnd && shardDensEnv > 1e-9) shardDensEnv *= dShardDens;
+
+          const uRand = (white + 1) * 0.5;
+          if (uRand < trigProb) {
+            s ^= s << 13;
+            s ^= s >>> 17;
+            s ^= s << 5;
+            const u1 = ((s | 0) * inv2p31 + 1) * 0.5;
+            s ^= s << 13;
+            s ^= s >>> 17;
+            s ^= s << 5;
+            const u2 = ((s | 0) * inv2p31 + 1) * 0.5;
+
+            // Random glassy shard pitch across 2.2kHz–8.8kHz with short crystalline ring (14–46ms)
+            const shardFreq = Math.min(maxShardFc, 2200 + u1 * (maxShardFc - 2200));
+            const w = twoPi * shardFreq * invSr;
+            const c = Math.cos(w);
+            const sn = Math.sin(w);
+            const tau = 0.014 + u2 * 0.032;
+            const dec = Math.exp(-invSr / tau);
+            const amp = (0.55 + u2 * 0.65) * shardAmpEnv;
+
+            const v = nextVoice & 3;
+            nextVoice++;
+            if (v === 0) {
+              r0 += amp;
+              c0 = c;
+              s0 = sn;
+              dec0 = dec;
+            } else if (v === 1) {
+              r1 += amp;
+              c1 = c;
+              s1 = sn;
+              dec1 = dec;
+            } else if (v === 2) {
+              r2 += amp;
+              c2 = c;
+              s2 = sn;
+              dec2 = dec;
+            } else {
+              r3 += amp;
+              c3 = c;
+              s3 = sn;
+              dec3 = dec;
+            }
+          }
+
+          // High-voltage electric splinter crackle spikes
+          if (uRand > 1 - (i < shardDenseEnd ? 0.011 : 0.0038 * arcEnv)) {
+            arcState += (white > 0 ? 1 : -1) * (0.65 + (uRand - 0.5) * 0.7);
+          }
+        }
+
+        // Advance 4 damped crystal-shard voices (zero trig calls per sample!)
+        let nr = (r0 * c0 - im0 * s0) * dec0;
+        im0 = (r0 * s0 + im0 * c0) * dec0;
+        r0 = nr;
+
+        nr = (r1 * c1 - im1 * s1) * dec1;
+        im1 = (r1 * s1 + im1 * c1) * dec1;
+        r1 = nr;
+
+        nr = (r2 * c2 - im2 * s2) * dec2;
+        im2 = (r2 * s2 + im2 * c2) * dec2;
+        r2 = nr;
+
+        nr = (r3 * c3 - im3 * s3) * dec3;
+        im3 = (r3 * s3 + im3 * c3) * dec3;
+        r3 = nr;
+
+        const glassShards = fastTanh((r0 + r1 + r2 + r3) * 1.45);
+
+        arcState *= 0.83;
+        if (arcState < 1e-9 && arcState > -1e-9) arcState = 0;
+        arcLp += 0.34 * (arcState - arcLp);
+        if (arcLp < 1e-9 && arcLp > -1e-9) arcLp = 0;
+        const hvCrackle = (arcState - arcLp * 0.62 + hpNoise * 0.35 * arcEnv) * arcEnv;
+
+        shardAmpEnv = shardAmpEnv > 1e-9 ? shardAmpEnv * dShardAmp : 0;
+        arcEnv = arcEnv > 1e-9 ? arcEnv * dArcEnv : 0;
+
+        // ── 18–840ms: Descending Dying Shield-Generator Power-Down Whine (1100Hz -> 180Hz) ──
+        let genWhine = 0;
+        if (i >= genStart && i < genEnd && genEnv > 1e-6) {
+          const gi = i - genStart;
+          const attG = gi < genAttSamples ? gi / genAttSamples : 1;
+          const genFreq = 180 + 920 * genFExp;
+          genPhase += twoPi * genFreq * invSr;
+
+          const sputter = 0.82 + 0.18 * spS;
+          const nsp = spS * cosSp + spC * sinSp;
+          spC = spC * cosSp - spS * sinSp;
+          spS = nsp;
+
+          const genCore =
+            fastSin(genPhase) * 0.65 +
+            fastSin(genPhase * 2.0) * 0.28 +
+            fastSin(genPhase * 3.01 + pink0 * 2.4) * 0.16;
+          genWhine = fastTanh(genCore * 2.3) * genEnv * attG * sputter;
+
+          genFExp = genFExp > 1e-9 ? genFExp * dGenF : 0;
+          genEnv = genEnv > 1e-9 ? genEnv * dGenEnv : 0;
+        }
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        const sum =
+          capPop * 0.95 +
+          chestThump * 0.92 +
+          glassShards * 0.96 +
+          hvCrackle * 0.78 +
+          genWhine * 0.56;
+
+        data[i] = fastTanh(sum * 1.38) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.96, false);
     return buffer;
   }
 

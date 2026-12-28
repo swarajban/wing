@@ -36,9 +36,9 @@ const PLANETARY_CEILING_SOFT_Y = 610;
 const PLANETARY_CEILING_Y = 650;
 const TERRAIN_PUSHOUT_MARGIN = 5.5;
 
-const ARENA_WARNING_RADIUS = 1650;
-const ARENA_LEASH_RADIUS = 1950;
-const ARENA_HARD_RADIUS = 2600;
+const ARENA_WARNING_RADIUS = 3200;
+const ARENA_LEASH_RADIUS = 3600;
+const ARENA_HARD_RADIUS = 4300;
 
 const LOCAL_FORWARD = new THREE.Vector3(0, 0, -1);
 const LOCAL_RIGHT = new THREE.Vector3(1, 0, 0);
@@ -623,12 +623,19 @@ export class FlightController {
     // Soft Arena Leash so player never drifts away into empty space
     this.toCenter.subVectors(arenaCenter, state.position);
     const distFromCenter = this.toCenter.length();
-    const outOfBounds = distFromCenter > ARENA_WARNING_RADIUS;
+    this.forward.copy(LOCAL_FORWARD).applyQuaternion(state.quaternion).normalize();
+    let alignmentToCenter = 1;
+    if (distFromCenter > 0.001) {
+      this.dirToCenter.copy(this.toCenter).divideScalar(distFromCenter);
+      alignmentToCenter = this.forward.dot(this.dirToCenter);
+    }
+    // Dismiss warning immediately once you bank back toward the combat zone (unless far past the leash)
+    const outOfBounds =
+      (distFromCenter > ARENA_WARNING_RADIUS && alignmentToCenter < 0.35) ||
+      distFromCenter > ARENA_LEASH_RADIUS + 240;
 
     if (distFromCenter > ARENA_LEASH_RADIUS && state.activeManeuver !== 'loop') {
-      this.dirToCenter.copy(this.toCenter).divideScalar(distFromCenter);
-      this.forward.copy(LOCAL_FORWARD).applyQuaternion(state.quaternion).normalize();
-      const alignment = this.forward.dot(this.dirToCenter);
+      const alignment = alignmentToCenter;
 
       if (alignment < 0.995) {
         const excess = clamp((distFromCenter - ARENA_LEASH_RADIUS) / 400, 0, 1);

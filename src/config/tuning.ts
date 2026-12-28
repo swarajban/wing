@@ -35,7 +35,7 @@ export const FLIGHT_PRESETS: Record<FlightPresetId, PresetFields> = {
     cameraLag: 0.68,
     fovBase: 64,
     fovPunch: 24,
-    aimAssistDeg: 8.0,
+    aimAssistDeg: 3.4,
   },
   rogue: {
     preset: 'rogue',
@@ -51,7 +51,7 @@ export const FLIGHT_PRESETS: Record<FlightPresetId, PresetFields> = {
     cameraLag: 0.72,
     fovBase: 62,
     fovPunch: 25,
-    aimAssistDeg: 6.5,
+    aimAssistDeg: 2.6,
   },
   ace: {
     preset: 'ace',
@@ -67,7 +67,7 @@ export const FLIGHT_PRESETS: Record<FlightPresetId, PresetFields> = {
     cameraLag: 0.82,
     fovBase: 65,
     fovPunch: 28,
-    aimAssistDeg: 5.0,
+    aimAssistDeg: 1.8,
   },
   heavy: {
     preset: 'heavy',
@@ -83,7 +83,7 @@ export const FLIGHT_PRESETS: Record<FlightPresetId, PresetFields> = {
     cameraLag: 0.5,
     fovBase: 60,
     fovPunch: 18,
-    aimAssistDeg: 9.5,
+    aimAssistDeg: 4.5,
   },
 };
 

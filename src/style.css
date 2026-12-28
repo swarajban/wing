@@ -1,5 +1,5 @@
 /* ==========================================================================
-   WING — ROU SUBTLETY OPTIONAL // Tactical Avionics HUD & Live Tuning Lab
+   WING — F-9X SUBTLETY OPTIONAL // Tactical Avionics HUD & Live Tuning Lab
    Aesthetic: Military Aerospace / Star Wars Squadrons + Halo + Culture Mind
    ========================================================================== */
 
@@ -104,6 +104,7 @@ body,
   --g-stress: 0;
   --oob-pulse: 0;
   --grid-time: 0;
+  --shatter-flash: 0;
   transition: box-shadow 220ms ease;
 }
 
@@ -138,6 +139,12 @@ body,
       transparent 50%,
       rgba(56, 232, 255, calc(var(--grid-time) * 0.24)) 88%,
       rgba(255, 212, 82, calc(var(--grid-time) * 0.28)) 100%
+    ),
+    radial-gradient(
+      ellipse 76% 72% at 50% 50%,
+      transparent 58%,
+      rgba(156, 248, 255, calc(var(--shatter-flash) * 0.24)) 90%,
+      rgba(56, 232, 255, calc(var(--shatter-flash) * 0.34)) 100%
     );
 }
 
@@ -161,6 +168,12 @@ body,
     inset 0 0 0 2px rgba(56, 232, 255, 0.36),
     inset 0 0 42px rgba(56, 232, 255, 0.22),
     inset 0 0 90px rgba(255, 212, 82, 0.14);
+}
+
+.hud-vignette.is-shield-shatter {
+  box-shadow:
+    inset 0 0 0 1.5px rgba(156, 248, 255, 0.48),
+    inset 0 0 46px rgba(56, 232, 255, 0.26);
 }
 
 /* 8-9G Top Gun Peripheral Cockpit Strain Vignette (Center 70% Crystal Clear) */
@@ -749,7 +762,33 @@ body,
 .hud-rwr-warning.is-feedback-perfect .hud-rwr-header,
 .hud-rwr-warning.is-feedback-good .hud-rwr-header,
 .hud-rwr-warning.is-feedback-early .hud-rwr-header {
+  flex-direction: column;
   justify-content: center;
+  gap: 3px;
+}
+
+.hud-rwr-warning.is-feedback-perfect .hud-rwr-sub {
+  background: rgba(255, 212, 82, 0.22);
+  border-color: rgba(255, 236, 156, 0.72);
+  color: #fff6cf;
+  letter-spacing: 0.08em;
+  font-size: 9px;
+}
+
+.hud-rwr-warning.is-feedback-good .hud-rwr-sub {
+  background: rgba(56, 232, 255, 0.18);
+  border-color: rgba(156, 248, 255, 0.65);
+  color: #d6fbff;
+  letter-spacing: 0.08em;
+  font-size: 9px;
+}
+
+.hud-rwr-warning.is-feedback-early .hud-rwr-sub {
+  background: rgba(255, 59, 78, 0.18);
+  border-color: rgba(255, 130, 146, 0.55);
+  color: #ffd0d6;
+  letter-spacing: 0.08em;
+  font-size: 9px;
 }
 
 /* Phase 1: Enemy Radar Lock Progress Bar */

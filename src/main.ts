@@ -7,7 +7,7 @@ import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 
 import './style.css';
 import type { ArenaBiome, FlightTuning, GameMode, MissionState } from './types';
-import { createDefaultTuning, DEFAULT_MECHANICS } from './config/tuning';
+import { createDefaultTuning, DEFAULT_MECHANICS, FLIGHT_PRESETS } from './config/tuning';
 import { createSpaceEnvMap } from './ships/textures';
 import { createValkyrie } from './ships/valkyrie';
 import { createStarCruiser } from './ships/cruiser';
@@ -26,9 +26,30 @@ import { PWAManager } from './pwa/pwaManager';
 
 const TUNING_STORAGE_KEY = 'wing_valkyrie_settings_v1';
 const LEGACY_TUNING_KEY = 'wing_valkyrie_tuning_v4';
+const AIM_ASSIST_MIGRATED_KEY = 'wing_valkyrie_aim_tightened_v2';
 
 const ORBITAL_CRUISER_POS = new THREE.Vector3(0, -35, -460);
 const PLANETARY_CRUISER_POS = new THREE.Vector3(0, 260, -520);
+
+function migrateTightenedAimAssist(tuning: FlightTuning): boolean {
+  const preset = tuning.preset ?? 'starfox';
+  const targetDefault = FLIGHT_PRESETS[preset]?.aimAssistDeg ?? FLIGHT_PRESETS.starfox.aimAssistDeg;
+  const oldPresetDefaults: Record<string, number> = {
+    starfox: 8.0,
+    rogue: 6.5,
+    ace: 5.0,
+    heavy: 9.5,
+  };
+  const oldDefault = oldPresetDefaults[preset] ?? 8.0;
+  if (
+    Math.abs(tuning.aimAssistDeg - oldDefault) < 0.05 ||
+    tuning.aimAssistDeg >= 7.5
+  ) {
+    tuning.aimAssistDeg = targetDefault;
+    return true;
+  }
+  return false;
+}
 
 function loadSavedTuning(): FlightTuning {
   const defaults = createDefaultTuning();
@@ -36,7 +57,7 @@ function loadSavedTuning(): FlightTuning {
     const raw = window.localStorage.getItem(TUNING_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<FlightTuning>;
-      return {
+      const merged: FlightTuning = {
         ...defaults,
         ...parsed,
         mechanics: {
@@ -44,6 +65,14 @@ function loadSavedTuning(): FlightTuning {
           ...(parsed.mechanics ?? {}),
         },
       };
+      // One-time migration for returning players so old 8.0° default tightens to skillful 3.4°
+      if (!window.localStorage.getItem(AIM_ASSIST_MIGRATED_KEY)) {
+        if (migrateTightenedAimAssist(merged)) {
+          saveTuning(merged);
+        }
+        window.localStorage.setItem(AIM_ASSIST_MIGRATED_KEY, '1');
+      }
+      return merged;
     }
     // One-time migration from legacy v4 key (preserving slider tweaks while flipping default Y back to false)
     const legacyRaw = window.localStorage.getItem(LEGACY_TUNING_KEY);
@@ -58,9 +87,12 @@ function loadSavedTuning(): FlightTuning {
           ...(parsed.mechanics ?? {}),
         },
       };
+      migrateTightenedAimAssist(migrated);
       saveTuning(migrated);
+      window.localStorage.setItem(AIM_ASSIST_MIGRATED_KEY, '1');
       return migrated;
     }
+    window.localStorage.setItem(AIM_ASSIST_MIGRATED_KEY, '1');
     return defaults;
   } catch {
     return defaults;
@@ -87,7 +119,7 @@ function createInitialMissionState(
       arena === 'planetary'
         ? 'MISSION 01 // AEGIS CANYON INTERCEPT'
         : 'MISSION 01 // ORBITAL INTERCEPT',
-    objectiveText: 'Defend GSV Reasonable Force from 3 incoming raiders',
+    objectiveText: 'Defend CVN-77 Reasonable Force from 3 incoming interceptors',
     cruiserPosition: cruiserPosition.clone(),
     cruiserHull: 100,
     cruiserMaxHull: 100,
@@ -97,9 +129,9 @@ function createInitialMissionState(
     elapsedSeconds: 0,
     score: 0,
     kills: 0,
-    radioSpeaker: 'ROU SUBTLETY OPTIONAL // MIND',
+    radioSpeaker: 'F-9X SUBTLETY OPTIONAL // AI',
     radioMessage:
-      'S-foils calibrated. Three hostiles harassing GSV Reasonable Force—shall we ruin their afternoon?',
+      'S-foils calibrated. Three bandits harassing CVN-77 Reasonable Force—shall we ruin their afternoon?',
     radioTimer: 0,
     outOfBoundsWarning: false,
   };

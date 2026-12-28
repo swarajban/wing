@@ -260,7 +260,7 @@ export class TacticalHUD {
   private titleExplicitlyVisible = true;
 
   // Duel rival callsign cache
-  private lastBossName = 'VFP UNSOLICITED ADVICE // ACE';
+  private lastBossName = 'ACE-1 UNSOLICITED ADVICE';
 
   // Dramatic missile lock-on snap flash tracking
   private prevPrimaryLocked = false;
@@ -272,6 +272,11 @@ export class TacticalHUD {
   // In-flight missile launch flash tracking
   private lastMissileCount = 0;
   private missileLaunchFlashTimer = 0;
+
+  // Per-enemy shield-break transition & shatter burst tracking
+  private readonly prevEnemyShields: Map<string, number> = new Map();
+  private readonly enemyShieldShatterTimers: Map<string, number> = new Map();
+  private crosshairShieldShatterTimer = 0;
 
   constructor(root: HTMLElement, callbacks: HUDCallbacks) {
     this.root = root;
@@ -569,6 +574,9 @@ export class TacticalHUD {
     if (this.missileLaunchFlashTimer > 0) {
       this.missileLaunchFlashTimer = Math.max(0, this.missileLaunchFlashTimer - dt);
     }
+    if (this.crosshairShieldShatterTimer > 0) {
+      this.crosshairShieldShatterTimer = Math.max(0, this.crosshairShieldShatterTimer - dt);
+    }
 
     this.resizeCanvases();
 
@@ -625,15 +633,16 @@ export class TacticalHUD {
     // Always keep title visibility consistent if mission is active
     const isFlight = mission.phase === 'active' && !this.titleExplicitlyVisible;
 
-    // Update vignette flashes (including Grid-Time chromatic edge & low-altitude amber)
-    this.updateVignette(player, mission, isFlight);
-
     if (!isFlight) {
       this.prevPrimaryLocked = false;
       this.prevPrimaryLockTargetId = null;
       this.prevTotalPaintCount = 0;
       this.lockSnapFlashTimer = 0;
       this.lockSnapTargetId = null;
+      this.prevEnemyShields.clear();
+      this.enemyShieldShatterTimers.clear();
+      this.crosshairShieldShatterTimer = 0;
+      this.updateVignette(player, mission, false);
       if (this.lastRwrMode !== 'none') {
         this.lastRwrMode = 'none';
         this.lastRwrText = '';
@@ -658,6 +667,37 @@ export class TacticalHUD {
       this.overlayCtx.clearRect(0, 0, this.overlayW, this.overlayH);
       return;
     }
+
+    // Detect per-enemy shield-shatter transition (prevShield > 0 -> shield <= 0) for instant HUD burst
+    this.enemyShieldShatterTimers.forEach((remaining, id) => {
+      const next = remaining - dt;
+      if (next <= 0) {
+        this.enemyShieldShatterTimers.delete(id);
+      } else {
+        this.enemyShieldShatterTimers.set(id, next);
+      }
+    });
+    const seenEnemyIds = new Set<string>();
+    for (let i = 0; i < enemies.length; i++) {
+      const e = enemies[i];
+      if (!e.alive) continue;
+      seenEnemyIds.add(e.id);
+      const prevShield = this.prevEnemyShields.get(e.id);
+      if (prevShield !== undefined && prevShield > 0 && e.shield <= 0 && e.maxShield > 0) {
+        this.enemyShieldShatterTimers.set(e.id, 0.55);
+        this.crosshairShieldShatterTimer = 0.55;
+      }
+      this.prevEnemyShields.set(e.id, e.shield);
+    }
+    this.prevEnemyShields.forEach((_val, id) => {
+      if (!seenEnemyIds.has(id)) {
+        this.prevEnemyShields.delete(id);
+        this.enemyShieldShatterTimers.delete(id);
+      }
+    });
+
+    // Update vignette flashes (including Grid-Time chromatic edge, shield shatter pulse & low-altitude amber)
+    this.updateVignette(player, mission, true);
 
     // Trigger dramatic lock-on snap flash the exact instant full lock is acquired or paint count rises
     const primaryLocked = player.lockTargetId !== null && player.lockProgress >= 1;
@@ -746,7 +786,7 @@ export class TacticalHUD {
         this.debriefBadge.textContent = `DUEL W${mission.waveNumber} LOST // MIND LINK SEVERED`;
         this.debriefTitle.textContent = 'DEFEATED BY ACE RIVAL';
         this.debriefSub.textContent =
-          'ROU Subtlety Optional airframe lost in 1v1 combat. Re-deploying backup Mind-state for rematch.';
+          'F-9X Subtlety Optional airframe lost in 1v1 combat. Re-deploying backup flight-core for rematch.';
         this.debriefNextBtn.style.display = 'none';
         this.debriefRestartBtn.textContent = 'REMATCH';
         this.debriefRestartBtn.classList.remove('hud-btn-secondary');
@@ -760,7 +800,7 @@ export class TacticalHUD {
         this.debriefBadge.textContent = `WAVE ${mission.waveNumber} CLEARED // ${sectorLabel} SECURE`;
         this.debriefTitle.textContent = 'INTERCEPT COMPLETE';
         this.debriefSub.textContent =
-          'GSV Reasonable Force intact. All hostile raiders neutralized — rather tidily, if the Mind does say so.';
+          'CVN-77 Reasonable Force intact. All hostile interceptors neutralized — rather tidily, if I do say so.';
         this.debriefNextBtn.textContent = 'NEXT WAVE';
         this.debriefNextBtn.style.display = 'inline-flex';
         this.debriefRestartBtn.textContent = 'REPLAY MISSION';
@@ -769,19 +809,19 @@ export class TacticalHUD {
       } else {
         const cruiserLost = mission.cruiserHull <= 0;
         this.debriefBadge.textContent = cruiserLost
-          ? 'CRITICAL LOSS // GSV REASONABLE FORCE LOST'
-          : 'MIND LINK SEVERED // ROU SUBTLETY OPTIONAL DOWN';
+          ? 'CRITICAL LOSS // CVN-77 REASONABLE FORCE LOST'
+          : 'AIRFRAME LOST // F-9X SUBTLETY OPTIONAL DOWN';
         this.debriefTitle.textContent = 'MISSION FAILED';
         this.debriefSub.textContent = cruiserLost
-          ? 'GSV Reasonable Force suffered catastrophic hull breach. Regroup and launch intercept.'
-          : 'ROU Subtlety Optional airframe lost in combat. Re-deploying backup Mind-state.';
+          ? 'CVN-77 Reasonable Force suffered catastrophic hull breach. Regroup and launch intercept.'
+          : 'F-9X Subtlety Optional airframe lost in combat. Re-deploying backup flight-core.';
         this.debriefNextBtn.style.display = 'none';
         this.debriefRestartBtn.textContent = 'REPLAY MISSION';
         this.debriefRestartBtn.classList.remove('hud-btn-secondary');
         this.debriefRestartBtn.classList.add('hud-btn-primary');
       }
       this.debriefAltBtn.textContent = 'FLIGHT SANDBOX';
-      this.debriefCruiserLabel.textContent = 'GSV HULL';
+      this.debriefCruiserLabel.textContent = 'CARRIER HULL';
       this.debriefCruiser.textContent = `${cruiserPct}%`;
     }
 
@@ -800,7 +840,8 @@ export class TacticalHUD {
       this.vignetteEl.style.setProperty('--g-stress', '0');
       this.vignetteEl.style.setProperty('--oob-pulse', '0');
       this.vignetteEl.style.setProperty('--grid-time', '0');
-      this.vignetteEl.classList.remove('is-grid-time');
+      this.vignetteEl.style.setProperty('--shatter-flash', '0');
+      this.vignetteEl.classList.remove('is-grid-time', 'is-shield-shatter');
       return;
     }
 
@@ -812,6 +853,7 @@ export class TacticalHUD {
     const alertActive = mission.outOfBoundsWarning || (mission.arena === 'planetary' && player.lowAltitudeWarning);
     const oobPulse = alertActive ? 0.48 + 0.36 * Math.sin(this.animClock * 10) : 0;
     const gridVal = player.gridTimeActive ? 0.78 + 0.22 * Math.sin(this.animClock * 5) : 0;
+    const shatterVal = clamp(this.crosshairShieldShatterTimer / 0.55, 0, 1);
 
     this.vignetteEl.style.setProperty('--shield-flash', clamp(player.shieldFlash, 0, 1).toFixed(3));
     this.vignetteEl.style.setProperty('--damage-flash', clamp(player.damageFlash, 0, 1).toFixed(3));
@@ -819,7 +861,9 @@ export class TacticalHUD {
     this.vignetteEl.style.setProperty('--g-stress', '0');
     this.vignetteEl.style.setProperty('--oob-pulse', oobPulse.toFixed(3));
     this.vignetteEl.style.setProperty('--grid-time', gridVal.toFixed(3));
+    this.vignetteEl.style.setProperty('--shatter-flash', shatterVal.toFixed(3));
     this.vignetteEl.classList.toggle('is-grid-time', player.gridTimeActive);
+    this.vignetteEl.classList.toggle('is-shield-shatter', shatterVal > 0.04);
   }
 
   private updateMissionStrip(mission: MissionState, enemies: EnemySnapshot[]): void {
@@ -851,7 +895,7 @@ export class TacticalHUD {
           ? rawName.includes('ACE')
             ? rawName
             : `${rawName} // ACE`
-          : 'VFP UNSOLICITED ADVICE // ACE';
+          : 'ACE-1 UNSOLICITED ADVICE';
       if (displayName !== this.lastBossName) {
         this.lastBossName = displayName;
         this.bossNameEl.textContent = displayName;
@@ -949,13 +993,16 @@ export class TacticalHUD {
       parryPos = clamp(player.parryFeedbackPos, 0, 1);
       if (player.parryFeedback === 'perfect') {
         rwrMode = 'feedback-perfect';
-        rwrText = '★ PERFECT PARRY · OVERCHARGE ★';
+        rwrText = '★ PERFECT PARRY · MISSILE COUNTERED! ★';
+        rwrSub = '+50 BOOST · 4.5s OVERCHARGE · SHIELD SURGE';
       } else if (player.parryFeedback === 'good') {
         rwrMode = 'feedback-good';
-        rwrText = '✓ GOOD EVADE · FLARE BREAK';
+        rwrText = '✓ MISSILE EVADED · FLARE BREAK';
+        rwrSub = '+20 BOOST · MISSILE SPOOFED';
       } else {
         rwrMode = 'feedback-early';
-        rwrText = '✕ TOO EARLY · HOLD FOR GOLD';
+        rwrText = '✕ TOO EARLY · MISSILE RE-LOCKING';
+        rwrSub = 'WAIT FOR CYAN / GOLD ZONE';
       }
     } else if (activeMissile) {
       const distM = Math.max(0, Math.round(player.incomingMissileDist));
@@ -1524,7 +1571,14 @@ export class TacticalHUD {
     // 7. Incoming Threat Directional Danger Arcs + 3D Chasing Enemy Missile Trackers
     if (threats.length > 0) {
       this.drawIncomingThreatArcs(ctx, retX, retY, threats);
-      this.drawIncomingMissileMarkers(ctx, threats, camera, w, h);
+      this.drawIncomingMissileMarkers(
+        ctx,
+        threats,
+        camera,
+        w,
+        h,
+        player.incomingMissileZone,
+      );
     }
 
     // 8. Lead aim pip & predictor tether
@@ -1997,12 +2051,101 @@ export class TacticalHUD {
     }
 
     // =========================================================================
-    // 3. OPEN TACTICAL DIAMOND BRACKET
+    // 3. OPEN TACTICAL DIAMOND BRACKET + SHIELD-SHATTER BURST & VULNERABILITY
     // =========================================================================
-    ctx.strokeStyle = painted ? COLOR_CYAN : locked ? COLOR_CRIMSON : baseColor;
-    ctx.lineWidth = fullLocked ? 1.9 : 1.35;
-    ctx.shadowColor = painted ? COLOR_CYAN : locked ? COLOR_CRIMSON : baseColor;
-    ctx.shadowBlur = fullLocked ? 10 : 4;
+    const isShieldDown = enemy.maxShield > 0 && enemy.shield <= 0 && enemy.alive;
+    const shatterTimer = this.enemyShieldShatterTimers.get(enemy.id) ?? 0;
+
+    // 0.55s electric cyan-white shatter ring burst + crystalline shards right on the target diamond!
+    if (shatterTimer > 0.005) {
+      const t = clamp(shatterTimer / 0.55, 0, 1);
+      const expand = 1 - t;
+      const outerR = r + 6 + expand * 76;
+      const innerR = r + 2 + expand * 34;
+
+      ctx.save();
+      // Outer electric cyan shockwave ring
+      ctx.strokeStyle = `rgba(56, 232, 255, ${(t * 0.96).toFixed(3)})`;
+      ctx.shadowColor = COLOR_CYAN;
+      ctx.shadowBlur = 22;
+      ctx.lineWidth = 4.6 * t + 1.0;
+      ctx.beginPath();
+      ctx.arc(x, y, outerR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Blinding white-cyan inner snap ring
+      ctx.strokeStyle = `rgba(235, 252, 255, ${(t * 0.98).toFixed(3)})`;
+      ctx.shadowColor = '#ffffff';
+      ctx.shadowBlur = 16;
+      ctx.lineWidth = 2.4 * t + 0.6;
+      ctx.beginPath();
+      ctx.arc(x, y, innerR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // 8 radial crystalline shield-shatter shards flying outward from diamond
+      const shardCount = 8;
+      const shardInner = r + 4 + expand * 28;
+      const shardOuter = shardInner + (14 * t + 4);
+      ctx.strokeStyle = `rgba(196, 250, 255, ${(t * 0.95).toFixed(3)})`;
+      ctx.shadowColor = COLOR_CYAN_HYPER;
+      ctx.shadowBlur = 14;
+      ctx.lineWidth = 2.2 * t + 0.7;
+      ctx.beginPath();
+      for (let s = 0; s < shardCount; s++) {
+        const ang = (s / shardCount) * Math.PI * 2 + Math.PI * 0.125;
+        const cos = Math.cos(ang);
+        const sin = Math.sin(ang);
+        ctx.moveTo(x + cos * shardInner, y + sin * shardInner);
+        ctx.lineTo(x + cos * shardOuter, y + sin * shardOuter);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Subtle pulsing cracked-shield vulnerability outline while enemy shields are down
+    if (isShieldDown) {
+      const pulse = 0.58 + 0.42 * Math.sin(this.animClock * 11);
+      const vr = r + 3.5;
+      ctx.save();
+      ctx.strokeStyle = `rgba(56, 232, 255, ${(0.42 + pulse * 0.44).toFixed(3)})`;
+      ctx.shadowColor = COLOR_CYAN;
+      ctx.shadowBlur = 8;
+      ctx.lineWidth = 1.3;
+      ctx.setLineDash([4, 3]);
+      ctx.lineDashOffset = -(this.animClock * 18);
+      ctx.beginPath();
+      ctx.moveTo(x, y - vr);
+      ctx.lineTo(x + vr, y);
+      ctx.lineTo(x, y + vr);
+      ctx.lineTo(x - vr, y);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    ctx.strokeStyle =
+      shatterTimer > 0.15
+        ? COLOR_CYAN_HYPER
+        : painted
+          ? COLOR_CYAN
+          : locked
+            ? COLOR_CRIMSON
+            : isShieldDown
+              ? COLOR_AMBER
+              : baseColor;
+    ctx.lineWidth = fullLocked || isShieldDown ? 1.9 : 1.35;
+    ctx.shadowColor =
+      shatterTimer > 0.15
+        ? COLOR_CYAN
+        : painted
+          ? COLOR_CYAN
+          : locked
+            ? COLOR_CRIMSON
+            : isShieldDown
+              ? COLOR_AMBER
+              : baseColor;
+    ctx.shadowBlur = fullLocked || shatterTimer > 0.05 ? 11 : isShieldDown ? 7 : 4;
 
     const gap = r * 0.42;
     ctx.beginPath();
@@ -2292,8 +2435,33 @@ export class TacticalHUD {
     ctx.fillText(tagText, x, y - r - 7);
 
     // =========================================================================
-    // 6. QUALITATIVE SHIELD & HULL REVEAL (ONLY ON LOCK OR HIT — NEVER NUMERIC!)
+    // 6. PULSING HULL EXPOSED BADGE + QUALITATIVE SHIELD/HULL REVEAL
     // =========================================================================
+    let belowY = y + r + (fullLocked ? 14 : 8);
+
+    // Always show crisp pulsing ⚡ HULL EXPOSED micro-badge while enemy shields are down
+    // (keeps exact HP bars hidden until locked or hit!)
+    if (isShieldDown) {
+      const exposedPulse = Math.sin(this.animClock * 12) > 0;
+      const badgeCenterY = belowY + 6;
+      ctx.save();
+      ctx.shadowColor = shatterTimer > 0.05 ? COLOR_CYAN_HYPER : COLOR_CYAN;
+      ctx.shadowBlur = shatterTimer > 0.05 ? 14 : exposedPulse ? 10 : 5;
+      this.drawPillBadge(
+        ctx,
+        x,
+        badgeCenterY,
+        '⚡ HULL EXPOSED',
+        exposedPulse || shatterTimer > 0.05 ? '#ffffff' : COLOR_CYAN_HYPER,
+        exposedPulse || shatterTimer > 0.05 ? COLOR_CYAN_HYPER : COLOR_AMBER,
+        '700 8.5px "JetBrains Mono", monospace',
+        5.5,
+        13.5,
+      );
+      ctx.restore();
+      belowY += 16;
+    }
+
     const isLockedOrPainted = (isLockTarget && lp >= 0.35) || painted;
     const showHealthReveal = isLockedOrPainted || enemy.hitRevealTimer > 0;
     if (showHealthReveal) {
@@ -2304,34 +2472,21 @@ export class TacticalHUD {
 
         const barW = 42;
         const bx = x - barW * 0.5;
-        let curY = y + r + (fullLocked ? 14 : 7);
+        let curY = belowY;
 
-        // Shield bar (electric cyan while shield > 0; crisp amber SHD DOWN micro-tag when broken)
-        if (enemy.maxShield > 0) {
-          if (enemy.shield > 0) {
-            const sRatio = clamp(enemy.shield / enemy.maxShield, 0, 1);
-            ctx.fillStyle = 'rgba(4, 10, 20, 0.8)';
-            ctx.fillRect(bx - 1, curY - 1, barW + 2, 5);
-            ctx.fillStyle = 'rgba(56, 232, 255, 0.16)';
-            ctx.fillRect(bx, curY, barW, 3);
-            ctx.fillStyle = COLOR_CYAN;
-            ctx.shadowColor = COLOR_CYAN;
-            ctx.shadowBlur = 6;
-            ctx.fillRect(bx, curY, barW * sRatio, 3);
-            ctx.shadowBlur = 0;
-            curY += 6;
-          } else {
-            ctx.font = '700 8px "JetBrains Mono", monospace';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            const shdTag = 'SHD DOWN';
-            const shdW = ctx.measureText(shdTag).width + 8;
-            ctx.fillStyle = 'rgba(18, 10, 4, 0.82)';
-            ctx.fillRect(x - shdW * 0.5, curY - 1, shdW, 11);
-            ctx.fillStyle = COLOR_AMBER;
-            ctx.fillText(shdTag, x, curY + 4.5);
-            curY += 12.5;
-          }
+        // Shield bar (electric cyan while shield > 0)
+        if (enemy.maxShield > 0 && enemy.shield > 0) {
+          const sRatio = clamp(enemy.shield / enemy.maxShield, 0, 1);
+          ctx.fillStyle = 'rgba(4, 10, 20, 0.8)';
+          ctx.fillRect(bx - 1, curY - 1, barW + 2, 5);
+          ctx.fillStyle = 'rgba(56, 232, 255, 0.16)';
+          ctx.fillRect(bx, curY, barW, 3);
+          ctx.fillStyle = COLOR_CYAN;
+          ctx.shadowColor = COLOR_CYAN;
+          ctx.shadowBlur = 6;
+          ctx.fillRect(bx, curY, barW * sRatio, 3);
+          ctx.shadowBlur = 0;
+          curY += 6;
         }
 
         // Sleek unlabeled hull integrity bar shifting emerald -> amber -> crimson
@@ -2459,7 +2614,7 @@ export class TacticalHUD {
     ctx.font = '600 9.5px "JetBrains Mono", monospace';
     ctx.fillStyle = COLOR_CYAN;
     ctx.textAlign = 'center';
-    ctx.fillText(`GSV REASONABLE FORCE ${distM}m`, x, y - 16);
+    ctx.fillText(`CVN-77 REASONABLE FORCE ${distM}m`, x, y - 16);
     ctx.restore();
   }
 
@@ -2632,15 +2787,19 @@ export class TacticalHUD {
     camera: THREE.PerspectiveCamera,
     w: number,
     h: number,
+    incomingMissileZone: PlayerState['incomingMissileZone'],
   ): void {
+    const isPerfectZone = incomingMissileZone === 'perfect';
+    const isGoodZone = incomingMissileZone === 'good';
+
     for (let i = 0; i < threats.length; i++) {
       const threat = threats[i];
       if (threat.kind !== 'missile') continue;
 
       const p = this.projectToScreen(threat.position, camera, w, h);
       const distM = Math.max(0, Math.round(threat.distance));
-      const evade = threat.evadeNow;
-      const flash = Math.sin(this.animClock * (evade ? 26 : 16) + i * 1.1) > 0;
+      const evade = threat.evadeNow || isPerfectZone || isGoodZone;
+      const flash = Math.sin(this.animClock * (isPerfectZone ? 30 : evade ? 24 : 16) + i * 1.1) > 0;
 
       if (p.onScreen) {
         const mx = p.x;
@@ -2650,23 +2809,29 @@ export class TacticalHUD {
 
         ctx.save();
 
-        // Pulsing outer alarm ring when inside the critical EVADE NOW break window
+        // Pulsing outer alarm ring when inside the critical EVADE / PARRY window
         if (evade) {
-          const ringColor = flash ? COLOR_GOLD : COLOR_CRIMSON;
-          const expandR = r + 5 + ((this.animClock * 22 + i * 3) % 10);
-          const expandAlpha = clamp(1 - (expandR - (r + 5)) / 10, 0.15, 0.95);
+          const ringColor = isPerfectZone
+            ? flash
+              ? '#ffffff'
+              : COLOR_GOLD
+            : flash
+              ? COLOR_CYAN_HYPER
+              : COLOR_CRIMSON;
+          const expandR = r + 5 + ((this.animClock * 24 + i * 3) % 12);
+          const expandAlpha = clamp(1 - (expandR - (r + 5)) / 12, 0.18, 0.96);
 
           ctx.strokeStyle = ringColor;
           ctx.globalAlpha = expandAlpha;
           ctx.shadowColor = ringColor;
-          ctx.shadowBlur = 14;
-          ctx.lineWidth = 2.2;
+          ctx.shadowBlur = 16;
+          ctx.lineWidth = 2.4;
           ctx.beginPath();
           ctx.arc(mx, my, expandR, 0, Math.PI * 2);
           ctx.stroke();
 
           ctx.globalAlpha = 0.95;
-          ctx.strokeStyle = flash ? '#ffffff' : COLOR_GOLD;
+          ctx.strokeStyle = flash ? '#ffffff' : isPerfectZone ? COLOR_GOLD : COLOR_CYAN;
           ctx.lineWidth = 1.6;
           ctx.beginPath();
           ctx.arc(mx, my, r + 5.5, 0, Math.PI * 2);
@@ -2675,7 +2840,7 @@ export class TacticalHUD {
 
         // Smoked dark backing outline for sunlit readability
         ctx.globalAlpha = 1;
-        ctx.strokeStyle = 'rgba(10, 4, 8, 0.82)';
+        ctx.strokeStyle = 'rgba(10, 4, 8, 0.84)';
         ctx.lineWidth = 4;
         ctx.beginPath();
         ctx.moveTo(mx, my - r);
@@ -2685,13 +2850,25 @@ export class TacticalHUD {
         ctx.closePath();
         ctx.stroke();
 
-        // Flashing crimson (or blazing crimson-gold) diamond
-        const strokeCol = evade && flash ? COLOR_GOLD : flash ? '#ff99a4' : COLOR_CRIMSON;
+        // Flashing crimson (or blazing gold-white during perfect parry) diamond
+        const strokeCol = isPerfectZone
+          ? flash
+            ? '#ffffff'
+            : COLOR_GOLD
+          : evade && flash
+            ? COLOR_CYAN_HYPER
+            : flash
+              ? '#ff99a4'
+              : COLOR_CRIMSON;
         ctx.strokeStyle = strokeCol;
-        ctx.fillStyle = evade ? 'rgba(255, 59, 78, 0.34)' : 'rgba(255, 59, 78, 0.22)';
-        ctx.shadowColor = evade && flash ? COLOR_GOLD : COLOR_CRIMSON;
-        ctx.shadowBlur = evade ? 16 : 11;
-        ctx.lineWidth = 2.1;
+        ctx.fillStyle = isPerfectZone
+          ? 'rgba(255, 212, 82, 0.36)'
+          : evade
+            ? 'rgba(255, 59, 78, 0.34)'
+            : 'rgba(255, 59, 78, 0.24)';
+        ctx.shadowColor = isPerfectZone ? COLOR_GOLD : COLOR_CRIMSON;
+        ctx.shadowBlur = isPerfectZone ? 18 : evade ? 15 : 11;
+        ctx.lineWidth = 2.2;
         ctx.beginPath();
         ctx.moveTo(mx, my - r);
         ctx.lineTo(mx + r, my);
@@ -2702,21 +2879,21 @@ export class TacticalHUD {
         ctx.stroke();
 
         // Hot center core pip
-        ctx.fillStyle = flash ? '#ffffff' : COLOR_CRIMSON;
+        ctx.fillStyle = flash ? '#ffffff' : isPerfectZone ? COLOR_GOLD : COLOR_CRIMSON;
         ctx.beginPath();
-        ctx.arc(mx, my, 2.2, 0, Math.PI * 2);
+        ctx.arc(mx, my, 2.3, 0, Math.PI * 2);
         ctx.fill();
         ctx.shadowBlur = 0;
 
-        // Crisp distance tag + EVADE! micro-badge when critical
+        // Crisp distance tag + PARRY!/EVADE! micro-badge when critical
         const distY = my - r - (evade ? 15 : 12);
         this.drawPillBadge(
           ctx,
           mx,
           distY,
-          `${distM}m`,
-          evade && flash ? '#ffffff' : '#ffccd2',
-          evade ? (flash ? COLOR_GOLD : COLOR_CRIMSON) : COLOR_CRIMSON,
+          `MISSILE ${distM}m`,
+          isPerfectZone ? '#ffffff' : evade && flash ? '#ffffff' : '#ffccd2',
+          isPerfectZone ? COLOR_GOLD : evade ? (flash ? COLOR_CYAN : COLOR_CRIMSON) : COLOR_CRIMSON,
           '700 9.5px "JetBrains Mono", monospace',
           5.5,
           14,
@@ -2727,9 +2904,9 @@ export class TacticalHUD {
             ctx,
             mx,
             distY - 16,
-            'EVADE!',
-            flash ? '#ffffff' : COLOR_GOLD,
-            flash ? COLOR_GOLD : COLOR_CRIMSON,
+            isPerfectZone ? '★ PARRY! ★' : 'EVADE!',
+            flash ? '#ffffff' : isPerfectZone ? COLOR_GOLD : COLOR_CYAN_HYPER,
+            isPerfectZone ? COLOR_GOLD : COLOR_CYAN,
             '700 10px "Rajdhani", sans-serif',
             6.5,
             15,
@@ -2740,104 +2917,118 @@ export class TacticalHUD {
         continue;
       }
 
-      // Off-screen chasing enemy missile: bold pulsing directional chevron clamped to screen edge
+      // Off-screen chasing enemy missile: camera-local direction so rear-tail missiles ALWAYS point accurately to bottom/rear edge!
       const cx = w * 0.5;
       const cy = h * 0.5;
-      let dx = p.x - cx;
-      let dy = p.y - cy;
-      if (Math.hypot(dx, dy) < 1) {
-        _vDelta.copy(threat.position).sub(_vCamPos).applyQuaternion(_qInvCam);
-        dx = _vDelta.x;
-        dy = -_vDelta.y;
-        if (Math.hypot(dx, dy) < 0.01) {
-          dx = 0;
-          dy = 1; // dead-six behind tail -> bottom edge
+      _vDelta.copy(threat.position).sub(_vCamPos).applyQuaternion(_qInvCam);
+      let dx = _vDelta.x;
+      let dy = -_vDelta.y;
+      // When missile is behind camera (+Z in camera-local space), bias downward toward bottom-rear edge if near dead-six
+      if (_vDelta.z > 0) {
+        const lateralMag = Math.hypot(dx, dy);
+        if (lateralMag < _vDelta.z * 0.45) {
+          dy = Math.max(dy, _vDelta.z * 0.55);
         }
+      }
+      if (Math.hypot(dx, dy) < 0.01) {
+        dx = 0;
+        dy = 1; // dead-six directly behind tail -> bottom edge
       }
       const angle = Math.atan2(dy, dx);
 
-      const padX = Math.max(40, w * 0.058);
-      const padY = Math.max(42, h * 0.095);
-      const rx = w * 0.5 - padX;
-      const ry = h * 0.5 - padY;
+      const padX = Math.max(46, w * 0.062);
+      const padTop = Math.max(52, h * 0.11);
+      const padBottom = Math.max(108, h * 0.16);
       const cos = Math.cos(angle);
       const sin = Math.sin(angle);
+      const rx = w * 0.5 - padX;
+      const ry = sin >= 0 ? h * 0.5 - padBottom : h * 0.5 - padTop;
       const tx = Math.abs(cos) > 0.0001 ? rx / Math.abs(cos) : 1e6;
       const ty = Math.abs(sin) > 0.0001 ? ry / Math.abs(sin) : 1e6;
       const t = Math.min(tx, ty);
 
       const ex = cx + cos * t;
       const ey = cy + sin * t;
-      const pulse = Math.sin(this.animClock * (evade ? 24 : 16) + i * 1.3);
-      const chevSize = evade ? 14.5 + pulse * 2.1 : 12.5 + pulse * 1.4;
-      const mainColor = evade && flash ? COLOR_GOLD : COLOR_CRIMSON;
+      const pulse = Math.sin(this.animClock * (isPerfectZone ? 30 : evade ? 24 : 16) + i * 1.3);
+      const chevSize = isPerfectZone ? 17 + pulse * 2.6 : evade ? 15.5 + pulse * 2.1 : 13.5 + pulse * 1.6;
+      const mainColor = isPerfectZone
+        ? flash
+          ? '#ffffff'
+          : COLOR_GOLD
+        : isGoodZone && flash
+          ? COLOR_CYAN_HYPER
+          : COLOR_CRIMSON;
 
       ctx.save();
       ctx.translate(ex, ey);
       ctx.rotate(angle);
 
-      // Secondary trailing alarm echo chevron during EVADE NOW
-      if (evade) {
-        ctx.strokeStyle = flash ? COLOR_CRIMSON : COLOR_GOLD;
-        ctx.lineWidth = 2.2;
-        ctx.shadowColor = mainColor;
-        ctx.shadowBlur = 12;
-        ctx.beginPath();
-        ctx.moveTo(-chevSize * 0.95, -chevSize * 0.62);
-        ctx.lineTo(-chevSize * 0.28, 0);
-        ctx.lineTo(-chevSize * 0.95, chevSize * 0.62);
-        ctx.stroke();
-      }
+      // Pulsing outer alarm echo chevron so you feel a lethal missile screaming behind your tail
+      ctx.strokeStyle = isPerfectZone
+        ? flash
+          ? COLOR_GOLD
+          : '#ffffff'
+        : isGoodZone
+          ? COLOR_CYAN
+          : 'rgba(255, 59, 78, 0.85)';
+      ctx.lineWidth = isPerfectZone ? 2.8 : 2.1;
+      ctx.shadowColor = isPerfectZone ? COLOR_GOLD : COLOR_CRIMSON;
+      ctx.shadowBlur = isPerfectZone ? 18 : 12;
+      ctx.beginPath();
+      ctx.moveTo(-chevSize * 1.05, -chevSize * 0.68);
+      ctx.lineTo(-chevSize * 0.3, 0);
+      ctx.lineTo(-chevSize * 1.05, chevSize * 0.68);
+      ctx.stroke();
 
       // Smoked dark backing stroke for contrast over bright skies
-      ctx.strokeStyle = 'rgba(10, 4, 8, 0.85)';
-      ctx.lineWidth = 3.2;
+      ctx.strokeStyle = 'rgba(10, 4, 8, 0.88)';
+      ctx.lineWidth = 3.5;
       ctx.beginPath();
       ctx.moveTo(chevSize, 0);
-      ctx.lineTo(-chevSize * 0.65, -chevSize * 0.72);
-      ctx.lineTo(-chevSize * 0.22, 0);
-      ctx.lineTo(-chevSize * 0.65, chevSize * 0.72);
+      ctx.lineTo(-chevSize * 0.65, -chevSize * 0.74);
+      ctx.lineTo(-chevSize * 0.2, 0);
+      ctx.lineTo(-chevSize * 0.65, chevSize * 0.74);
       ctx.closePath();
       ctx.stroke();
 
-      // Blazing pulsing crimson / crimson-gold chevron
+      // Blazing pulsing crimson / gold-white chevron
       ctx.fillStyle = mainColor;
-      ctx.shadowColor = mainColor;
-      ctx.shadowBlur = evade ? 16 : 11;
+      ctx.shadowColor = isPerfectZone ? COLOR_GOLD : COLOR_CRIMSON;
+      ctx.shadowBlur = isPerfectZone ? 20 : evade ? 16 : 12;
       ctx.fill();
 
       // Crisp inner hot white spearhead
       ctx.shadowBlur = 0;
-      ctx.fillStyle = flash ? '#ffffff' : 'rgba(255, 224, 228, 0.85)';
+      ctx.fillStyle = '#ffffff';
       ctx.beginPath();
-      ctx.moveTo(chevSize * 0.6, 0);
-      ctx.lineTo(-chevSize * 0.22, -chevSize * 0.26);
-      ctx.lineTo(-chevSize * 0.06, 0);
-      ctx.lineTo(-chevSize * 0.22, chevSize * 0.26);
+      ctx.moveTo(chevSize * 0.62, 0);
+      ctx.lineTo(-chevSize * 0.22, -chevSize * 0.28);
+      ctx.lineTo(-chevSize * 0.05, 0);
+      ctx.lineTo(-chevSize * 0.22, chevSize * 0.28);
       ctx.closePath();
       ctx.fill();
       ctx.restore();
 
-      // Clamped label pill inward from the chevron: "MSL 118m" or blazing crimson-gold "EVADE!"
-      const labelText = evade ? 'EVADE!' : `MSL ${distM}m`;
-      const lx = clamp(ex - cos * 34, 46, w - 46);
-      const ly = clamp(ey - sin * 26, 26, h - 26);
+      // Clamped label pill inward from the chevron: "MISSILE 140m" or blazing gold-white "★ PARRY 110m ★"
+      const labelText = isPerfectZone
+        ? `★ PARRY ${distM}m ★`
+        : `MISSILE ${distM}m`;
+      const lx = clamp(ex - cos * 42, 62, w - 62);
+      const ly = clamp(ey - sin * 28, 32, h - padBottom + 16);
 
       ctx.save();
-      if (evade) {
-        ctx.shadowColor = flash ? COLOR_GOLD : COLOR_CRIMSON;
-        ctx.shadowBlur = 12;
-      }
+      ctx.shadowColor = isPerfectZone ? COLOR_GOLD : isGoodZone ? COLOR_CYAN : COLOR_CRIMSON;
+      ctx.shadowBlur = isPerfectZone ? 16 : 10;
       this.drawPillBadge(
         ctx,
         lx,
         ly,
         labelText,
-        evade ? (flash ? '#ffffff' : COLOR_GOLD) : flash ? '#ffffff' : '#ff9ca6',
-        evade ? (flash ? COLOR_GOLD : COLOR_CRIMSON) : COLOR_CRIMSON,
-        evade ? '700 11px "Rajdhani", sans-serif' : '700 9.5px "JetBrains Mono", monospace',
-        evade ? 7.5 : 6,
-        evade ? 17 : 15,
+        isPerfectZone ? (flash ? '#ffffff' : COLOR_GOLD) : flash ? '#ffffff' : '#ffb8c0',
+        isPerfectZone ? (flash ? '#ffffff' : COLOR_GOLD) : isGoodZone ? COLOR_CYAN : COLOR_CRIMSON,
+        isPerfectZone ? '700 11px "Rajdhani", sans-serif' : '700 10px "JetBrains Mono", monospace',
+        isPerfectZone ? 8 : 7,
+        isPerfectZone ? 18 : 16,
       );
       ctx.restore();
     }
@@ -2906,9 +3097,31 @@ export class TacticalHUD {
     const hasKill = player.killConfirmTimer > 0.01;
     const hasHit = player.hitConfirmTimer > 0.01;
     const ventEnabled = this.mechanics.activeVent;
-    const isOvercharge = ventEnabled && player.overchargeTimer > 0.01;
+    const isOvercharge = player.overchargeTimer > 0.01;
     const isVentWindow = ventEnabled && player.ventWindowActive && !isOvercharge;
     const isVentJam = ventEnabled && player.ventFeedback === 'jam' && player.ventFeedbackTimer > 0.01;
+    const hasShieldShatter = this.crosshairShieldShatterTimer > 0.01;
+
+    // Electric cyan-white shield-shatter flash pulse on center crosshair!
+    if (hasShieldShatter) {
+      const st = clamp(this.crosshairShieldShatterTimer / 0.55, 0, 1);
+      const shatterR = 16 + (1 - st) * 44;
+      ctx.save();
+      ctx.strokeStyle = `rgba(56, 232, 255, ${(st * 0.92).toFixed(3)})`;
+      ctx.shadowColor = COLOR_CYAN;
+      ctx.shadowBlur = 18;
+      ctx.lineWidth = 3.2 * st + 0.8;
+      ctx.beginPath();
+      ctx.arc(0, 0, shatterR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(235, 252, 255, ${(st * 0.95).toFixed(3)})`;
+      ctx.lineWidth = 1.6 * st + 0.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 12 + (1 - st) * 22, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Perfect deflect ripple ring!
     if (this.mechanics.perfectDeflect && player.perfectDeflectTimer > 0.01) {
@@ -2947,17 +3160,19 @@ export class TacticalHUD {
     const br = isOvercharge ? 19.5 : 18;
     const arm = isOvercharge ? 7 : 6;
     const isOverheated = ventEnabled && player.laserOverheated && !isVentWindow;
-    const bracketColor = isOvercharge
+    const bracketColor = hasShieldShatter
       ? COLOR_CYAN_HYPER
-      : isVentJam
-        ? COLOR_AMBER
-        : isOverheated
-          ? COLOR_CRIMSON
-          : hasKill
+      : isOvercharge
+        ? COLOR_CYAN_HYPER
+        : isVentJam
+          ? COLOR_AMBER
+          : isOverheated
             ? COLOR_CRIMSON
-            : player.gridTimeActive
-              ? COLOR_GOLD
-              : 'rgba(238, 246, 255, 0.92)';
+            : hasKill
+              ? COLOR_CRIMSON
+              : player.gridTimeActive
+                ? COLOR_GOLD
+                : 'rgba(238, 246, 255, 0.92)';
 
     // Subtle smoked shadow behind crosshair for bright sunlit ocean/cloud readability
     ctx.strokeStyle = 'rgba(4, 10, 20, 0.55)';
@@ -2966,10 +3181,10 @@ export class TacticalHUD {
     ctx.stroke();
 
     ctx.strokeStyle = bracketColor;
-    ctx.lineWidth = isOvercharge ? 2 : 1.55;
-    if (isOvercharge || player.gridTimeActive) {
-      ctx.shadowColor = isOvercharge ? COLOR_CYAN : COLOR_GOLD;
-      ctx.shadowBlur = 12;
+    ctx.lineWidth = isOvercharge || hasShieldShatter ? 2 : 1.55;
+    if (isOvercharge || player.gridTimeActive || hasShieldShatter) {
+      ctx.shadowColor = isOvercharge || hasShieldShatter ? COLOR_CYAN : COLOR_GOLD;
+      ctx.shadowBlur = hasShieldShatter ? 16 : 12;
     }
     this.traceCrosshairBrackets(ctx, br, arm);
     ctx.stroke();
@@ -3258,16 +3473,31 @@ export class TacticalHUD {
       ctx.fillText('TARGET DESTROYED', 0, topCursorY + 2);
     }
 
-    // Hit / Kill confirmation X-ticks
-    if (hasHit || hasKill) {
-      const alpha = clamp(Math.max(player.hitConfirmTimer, player.killConfirmTimer), 0, 1);
-      const inner = hasKill ? 7 : 6;
-      const outer = hasKill ? 15 + (1 - alpha) * 6 : 12 + (1 - alpha) * 3;
-      ctx.strokeStyle = hasKill ? COLOR_CRIMSON : COLOR_ICE;
+    // Hit / Shield-Shatter / Kill confirmation X-ticks
+    if (hasHit || hasKill || hasShieldShatter) {
+      const shatterAlpha = hasShieldShatter
+        ? clamp(this.crosshairShieldShatterTimer / 0.55, 0, 1)
+        : 0;
+      const alpha = clamp(
+        Math.max(player.hitConfirmTimer, player.killConfirmTimer, shatterAlpha),
+        0,
+        1,
+      );
+      const inner = hasKill ? 7 : hasShieldShatter ? 7 : 6;
+      const outer = hasKill
+        ? 15 + (1 - alpha) * 6
+        : hasShieldShatter
+          ? 16 + (1 - shatterAlpha) * 8
+          : 12 + (1 - alpha) * 3;
+      ctx.strokeStyle = hasKill
+        ? COLOR_CRIMSON
+        : hasShieldShatter
+          ? COLOR_CYAN_HYPER
+          : COLOR_ICE;
       ctx.globalAlpha = alpha;
-      ctx.lineWidth = hasKill ? 2.4 : 1.7;
+      ctx.lineWidth = hasKill ? 2.4 : hasShieldShatter ? 2.6 : 1.7;
       ctx.shadowColor = hasKill ? COLOR_CRIMSON : COLOR_CYAN;
-      ctx.shadowBlur = hasKill ? 10 : 5;
+      ctx.shadowBlur = hasKill ? 10 : hasShieldShatter ? 14 : 5;
       ctx.beginPath();
       ctx.moveTo(-outer, -outer);
       ctx.lineTo(-inner, -inner);
@@ -3332,7 +3562,7 @@ export class TacticalHUD {
 
             <div class="hud-cruiser-block">
               <div class="hud-mini-header">
-                <span class="hud-mini-label">GSV REASONABLE FORCE</span>
+                <span class="hud-mini-label">CVN-77 REASONABLE FORCE</span>
                 <span class="hud-cruiser-pct hud-mono">100%</span>
               </div>
               <div class="hud-bar-track hud-cruiser-track">
@@ -3349,7 +3579,7 @@ export class TacticalHUD {
             </div>
 
             <div class="hud-boss-block" style="display:none">
-              <span class="hud-boss-name">VFP UNSOLICITED ADVICE // ACE</span>
+              <span class="hud-boss-name">ACE-1 UNSOLICITED ADVICE</span>
             </div>
 
             <div class="hud-sandbox-banner" style="display:none">
@@ -3581,7 +3811,7 @@ export class TacticalHUD {
           <div class="hud-title-eyebrow">
             <span class="hud-eyebrow-left">
               <span class="hud-mind-dot" aria-hidden="true"></span>
-              <span>ROU SUBTLETY OPTIONAL</span>
+              <span>F-9X SUBTLETY OPTIONAL</span>
             </span>
             <button type="button" class="hud-pwa-pill" data-action="install-pwa" style="display:none">
               <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -3593,16 +3823,16 @@ export class TacticalHUD {
             </button>
           </div>
           <h1 class="hud-title-wordmark">WING</h1>
-          <div class="hud-title-sub">VX-9 VALKYRIE // EMBEDDED SHIP MIND ONLINE</div>
+          <div class="hud-title-sub">F-9X VALKYRIE // EMBEDDED TACTICAL AI ONLINE</div>
           <p class="hud-title-premise">
-            Challenge an enemy Ace 1-on-1 or defend <strong>GSV Reasonable Force</strong> with your embedded Ship Mind.
+            Challenge an enemy Ace 1-on-1 or defend carrier <strong>CVN-77 Reasonable Force</strong> with your embedded flight AI.
           </p>
 
           <!-- Arena Selector 2-Pill -->
           <div class="hud-arena-selector" role="group" aria-label="Select Combat Arena">
             <button type="button" class="hud-arena-pill is-active" data-title-arena="orbital" aria-pressed="true">
               <span class="hud-arena-name">ORBITAL SPACE</span>
-              <span class="hud-arena-desc">Zero-G Cruiser Intercept</span>
+              <span class="hud-arena-desc">Zero-G Carrier Intercept</span>
             </button>
             <button type="button" class="hud-arena-pill" data-title-arena="planetary" aria-pressed="false">
               <span class="hud-arena-name">PLANETARY CANYON</span>
@@ -3655,7 +3885,7 @@ export class TacticalHUD {
         <div class="hud-debrief-card">
           <div class="hud-debrief-badge">WAVE 1 CLEARED</div>
           <h2 class="hud-debrief-title">INTERCEPT COMPLETE</h2>
-          <p class="hud-debrief-sub">GSV Reasonable Force perimeter held.</p>
+          <p class="hud-debrief-sub">CVN-77 Reasonable Force perimeter held.</p>
 
           <div class="hud-debrief-stats">
             <div class="hud-stat-cell">
@@ -3667,7 +3897,7 @@ export class TacticalHUD {
               <strong class="hud-stat-val hud-mono" data-stat="time">00:00</strong>
             </div>
             <div class="hud-stat-cell">
-              <span class="hud-stat-label" data-stat-label="cruiser">GSV HULL</span>
+              <span class="hud-stat-label" data-stat-label="cruiser">CARRIER HULL</span>
               <strong class="hud-stat-val hud-mono" data-stat="cruiser">100%</strong>
             </div>
             <div class="hud-stat-cell">
@@ -3706,7 +3936,7 @@ export class TacticalHUD {
           </div>
           <div class="hud-portrait-title">ROTATE TO LANDSCAPE</div>
           <p class="hud-portrait-desc">
-            ROU Subtlety Optional avionics and dual-thumb flight controls are tuned for widescreen landscape combat.
+            F-9X Subtlety Optional avionics and dual-thumb flight controls are tuned for widescreen landscape combat.
           </p>
           <button type="button" class="hud-cta hud-btn-secondary" data-action="dismiss-portrait">
             FLY IN PORTRAIT
