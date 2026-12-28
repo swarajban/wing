@@ -142,11 +142,6 @@ export class TacticalHUD {
   private readonly oobTextEl: HTMLElement;
   private readonly lowAltWarningEl: HTMLElement;
   private readonly rwrWarningEl: HTMLElement;
-  private readonly rwrTextEl: HTMLElement;
-  private readonly rwrSubEl: HTMLElement;
-  private readonly rwrFillEl: HTMLElement;
-  private readonly parryTrailEl: HTMLElement;
-  private readonly parryCursorEl: HTMLElement;
 
   // Top-right buttons
   private readonly audioBtn: HTMLButtonElement;
@@ -241,18 +236,6 @@ export class TacticalHUD {
   private lastRadioVisible = false;
   private lastOobVisible = false;
   private lastLowAltVisible = false;
-  private lastRwrMode:
-    | 'none'
-    | 'tracking'
-    | 'missile-approach'
-    | 'missile-good'
-    | 'missile-perfect'
-    | 'feedback-perfect'
-    | 'feedback-good'
-    | 'feedback-early' = 'none';
-  private lastRwrText = '';
-  private lastRwrSub = '';
-  private lastParryCursorPct = -1;
   private gStrainSmooth = 0;
   private animClock = 0;
   private paintRingSmooth = 0;
@@ -330,11 +313,6 @@ export class TacticalHUD {
     this.oobTextEl = this.q<HTMLElement>('.hud-oob-text');
     this.lowAltWarningEl = this.q<HTMLElement>('.hud-lowalt-warning');
     this.rwrWarningEl = this.q<HTMLElement>('.hud-rwr-warning');
-    this.rwrTextEl = this.q<HTMLElement>('.hud-rwr-text');
-    this.rwrSubEl = this.q<HTMLElement>('.hud-rwr-sub');
-    this.rwrFillEl = this.q<HTMLElement>('.hud-rwr-fill');
-    this.parryTrailEl = this.q<HTMLElement>('.hud-parry-trail');
-    this.parryCursorEl = this.q<HTMLElement>('.hud-parry-cursor');
 
     // Top-right buttons
     const tuneBtn = this.q<HTMLButtonElement>('.hud-btn-tune');
@@ -666,25 +644,8 @@ export class TacticalHUD {
       this.enemyShieldShatterTimers.clear();
       this.crosshairShieldShatterTimer = 0;
       this.updateVignette(player, mission, false);
-      if (this.lastRwrMode !== 'none') {
-        this.lastRwrMode = 'none';
-        this.lastRwrText = '';
-        this.lastRwrSub = '';
-        this.lastParryCursorPct = -1;
-        this.rwrWarningEl.classList.remove(
-          'is-visible',
-          'is-tracking',
-          'is-parry-active',
-          'is-missile',
-          'is-evade-good',
-          'is-evade-perfect',
-          'is-evade-now',
-          'is-feedback-perfect',
-          'is-feedback-good',
-          'is-feedback-early',
-        );
-      }
-      this.touchElements.rollBtn.classList.remove('is-evade-now', 'is-evade-good', 'is-evade-perfect');
+      this.updateRwrWarning();
+      this.touchElements.rollBtn.classList.remove('is-evade-now', 'is-evade-good', 'is-evade-perfect', 'is-threat-alert');
       this.touchElements.loopBtn.classList.remove('is-evade-now', 'is-evade-good', 'is-evade-perfect');
       this.touchElements.fireBtn.classList.remove('is-overcharged');
       this.overlayCtx.clearRect(0, 0, this.overlayW, this.overlayH);
@@ -983,118 +944,12 @@ export class TacticalHUD {
       this.lowAltWarningEl.classList.toggle('is-visible', showLowAlt);
     }
 
-    // Expedition 33 Parry + Gears Active Reload RWR Timing Gauge
-    const activeMissile = player.incomingMissileDist > 0;
-    const missileZone: 'none' | 'approach' | 'good' | 'perfect' = activeMissile
-      ? player.incomingMissileZone !== 'none'
-        ? player.incomingMissileZone
-        : player.incomingMissileEvadeNow
-          ? 'perfect'
-          : 'approach'
-      : 'none';
-    const anotherMissileUrgent =
-      activeMissile && (missileZone === 'good' || missileZone === 'perfect');
-    const showFeedbackStamp =
-      player.parryFeedbackTimer > 0 &&
-      player.parryFeedback !== 'none' &&
-      !anotherMissileUrgent;
+    this.updateRwrWarning();
+  }
 
-    let rwrMode:
-      | 'none'
-      | 'tracking'
-      | 'missile-approach'
-      | 'missile-good'
-      | 'missile-perfect'
-      | 'feedback-perfect'
-      | 'feedback-good'
-      | 'feedback-early' = 'none';
-    let rwrText = '';
-    let rwrSub = '';
-    let parryPos = -1;
-
-    if (showFeedbackStamp) {
-      parryPos = clamp(player.parryFeedbackPos, 0, 1);
-      if (player.parryFeedback === 'perfect') {
-        rwrMode = 'feedback-perfect';
-        rwrText = '★ PERFECT PARRY · MISSILE COUNTERED! ★';
-        rwrSub = '+50 BOOST · 4.5s OVERCHARGE · SHIELD SURGE';
-      } else if (player.parryFeedback === 'good') {
-        rwrMode = 'feedback-good';
-        rwrText = '✓ MISSILE EVADED · FLARE BREAK';
-        rwrSub = '+20 BOOST · MISSILE SPOOFED';
-      } else {
-        rwrMode = 'feedback-early';
-        rwrText = '✕ TOO EARLY · MISSILE RE-LOCKING';
-        rwrSub = 'WAIT FOR CYAN / GOLD ZONE';
-      }
-    } else if (activeMissile) {
-      const distM = Math.max(0, Math.round(player.incomingMissileDist));
-      parryPos = clamp(player.incomingMissileProgress, 0, 1);
-      if (missileZone === 'perfect') {
-        rwrMode = 'missile-perfect';
-        rwrText = '✦ PARRY NOW! · ROLL / LOOP ✦';
-        rwrSub = 'OVERCHARGE';
-      } else if (missileZone === 'good') {
-        rwrMode = 'missile-good';
-        rwrText = '⚡ TAP ROLL / LOOP · GOOD ⚡';
-        rwrSub = `${distM}m`;
-      } else {
-        rwrMode = 'missile-approach';
-        rwrText = `MISSILE INBOUND · ${distM}m`;
-        rwrSub = 'WAIT FOR ZONE';
-      }
-    } else if (player.enemyLockProgress > 0.12) {
-      rwrMode = 'tracking';
-      rwrText = '⚠ RADAR LOCK · PREPARE EVADE';
-      rwrSub = 'ROLL / LOOP';
-    }
-
-    if (rwrMode !== this.lastRwrMode) {
-      this.lastRwrMode = rwrMode;
-      const showParryGauge =
-        rwrMode === 'missile-approach' ||
-        rwrMode === 'missile-good' ||
-        rwrMode === 'missile-perfect' ||
-        rwrMode === 'feedback-perfect' ||
-        rwrMode === 'feedback-good' ||
-        rwrMode === 'feedback-early';
-      this.rwrWarningEl.classList.toggle('is-visible', rwrMode !== 'none');
-      this.rwrWarningEl.classList.toggle('is-tracking', rwrMode === 'tracking');
-      this.rwrWarningEl.classList.toggle('is-parry-active', showParryGauge);
-      this.rwrWarningEl.classList.toggle('is-missile', rwrMode === 'missile-approach');
-      this.rwrWarningEl.classList.toggle('is-evade-good', rwrMode === 'missile-good');
-      this.rwrWarningEl.classList.toggle('is-evade-perfect', rwrMode === 'missile-perfect');
-      this.rwrWarningEl.classList.toggle('is-evade-now', rwrMode === 'missile-perfect');
-      this.rwrWarningEl.classList.toggle('is-feedback-perfect', rwrMode === 'feedback-perfect');
-      this.rwrWarningEl.classList.toggle('is-feedback-good', rwrMode === 'feedback-good');
-      this.rwrWarningEl.classList.toggle('is-feedback-early', rwrMode === 'feedback-early');
-      if (rwrMode === 'none') {
-        this.lastParryCursorPct = -1;
-      }
-    }
-
-    if (rwrMode !== 'none') {
-      if (rwrText !== this.lastRwrText) {
-        this.lastRwrText = rwrText;
-        this.rwrTextEl.textContent = rwrText;
-      }
-      if (rwrSub !== this.lastRwrSub) {
-        this.lastRwrSub = rwrSub;
-        this.rwrSubEl.textContent = rwrSub;
-      }
-    }
-
-    if (rwrMode === 'tracking') {
-      const lockFill = clamp(player.enemyLockProgress, 0, 1);
-      this.rwrFillEl.style.transform = `scaleX(${lockFill.toFixed(3)})`;
-    } else if (parryPos >= 0) {
-      const pct = parryPos * 100;
-      if (Math.abs(pct - this.lastParryCursorPct) > 0.05) {
-        this.lastParryCursorPct = pct;
-        this.parryCursorEl.style.transform = `translateX(${pct.toFixed(2)}%)`;
-        this.parryTrailEl.style.transform = `scaleX(${parryPos.toFixed(4)})`;
-      }
-    }
+  private updateRwrWarning(): void {
+    // 2D horizontal parry bar & slow radar lock banner removed in favor of 3D in-world parry ring
+    this.rwrWarningEl.classList.remove('is-visible');
   }
 
   private updateBottomTelemetry(player: PlayerState, mission: MissionState): void {
@@ -1261,26 +1116,14 @@ export class TacticalHUD {
       'is-pressed',
       player.activeManeuver === 'roll_left' || player.activeManeuver === 'roll_right',
     );
-    this.touchElements.rollBtn.classList.toggle(
-      'is-threat-alert',
-      this.mechanics.perfectDeflect && player.threatIncoming,
-    );
-    const activeMissileZone =
-      player.incomingMissileDist > 0
-        ? player.incomingMissileZone !== 'none'
-          ? player.incomingMissileZone
-          : player.incomingMissileEvadeNow
-            ? 'perfect'
-            : 'approach'
-        : 'none';
-    const isEvadeGood = activeMissileZone === 'good';
-    const isEvadePerfect = activeMissileZone === 'perfect';
-    this.touchElements.rollBtn.classList.toggle('is-evade-good', isEvadeGood);
-    this.touchElements.loopBtn.classList.toggle('is-evade-good', isEvadeGood);
-    this.touchElements.rollBtn.classList.toggle('is-evade-perfect', isEvadePerfect);
-    this.touchElements.loopBtn.classList.toggle('is-evade-perfect', isEvadePerfect);
-    this.touchElements.rollBtn.classList.toggle('is-evade-now', isEvadePerfect);
-    this.touchElements.loopBtn.classList.toggle('is-evade-now', isEvadePerfect);
+    // Crisp instant gold-white glint ring on ROLL ONLY during the active parry window
+    const parryWindowActive =
+      player.incomingMissileZone === 'perfect' ||
+      player.incomingMissileZone === 'good' ||
+      player.threatIncoming;
+    this.touchElements.rollBtn.classList.toggle('is-evade-perfect', parryWindowActive);
+    this.touchElements.rollBtn.classList.remove('is-evade-good', 'is-evade-now', 'is-threat-alert');
+    this.touchElements.loopBtn.classList.remove('is-evade-good', 'is-evade-perfect', 'is-evade-now');
 
     // Mind Grid-Time button
     if (this.mechanics.gridTime) {
@@ -1591,17 +1434,10 @@ export class TacticalHUD {
       this.drawSwarmPaintRing(ctx, retX, retY, player, w, h);
     }
 
-    // 7. Incoming Threat Directional Danger Arcs + 3D Chasing Enemy Missile Trackers
+    // 7. Incoming Threat Directional Danger Arcs + Minimal Chasing Missile Edge Chevron
     if (threats.length > 0) {
       this.drawIncomingThreatArcs(ctx, retX, retY, threats);
-      this.drawIncomingMissileMarkers(
-        ctx,
-        threats,
-        camera,
-        w,
-        h,
-        player.incomingMissileZone,
-      );
+      this.drawIncomingMissileMarkers(ctx, threats, camera, w, h);
     }
 
     // 8. Lead aim pip & predictor tether
@@ -2810,61 +2646,23 @@ export class TacticalHUD {
     camera: THREE.PerspectiveCamera,
     w: number,
     h: number,
-    incomingMissileZone: PlayerState['incomingMissileZone'],
   ): void {
-    const isPerfectZone = incomingMissileZone === 'perfect';
-    const isGoodZone = incomingMissileZone === 'good';
-
     for (let i = 0; i < threats.length; i++) {
       const threat = threats[i];
       if (threat.kind !== 'missile') continue;
 
       const p = this.projectToScreen(threat.position, camera, w, h);
-      const distM = Math.max(0, Math.round(threat.distance));
-      const evade = threat.evadeNow || isPerfectZone || isGoodZone;
-      const flash = Math.sin(this.animClock * (isPerfectZone ? 30 : evade ? 24 : 16) + i * 1.1) > 0;
+      const pulse = Math.sin(this.animClock * 18 + i * 1.3);
 
       if (p.onScreen) {
+        // Minimal crisp pulsing crimson diamond pip on active in-view missile (no text pills)
         const mx = p.x;
         const my = p.y;
-        const pulse = Math.sin(this.animClock * (evade ? 24 : 16) + i * 1.4);
-        const r = (evade ? 10.5 : 8.5) + pulse * 1.5;
+        const r = 6.2 + pulse * 0.9;
 
         ctx.save();
-
-        // Pulsing outer alarm ring when inside the critical EVADE / PARRY window
-        if (evade) {
-          const ringColor = isPerfectZone
-            ? flash
-              ? '#ffffff'
-              : COLOR_GOLD
-            : flash
-              ? COLOR_CYAN_HYPER
-              : COLOR_CRIMSON;
-          const expandR = r + 5 + ((this.animClock * 24 + i * 3) % 12);
-          const expandAlpha = clamp(1 - (expandR - (r + 5)) / 12, 0.18, 0.96);
-
-          ctx.strokeStyle = ringColor;
-          ctx.globalAlpha = expandAlpha;
-          ctx.shadowColor = ringColor;
-          ctx.shadowBlur = 16;
-          ctx.lineWidth = 2.4;
-          ctx.beginPath();
-          ctx.arc(mx, my, expandR, 0, Math.PI * 2);
-          ctx.stroke();
-
-          ctx.globalAlpha = 0.95;
-          ctx.strokeStyle = flash ? '#ffffff' : isPerfectZone ? COLOR_GOLD : COLOR_CYAN;
-          ctx.lineWidth = 1.6;
-          ctx.beginPath();
-          ctx.arc(mx, my, r + 5.5, 0, Math.PI * 2);
-          ctx.stroke();
-        }
-
-        // Smoked dark backing outline for sunlit readability
-        ctx.globalAlpha = 1;
-        ctx.strokeStyle = 'rgba(10, 4, 8, 0.84)';
-        ctx.lineWidth = 4;
+        ctx.strokeStyle = 'rgba(10, 4, 8, 0.8)';
+        ctx.lineWidth = 3;
         ctx.beginPath();
         ctx.moveTo(mx, my - r);
         ctx.lineTo(mx + r, my);
@@ -2873,80 +2671,29 @@ export class TacticalHUD {
         ctx.closePath();
         ctx.stroke();
 
-        // Flashing crimson (or blazing gold-white during perfect parry) diamond
-        const strokeCol = isPerfectZone
-          ? flash
-            ? '#ffffff'
-            : COLOR_GOLD
-          : evade && flash
-            ? COLOR_CYAN_HYPER
-            : flash
-              ? '#ff99a4'
-              : COLOR_CRIMSON;
-        ctx.strokeStyle = strokeCol;
-        ctx.fillStyle = isPerfectZone
-          ? 'rgba(255, 212, 82, 0.36)'
-          : evade
-            ? 'rgba(255, 59, 78, 0.34)'
-            : 'rgba(255, 59, 78, 0.24)';
-        ctx.shadowColor = isPerfectZone ? COLOR_GOLD : COLOR_CRIMSON;
-        ctx.shadowBlur = isPerfectZone ? 18 : evade ? 15 : 11;
-        ctx.lineWidth = 2.2;
-        ctx.beginPath();
-        ctx.moveTo(mx, my - r);
-        ctx.lineTo(mx + r, my);
-        ctx.lineTo(mx, my + r);
-        ctx.lineTo(mx - r, my);
-        ctx.closePath();
+        ctx.strokeStyle = COLOR_CRIMSON;
+        ctx.fillStyle = 'rgba(255, 59, 78, 0.24)';
+        ctx.shadowColor = COLOR_CRIMSON;
+        ctx.shadowBlur = 9;
+        ctx.lineWidth = 1.8;
         ctx.fill();
         ctx.stroke();
 
-        // Hot center core pip
-        ctx.fillStyle = flash ? '#ffffff' : isPerfectZone ? COLOR_GOLD : COLOR_CRIMSON;
-        ctx.beginPath();
-        ctx.arc(mx, my, 2.3, 0, Math.PI * 2);
-        ctx.fill();
         ctx.shadowBlur = 0;
-
-        // Crisp distance tag + PARRY!/EVADE! micro-badge when critical
-        const distY = my - r - (evade ? 15 : 12);
-        this.drawPillBadge(
-          ctx,
-          mx,
-          distY,
-          `MISSILE ${distM}m`,
-          isPerfectZone ? '#ffffff' : evade && flash ? '#ffffff' : '#ffccd2',
-          isPerfectZone ? COLOR_GOLD : evade ? (flash ? COLOR_CYAN : COLOR_CRIMSON) : COLOR_CRIMSON,
-          '700 9.5px "JetBrains Mono", monospace',
-          5.5,
-          14,
-        );
-
-        if (evade) {
-          this.drawPillBadge(
-            ctx,
-            mx,
-            distY - 16,
-            isPerfectZone ? '★ PARRY! ★' : 'EVADE!',
-            flash ? '#ffffff' : isPerfectZone ? COLOR_GOLD : COLOR_CYAN_HYPER,
-            isPerfectZone ? COLOR_GOLD : COLOR_CYAN,
-            '700 10px "Rajdhani", sans-serif',
-            6.5,
-            15,
-          );
-        }
-
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(mx, my, 1.8, 0, Math.PI * 2);
+        ctx.fill();
         ctx.restore();
         continue;
       }
 
-      // Off-screen chasing enemy missile: camera-local direction so rear-tail missiles ALWAYS point accurately to bottom/rear edge!
+      // Off-screen chasing enemy missile: tiny crisp pulsing crimson chevron on screen edge (no text pill)
       const cx = w * 0.5;
       const cy = h * 0.5;
       _vDelta.copy(threat.position).sub(_vCamPos).applyQuaternion(_qInvCam);
       let dx = _vDelta.x;
       let dy = -_vDelta.y;
-      // When missile is behind camera (+Z in camera-local space), bias downward toward bottom-rear edge if near dead-six
       if (_vDelta.z > 0) {
         const lateralMag = Math.hypot(dx, dy);
         if (lateralMag < _vDelta.z * 0.45) {
@@ -2955,13 +2702,13 @@ export class TacticalHUD {
       }
       if (Math.hypot(dx, dy) < 0.01) {
         dx = 0;
-        dy = 1; // dead-six directly behind tail -> bottom edge
+        dy = 1;
       }
       const angle = Math.atan2(dy, dx);
 
-      const padX = Math.max(46, w * 0.062);
-      const padTop = Math.max(52, h * 0.11);
-      const padBottom = Math.max(108, h * 0.16);
+      const padX = Math.max(38, w * 0.05);
+      const padTop = Math.max(46, h * 0.095);
+      const padBottom = Math.max(96, h * 0.145);
       const cos = Math.cos(angle);
       const sin = Math.sin(angle);
       const rx = w * 0.5 - padX;
@@ -2972,87 +2719,36 @@ export class TacticalHUD {
 
       const ex = cx + cos * t;
       const ey = cy + sin * t;
-      const pulse = Math.sin(this.animClock * (isPerfectZone ? 30 : evade ? 24 : 16) + i * 1.3);
-      const chevSize = isPerfectZone ? 17 + pulse * 2.6 : evade ? 15.5 + pulse * 2.1 : 13.5 + pulse * 1.6;
-      const mainColor = isPerfectZone
-        ? flash
-          ? '#ffffff'
-          : COLOR_GOLD
-        : isGoodZone && flash
-          ? COLOR_CYAN_HYPER
-          : COLOR_CRIMSON;
+      const chevSize = 10.5 + pulse * 1.2;
 
       ctx.save();
       ctx.translate(ex, ey);
       ctx.rotate(angle);
 
-      // Pulsing outer alarm echo chevron so you feel a lethal missile screaming behind your tail
-      ctx.strokeStyle = isPerfectZone
-        ? flash
-          ? COLOR_GOLD
-          : '#ffffff'
-        : isGoodZone
-          ? COLOR_CYAN
-          : 'rgba(255, 59, 78, 0.85)';
-      ctx.lineWidth = isPerfectZone ? 2.8 : 2.1;
-      ctx.shadowColor = isPerfectZone ? COLOR_GOLD : COLOR_CRIMSON;
-      ctx.shadowBlur = isPerfectZone ? 18 : 12;
-      ctx.beginPath();
-      ctx.moveTo(-chevSize * 1.05, -chevSize * 0.68);
-      ctx.lineTo(-chevSize * 0.3, 0);
-      ctx.lineTo(-chevSize * 1.05, chevSize * 0.68);
-      ctx.stroke();
-
-      // Smoked dark backing stroke for contrast over bright skies
-      ctx.strokeStyle = 'rgba(10, 4, 8, 0.88)';
-      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = 'rgba(10, 4, 8, 0.86)';
+      ctx.lineWidth = 2.8;
       ctx.beginPath();
       ctx.moveTo(chevSize, 0);
-      ctx.lineTo(-chevSize * 0.65, -chevSize * 0.74);
+      ctx.lineTo(-chevSize * 0.65, -chevSize * 0.72);
       ctx.lineTo(-chevSize * 0.2, 0);
-      ctx.lineTo(-chevSize * 0.65, chevSize * 0.74);
+      ctx.lineTo(-chevSize * 0.65, chevSize * 0.72);
       ctx.closePath();
       ctx.stroke();
 
-      // Blazing pulsing crimson / gold-white chevron
-      ctx.fillStyle = mainColor;
-      ctx.shadowColor = isPerfectZone ? COLOR_GOLD : COLOR_CRIMSON;
-      ctx.shadowBlur = isPerfectZone ? 20 : evade ? 16 : 12;
+      ctx.fillStyle = COLOR_CRIMSON;
+      ctx.shadowColor = COLOR_CRIMSON;
+      ctx.shadowBlur = 10;
       ctx.fill();
 
-      // Crisp inner hot white spearhead
       ctx.shadowBlur = 0;
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
-      ctx.moveTo(chevSize * 0.62, 0);
-      ctx.lineTo(-chevSize * 0.22, -chevSize * 0.28);
-      ctx.lineTo(-chevSize * 0.05, 0);
-      ctx.lineTo(-chevSize * 0.22, chevSize * 0.28);
+      ctx.moveTo(chevSize * 0.58, 0);
+      ctx.lineTo(-chevSize * 0.2, -chevSize * 0.24);
+      ctx.lineTo(-chevSize * 0.04, 0);
+      ctx.lineTo(-chevSize * 0.2, chevSize * 0.24);
       ctx.closePath();
       ctx.fill();
-      ctx.restore();
-
-      // Clamped label pill inward from the chevron: "MISSILE 140m" or blazing gold-white "★ PARRY 110m ★"
-      const labelText = isPerfectZone
-        ? `★ PARRY ${distM}m ★`
-        : `MISSILE ${distM}m`;
-      const lx = clamp(ex - cos * 42, 62, w - 62);
-      const ly = clamp(ey - sin * 28, 32, h - padBottom + 16);
-
-      ctx.save();
-      ctx.shadowColor = isPerfectZone ? COLOR_GOLD : isGoodZone ? COLOR_CYAN : COLOR_CRIMSON;
-      ctx.shadowBlur = isPerfectZone ? 16 : 10;
-      this.drawPillBadge(
-        ctx,
-        lx,
-        ly,
-        labelText,
-        isPerfectZone ? (flash ? '#ffffff' : COLOR_GOLD) : flash ? '#ffffff' : '#ffb8c0',
-        isPerfectZone ? (flash ? '#ffffff' : COLOR_GOLD) : isGoodZone ? COLOR_CYAN : COLOR_CRIMSON,
-        isPerfectZone ? '700 11px "Rajdhani", sans-serif' : '700 10px "JetBrains Mono", monospace',
-        isPerfectZone ? 8 : 7,
-        isPerfectZone ? 18 : 16,
-      );
       ctx.restore();
     }
   }
@@ -3642,30 +3338,8 @@ export class TacticalHUD {
           <span>PULL UP // LOW ALT</span>
         </div>
 
-        <!-- Expedition 33 Parry + Gears Active Reload RWR Timing Gauge -->
-        <div class="hud-rwr-warning" role="alert" aria-live="assertive">
-          <div class="hud-rwr-header">
-            <span class="hud-rwr-text hud-mono">⚠ RADAR LOCK · PREPARE EVADE</span>
-            <span class="hud-rwr-sub hud-mono"></span>
-          </div>
-          <div class="hud-rwr-track" aria-hidden="true">
-            <div class="hud-rwr-fill"></div>
-          </div>
-          <div class="hud-parry-gauge" aria-hidden="true">
-            <div class="hud-parry-lane">
-              <div class="hud-parry-zone-good"></div>
-              <div class="hud-parry-zone-perfect"></div>
-              <div class="hud-parry-trail"></div>
-              <div class="hud-parry-burst"></div>
-              <div class="hud-parry-cursor"></div>
-            </div>
-            <div class="hud-parry-legend hud-mono">
-              <span class="hud-parry-lbl-wait">WAIT</span>
-              <span class="hud-parry-lbl-good">GOOD</span>
-              <span class="hud-parry-lbl-perfect">★ PARRY</span>
-            </div>
-          </div>
-        </div>
+        <!-- 2D RWR / Parry bar removed in favor of 3D in-world shrinking parry glint ring -->
+        <div class="hud-rwr-warning" aria-hidden="true"></div>
 
         <!-- Top-Right: Compact Flight Lab & Audio Controls -->
         <div class="hud-top-right">

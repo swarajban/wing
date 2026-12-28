@@ -242,14 +242,18 @@ const DEFLECT_QUIPS = [
 
 const PLAYER_LASER_SPEED = 460;
 const ENEMY_LASER_SPEED = 215;
-const ENEMY_TORPEDO_SPEED = 135;
-const ENEMY_MISSILE_SPEED = 136;
-const ENEMY_MISSILE_TURN_RATE = 3.25;
-const PARRY_TRACK_DURATION = 2.8;  // seconds (tti = 2.8s -> 0.0, tti = 0.0s -> 1.0)
-const PARRY_GOOD_START = 0.66;     // tti <= 0.95s
-const PARRY_PERFECT_START = 0.80;  // tti <= 0.56s
-const PARRY_PERFECT_END = 0.94;    // tti >= 0.17s (390ms Expedition-33 sweet spot)
-const DEFLECT_COUNTER_SPEED = 420;
+const ENEMY_TORPEDO_SPEED = 195;
+const ENEMY_MISSILE_SPEED = 162;
+const ENEMY_MISSILE_TURN_RATE = 3.6;
+const PARRY_WINDOW_DURATION = 0.72;  // seconds (tti = 0.72s -> 0.0, tti = 0.0s -> 1.0)
+const PARRY_PERFECT_PROGRESS = 0.22; // progress >= 0.22 (tti <= 0.56s) -> blinding white-gold + SHING!
+const BARREL_ROLL_PARRY_WINDOW = 0.32;
+const BARREL_ROLL_PARRY_RANGE = 105;
+const BARREL_ROLL_PARRY_TTI = 0.58;
+const BARREL_ROLL_LASER_RANGE = 48;
+const MISSILE_SPOOF_BREAK_RANGE = 135;
+const DEFLECT_TORPEDO_SPEED = 620;
+const DEFLECT_LASER_SPEED = 580;
 const CRUISER_FLAK_SPEED = 360;
 const MISSILE_SPEED = 295;
 const LIMPET_SPEED = 260;
@@ -1377,12 +1381,12 @@ export class CombatSystem {
   private multiKillCount = 0;
   private multiKillTimer = 0;
   private lockBeepTimer = 0;
-  private rwrHapticTimer = 0;
   private cruiserFlakTimer = 0.8;
   private sandboxRespawnTimer = 0;
   private prevCycleSpecial = false;
   private prevManeuver: ManeuverType = 'none';
   private rollElapsed = 99;
+  private rollBreakHandled = false;
   private deflectRewardCooldown = 0;
   private gridTimeDrainRate = 25;
   private loopQuipCooldown = 0;
@@ -1616,17 +1620,17 @@ export class CombatSystem {
       createPlasmaBoltMaterial(
         this.sharedTimeUniform,
         {
-          tipColor: new THREE.Vector3(0.95, 2.45, 4.2),
-          midColor: new THREE.Vector3(0.42, 0.95, 4.0),
-          tailColor: new THREE.Vector3(2.55, 0.36, 3.85),
-          coreColor: new THREE.Vector3(3.8, 4.0, 4.6),
-          auraIntensity: 1.25,
+          tipColor: new THREE.Vector3(4.4, 3.85, 1.6),
+          midColor: new THREE.Vector3(4.1, 2.55, 0.42),
+          tailColor: new THREE.Vector3(3.2, 1.15, 0.16),
+          coreColor: new THREE.Vector3(4.8, 4.65, 3.85),
+          auraIntensity: 1.32,
           waveSpeed: spec.waveSpeed,
-          pulseStrength: 1.35,
+          pulseStrength: 1.38,
           seed: spec.seed,
-          hueShift: spec.hueShift,
+          hueShift: spec.hueShift * 0.28,
           helixPitch: spec.helixPitch,
-          arcIntensity: 1.5,
+          arcIntensity: 1.55,
         },
         'wing_laser_rod_special',
       ),
@@ -1634,10 +1638,10 @@ export class CombatSystem {
     this.counterGlareMat = createTipGlareMaterial(
       this.sharedTimeUniform,
       0xffffff,
-      0x68f0ff,
-      3.25,
-      2.15,
-      0xc460ff,
+      0xffe066,
+      3.45,
+      2.25,
+      0xffaa28,
     );
 
     const flakBoltSpecs: Array<{
@@ -2007,12 +2011,12 @@ export class CombatSystem {
     this.multiKillCount = 0;
     this.multiKillTimer = 0;
     this.lockBeepTimer = 0;
-    this.rwrHapticTimer = 0;
     this.cruiserFlakTimer = 0.7;
     this.sandboxRespawnTimer = 0;
     this.prevCycleSpecial = false;
     this.prevManeuver = 'none';
     this.rollElapsed = 99;
+    this.rollBreakHandled = false;
     this.deflectRewardCooldown = 0;
     this.loopQuipCooldown = 2.0;
     this.ventQuipCooldown = 0;
@@ -2191,7 +2195,7 @@ export class CombatSystem {
       player.parryFeedback = 'none';
       player.parryFeedbackTimer = 0;
       player.parryFeedbackPos = 0;
-      this.updateProjectiles(step, realStep, player, tuning, cruiser, mission, false, terrainPushout);
+      this.updateProjectiles(step, realStep, player, cruiser, mission, false, terrainPushout);
       this.updateIonSparks(realStep);
       this.updatePickups(step, time, player, mission, false);
       return;
@@ -2204,7 +2208,7 @@ export class CombatSystem {
       }
     }
 
-    // Track maneuver timing (for Perfect Deflect window, Behind Enemy Lines missile break & loop quips)
+    // Track maneuver timing (Star Fox x Jedi barrel-roll deflect, missile break & loop quips)
     this.handleManeuverTracking(realStep, player, valkyrie, mission);
 
     // Ship Mind "Grid-Time" Overclock
@@ -2234,8 +2238,8 @@ export class CombatSystem {
     // Friendly Star Cruiser ambient point-defense flak (paused in pure 1v1 Duel)
     this.updateCruiserPointDefense(step, cruiser, mission);
 
-    // Move projectiles, resolve Perfect Deflects, hunter missiles & terrain collisions
-    this.updateProjectiles(step, realStep, player, tuning, cruiser, mission, true, terrainPushout);
+    // Move projectiles, resolve Barrel-Roll Deflects, hunter missiles & terrain collisions
+    this.updateProjectiles(step, realStep, player, cruiser, mission, true, terrainPushout);
 
     // Update trailing laser plasma ionization sparks
     this.updateIonSparks(realStep);
@@ -2388,18 +2392,12 @@ export class CombatSystem {
     valkyrie: ValkyrieRig,
     mission: MissionState,
   ): void {
+    let loopJustStarted = false;
     if (player.activeManeuver !== this.prevManeuver) {
       const wasNone = this.prevManeuver === 'none';
-      const inManeuver =
-        player.activeManeuver === 'loop' ||
-        player.activeManeuver === 'roll_left' ||
-        player.activeManeuver === 'roll_right';
-
-      if (inManeuver && wasNone) {
-        this.handleEnemyMissileEvasion(player, valkyrie);
-      }
 
       if (player.activeManeuver === 'loop') {
+        loopJustStarted = wasNone;
         if (this.loopQuipCooldown <= 0 && mission.radioTimer <= 0.2) {
           const line = LOOP_QUIPS[this.loopQuipIndex % LOOP_QUIPS.length];
           this.loopQuipIndex += 1;
@@ -2411,35 +2409,50 @@ export class CombatSystem {
         player.activeManeuver === 'roll_right'
       ) {
         this.rollElapsed = 0;
+        this.rollBreakHandled = false;
       }
       this.prevManeuver = player.activeManeuver;
     }
 
-    if (
+    const inRoll =
       player.activeManeuver === 'roll_left' ||
-      player.activeManeuver === 'roll_right'
-    ) {
+      player.activeManeuver === 'roll_right';
+
+    if (inRoll) {
+      if (this.rollElapsed <= BARREL_ROLL_PARRY_WINDOW) {
+        this.handleBarrelRollParry(player, valkyrie, mission, false);
+      } else if (!this.rollBreakHandled) {
+        this.rollBreakHandled = true;
+        this.tryBreakChasingMissiles(player, valkyrie);
+      }
       this.rollElapsed += realDt;
     } else {
+      if (loopJustStarted) {
+        const parried = this.handleBarrelRollParry(player, valkyrie, mission, true);
+        if (!parried) {
+          this.tryBreakChasingMissiles(player, valkyrie);
+        }
+      }
       this.rollElapsed = 99;
+      this.rollBreakHandled = false;
     }
   }
 
   private computeMissileTimeToImpact(
     p: Projectile,
     player: PlayerState,
-  ): { dist: number; tti: number } {
+  ): { dist: number; tti: number; closingSpeed: number } {
     this.tmpVecA.subVectors(player.position, p.position);
     const dist = this.tmpVecA.length();
     if (dist <= 0.1) {
-      return { dist: 0, tti: 0 };
+      return { dist: 0, tti: 0, closingSpeed: ENEMY_MISSILE_SPEED };
     }
     const toPlayerDir = this.tmpVecA.multiplyScalar(1 / dist);
-    const relClosing =
+    const closingSpeed =
       (p.velocity.x - player.velocity.x) * toPlayerDir.x +
       (p.velocity.y - player.velocity.y) * toPlayerDir.y +
       (p.velocity.z - player.velocity.z) * toPlayerDir.z;
-    const effectiveClosing = Math.max(45, relClosing);
+    const effectiveClosing = Math.max(45, closingSpeed);
     const surfaceDist = Math.max(0, dist - 7.5);
 
     const missileSpeed = p.velocity.length();
@@ -2453,56 +2466,115 @@ export class CombatSystem {
     const stunDelay = p.spoofStunTimer && p.spoofStunTimer > 0 ? p.spoofStunTimer : 0;
 
     const tti = surfaceDist / effectiveClosing + stunDelay + turnDelay;
-    return { dist, tti };
+    return { dist, tti, closingSpeed };
   }
 
-  private handleEnemyMissileEvasion(
+  private computeProjectileInterceptMetrics(
+    p: Projectile,
+    player: PlayerState,
+  ): {
+    dist: number;
+    closingSpeed: number;
+    projClosing: number;
+    tti: number;
+    missDist: number;
+  } {
+    this.tmpVecA.subVectors(player.position, p.position);
+    const dist = this.tmpVecA.length();
+    if (dist <= 0.1) {
+      const spd = p.velocity.length();
+      return { dist: 0, closingSpeed: spd, projClosing: spd, tti: 0, missDist: 0 };
+    }
+    const invDist = 1 / dist;
+    const dirX = this.tmpVecA.x * invDist;
+    const dirY = this.tmpVecA.y * invDist;
+    const dirZ = this.tmpVecA.z * invDist;
+    const projClosing = p.velocity.x * dirX + p.velocity.y * dirY + p.velocity.z * dirZ;
+    const closingSpeed =
+      (p.velocity.x - player.velocity.x) * dirX +
+      (p.velocity.y - player.velocity.y) * dirY +
+      (p.velocity.z - player.velocity.z) * dirZ;
+    const velSpeed = p.velocity.length();
+    const align = velSpeed > 0.1 ? THREE.MathUtils.clamp(projClosing / velSpeed, -1, 1) : 1;
+    const missDist = dist * Math.sqrt(Math.max(0, 1 - align * align));
+    const tti = closingSpeed > 20 ? Math.max(0, dist - 7.5) / closingSpeed : Infinity;
+    return { dist, closingSpeed, projClosing, tti, missDist };
+  }
+
+  private findCounterTarget(
+    ownerEnemyId: string | null,
+    playerPos: THREE.Vector3,
+    playerForward: THREE.Vector3,
+    preferFront: boolean,
+  ): EnemyEntity | null {
+    if (ownerEnemyId) {
+      const shooter = this.findEnemyById(ownerEnemyId);
+      if (shooter && shooter.alive && !shooter.dying) {
+        return shooter;
+      }
+    }
+
+    let bestFront: EnemyEntity | null = null;
+    let bestFrontDistSq = Infinity;
+    let bestAny: EnemyEntity | null = null;
+    let bestAnyDistSq = Infinity;
+
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
+      if (!e.alive || e.dying) continue;
+      this.tmpVecD.subVectors(e.position, playerPos);
+      const dSq = this.tmpVecD.lengthSq();
+      if (dSq < bestAnyDistSq) {
+        bestAnyDistSq = dSq;
+        bestAny = e;
+      }
+      if (preferFront && dSq > 1e-4) {
+        const dot = this.tmpVecD.dot(playerForward) / Math.sqrt(dSq);
+        if (dot > 0.15 && dSq < bestFrontDistSq) {
+          bestFrontDistSq = dSq;
+          bestFront = e;
+        }
+      }
+    }
+
+    return bestFront ?? bestAny;
+  }
+
+  private spawnMagnesiumFlares(
+    player: PlayerState,
+    valkyrie: ValkyrieRig,
+    offsets: Array<[number, number, number]>,
+    forwardStart = 1.4,
+  ): void {
+    const shipQuat = valkyrie.group.quaternion;
+    const right = this.tmpRight.set(1, 0, 0).applyQuaternion(shipQuat).normalize();
+    const up = this.tmpUp.set(0, 1, 0).applyQuaternion(shipQuat).normalize();
+    const fwd = this.tmpForward.set(0, 0, -1).applyQuaternion(shipQuat).normalize();
+
+    for (let f = 0; f < offsets.length; f++) {
+      const [latSpeed, vertSpeed, fwdSpeed] = offsets[f];
+      const lateralOffset = latSpeed === 0 ? 0 : latSpeed < 0 ? -2.8 : 2.8;
+      const flareOrigin = player.position
+        .clone()
+        .addScaledVector(fwd, forwardStart)
+        .addScaledVector(right, lateralOffset)
+        .addScaledVector(up, -0.5);
+      const flareVel = player.velocity
+        .clone()
+        .multiplyScalar(0.68)
+        .addScaledVector(right, latSpeed)
+        .addScaledVector(up, vertSpeed)
+        .addScaledVector(fwd, fwdSpeed);
+      this.vfx.spawnFlareDecoy(flareOrigin, flareVel);
+    }
+  }
+
+  private convertMissileToCounterParry(
+    p: Projectile,
+    missileIndex: number,
     player: PlayerState,
     valkyrie: ValkyrieRig,
   ): void {
-    // Find all active non-spoofed enemy hunter missiles
-    const chasingMissiles: Projectile[] = [];
-    let closestTti = Infinity;
-    for (let i = 0; i < this.projectiles.length; i++) {
-      const p = this.projectiles[i];
-      if (p.kind !== 'enemy_missile' || p.spoofed) continue;
-      chasingMissiles.push(p);
-      const { tti } = this.computeMissileTimeToImpact(p, player);
-      if (tti < closestTti) {
-        closestTti = tti;
-      }
-    }
-    if (chasingMissiles.length === 0) return;
-
-    // Evaluate both live progress and HUD-shown progress so what you SEE on the bar matches what you GET 100% faithfully
-    const liveProgress = THREE.MathUtils.clamp(
-      1 - closestTti / PARRY_TRACK_DURATION,
-      0,
-      1,
-    );
-    const hasShownProgress = player.incomingMissileDist >= 0;
-    const shownProgress = hasShownProgress ? player.incomingMissileProgress : liveProgress;
-
-    const shownInPerfect =
-      shownProgress >= PARRY_PERFECT_START && shownProgress <= PARRY_PERFECT_END;
-    const liveInPerfect =
-      liveProgress >= PARRY_PERFECT_START && liveProgress <= PARRY_PERFECT_END;
-    const shownInGood = shownProgress >= PARRY_GOOD_START;
-    const liveInGood = liveProgress >= PARRY_GOOD_START;
-
-    let outcome: 'perfect' | 'good' | 'early';
-    let progress: number;
-    if (shownInPerfect || liveInPerfect) {
-      outcome = 'perfect';
-      progress = shownInPerfect ? shownProgress : liveProgress;
-    } else if (shownInGood || liveInGood) {
-      outcome = 'good';
-      progress = shownInGood ? shownProgress : liveProgress;
-    } else {
-      outcome = 'early';
-      progress = shownProgress;
-    }
-
     const shipQuat = valkyrie.group.quaternion;
     const right = this.tmpRight.set(1, 0, 0).applyQuaternion(shipQuat).normalize();
     const up = this.tmpUp.set(0, 1, 0).applyQuaternion(shipQuat).normalize();
@@ -2516,228 +2588,353 @@ export class CombatSystem {
           : Math.random() < 0.5
             ? 1
             : -1;
+    const sideSign = missileIndex % 2 === 0 ? breakSide : -breakSide;
 
-    const spawnFlarePattern = (
-      offsets: Array<[number, number, number]>,
-      forwardStart = 0.8,
-    ) => {
-      for (let f = 0; f < offsets.length; f++) {
-        const [latSpeed, vertSpeed, fwdSpeed] = offsets[f];
-        const lateralOffset = latSpeed === 0 ? 0 : latSpeed < 0 ? -2.8 : 2.8;
-        const flareOrigin = player.position
-          .clone()
-          .addScaledVector(fwd, forwardStart)
-          .addScaledVector(right, lateralOffset)
-          .addScaledVector(up, -0.5);
-        const flareVel = player.velocity
-          .clone()
-          .multiplyScalar(0.68)
-          .addScaledVector(right, latSpeed)
-          .addScaledVector(up, vertSpeed)
-          .addScaledVector(fwd, fwdSpeed);
-        this.vfx.spawnFlareDecoy(flareOrigin, flareVel);
-      }
-    };
+    const counterTarget = this.findCounterTarget(p.ownerEnemyId, player.position, fwd, false);
 
-    if (outcome === 'perfect') {
-      // TIER 1 — EXPEDITION 33 PERFECT PARRY! Hijack & counter-launch enemy missile back at the Ace!
-      const shockOrigin = player.position.clone().addScaledVector(fwd, 5.5);
-      this.vfx.spawnDeflectRing(shockOrigin, fwd);
-      spawnFlarePattern(
-        [
-          [-38, 12, 42],
-          [38, 12, 42],
-          [-56, -12, 34],
-          [56, -12, 34],
-          [-26, 24, 48],
-          [26, 24, 48],
-        ],
-        2.4,
-      );
-      this.vfx.spawnImpactSparks(shockOrigin, 0xffe066, 28);
+    // Position right off wingtip and whip visibly forward across screen straight back at attacker!
+    p.position
+      .copy(player.position)
+      .addScaledVector(right, sideSign * (6.8 + missileIndex * 1.8))
+      .addScaledVector(up, 1.1 + (missileIndex % 2) * 0.9)
+      .addScaledVector(fwd, 4.2 + missileIndex * 2.2);
 
-      for (let i = 0; i < chasingMissiles.length; i++) {
-        const p = chasingMissiles[i];
-        const sideSign = i % 2 === 0 ? breakSide : -breakSide;
+    const counterDir = this.tmpVecB
+      .copy(fwd)
+      .addScaledVector(right, sideSign * 0.12)
+      .addScaledVector(up, 0.06)
+      .normalize();
+    const counterSpeed = Math.max(MISSILE_SPEED * 1.12, player.speed + 230);
 
-        // Lock the hijacked counter-missile straight back onto the Ace who fired it (or closest alive hostile)
-        let counterTarget: EnemyEntity | null = p.ownerEnemyId
-          ? this.findEnemyById(p.ownerEnemyId)
-          : null;
-        if (!counterTarget || !counterTarget.alive || counterTarget.dying) {
-          counterTarget = null;
-          let bestDistSq = Infinity;
-          for (let eIdx = 0; eIdx < this.enemies.length; eIdx++) {
-            const candidate = this.enemies[eIdx];
-            if (!candidate.alive || candidate.dying) continue;
-            const dSq = candidate.position.distanceToSquared(player.position);
-            if (dSq < bestDistSq) {
-              bestDistSq = dSq;
-              counterTarget = candidate;
-            }
-          }
-        }
+    p.kind = 'missile';
+    p.counterParried = true;
+    p.ownerEnemyId = null;
+    p.targetId = counterTarget ? counterTarget.id : null;
+    p.damage = 68;
+    p.shieldDamageMult = 1.35;
+    p.spoofed = false;
+    p.spoofStunTimer = 0;
+    p.flybyPlayed = true;
+    p.stage2Ignited = true;
+    p.age = 0.25;
+    p.lifetime = counterTarget ? 4.6 : 0.65;
+    p.velocity.copy(counterDir).multiplyScalar(counterSpeed);
+    p.mesh.position.copy(p.position);
+    p.mesh.quaternion.setFromUnitVectors(this.unitY, counterDir);
 
-        // Whip visibly past the player's wingtip into front view, then arc blazingly back onto the Ace!
-        p.position
-          .copy(player.position)
-          .addScaledVector(right, sideSign * (7.0 + i * 2.0))
-          .addScaledVector(up, 1.2 + (i % 2) * 1.1)
-          .addScaledVector(fwd, 4.0 + i * 2.5);
+    const tailPos = this.tmpVecC.copy(p.position).addScaledVector(counterDir, -2.5);
+    if (p.ribbon) {
+      this.resetMissileRibbon(p.ribbon, tailPos, true);
+    }
+    this.vfx.spawnImpactSparks(p.position, 0xffe478, 18);
+    this.announcedThreatIds.delete(p.id);
+  }
 
-        const counterDir = this.tmpVecB
-          .copy(fwd)
-          .addScaledVector(right, sideSign * 0.14)
-          .addScaledVector(up, 0.08)
-          .normalize();
-        const counterSpeed = Math.max(MISSILE_SPEED * 1.05, player.speed + 215);
+  private convertShotToGoldenCounter(
+    p: Projectile,
+    player: PlayerState,
+    playerForward: THREE.Vector3,
+  ): void {
+    this.announcedThreatIds.delete(p.id);
+    const isTorpedo = p.kind === 'enemy_torpedo';
+    const incomingKind: ShieldHitKind = isTorpedo ? 'torpedo' : 'laser';
 
-        p.kind = 'missile';
-        p.counterParried = true;
-        p.ownerEnemyId = null;
-        p.targetId = counterTarget ? counterTarget.id : null;
-        p.damage = 58;
-        p.shieldDamageMult = 1.25;
-        p.spoofed = false;
-        p.spoofStunTimer = 0;
-        p.flybyPlayed = true;
-        p.stage2Ignited = true;
-        p.age = 0.25;
-        p.lifetime = counterTarget ? 4.6 : 0.52;
-        p.velocity.copy(counterDir).multiplyScalar(counterSpeed);
-        p.mesh.position.copy(p.position);
-        p.mesh.quaternion.setFromUnitVectors(this.unitY, counterDir);
+    const attacker = this.findCounterTarget(
+      p.ownerEnemyId,
+      player.position,
+      playerForward,
+      isTorpedo,
+    );
 
-        const tailPos = this.tmpVecC.copy(p.position).addScaledVector(counterDir, -2.5);
-        if (p.ribbon) {
-          this.resetMissileRibbon(p.ribbon, tailPos, true);
-        }
-        this.vfx.spawnImpactSparks(p.position, 0xffe478, 18);
-        this.announcedThreatIds.delete(p.id);
-      }
+    const counterDir = this.tmpVecA;
+    if (attacker) {
+      counterDir.subVectors(attacker.position, p.position).normalize();
+    } else {
+      counterDir.copy(p.velocity).negate().normalize();
+    }
 
-      // 65ms crisp Expedition-33 micro-hitstop + massive skill reward
-      player.hitstopTimer = Math.max(player.hitstopTimer, 0.065);
-      player.boostEnergy = Math.min(100, player.boostEnergy + 50);
-      player.shieldRegenDelay = 0;
-      player.shield = Math.min(player.maxShield, player.shield + 28);
-      player.overchargeTimer = Math.max(player.overchargeTimer, 4.5);
+    // Swap mesh to a blazing HDR white-gold hyper-velocity Counter-Bolt!
+    this.combatRoot.remove(p.mesh);
+    const group = new THREE.Group();
+    const lenScale = (isTorpedo ? 1.18 : 0.96) + Math.random() * 0.18;
+    const radScale = (isTorpedo ? 1.24 : 0.96) + Math.random() * 0.14;
 
-      player.parryFeedback = 'perfect';
-      player.parryFeedbackTimer = 1.6;
-      player.parryFeedbackPos = progress;
+    this.lastCounterBoltIdx = this.pickVariantIndex(
+      this.counterBoltMats.length,
+      this.lastCounterBoltIdx,
+    );
+    const counterSparkPalette = [0xffe478, 0xffcc42, 0xfff3b8];
+    const sparkColor = counterSparkPalette[this.lastCounterBoltIdx % counterSparkPalette.length];
 
-      this.audio.playPerfectParry();
-      this.audio.playMissileFlyby();
-      this.onHaptic?.('evade');
-      this.onCameraShake(0.46);
-      this.triggerCallout(player, '★ PERFECT PARRY · MISSILE COUNTERED! ★', 'amber', 1.6);
-    } else if (outcome === 'good') {
-      // TIER 2 — GOOD EVADE · Visible blazing wingtip flyby + mid-air detonation ahead of your canopy!
-      spawnFlarePattern(
-        [
-          [-34, 8, 36],
-          [34, 8, 36],
-          [-52, -10, 28],
-          [52, -10, 28],
-          [-22, -22, 22],
-          [22, -22, 22],
-        ],
-        1.6,
-      );
-      this.vfx.spawnImpactSparks(
-        player.position.clone().addScaledVector(fwd, 3.0),
-        0xffe6a8,
-        16,
-      );
+    const bolt = new THREE.Mesh(
+      this.counterBoltGeo,
+      this.counterBoltMats[this.lastCounterBoltIdx],
+    );
+    bolt.scale.set(radScale, lenScale, radScale);
+    bolt.rotation.y = Math.random() * Math.PI * 2;
 
-      for (let i = 0; i < chasingMissiles.length; i++) {
-        const p = chasingMissiles[i];
-        const sideSign = i % 2 === 0 ? breakSide : -breakSide;
+    const tipGlare = new THREE.Mesh(this.heavyTipGlareGeo, this.counterGlareMat);
+    tipGlare.position.set(0, 32.0 * 0.46 * lenScale, 0);
+    tipGlare.scale.setScalar((isTorpedo ? 1.28 : 0.96) + Math.random() * 0.24);
+    tipGlare.rotation.set(
+      (Math.random() - 0.5) * 0.24,
+      Math.random() * Math.PI * 2,
+      (Math.random() - 0.5) * 0.42,
+    );
+    group.add(bolt);
+    group.add(tipGlare);
+    group.position.copy(p.position);
+    group.quaternion.setFromUnitVectors(this.unitY, counterDir);
+    this.combatRoot.add(group);
 
-        // Sling-whip the spoofed missile right past your wingtip forward across your view!
-        p.position
-          .copy(player.position)
-          .addScaledVector(right, sideSign * (8.5 + i * 2.2))
-          .addScaledVector(up, 1.5 + (i % 2) * 1.1)
-          .addScaledVector(fwd, -14.0 - i * 3.0);
+    const counterSpeed = isTorpedo ? DEFLECT_TORPEDO_SPEED : DEFLECT_LASER_SPEED;
+    p.mesh = group;
+    p.kind = 'deflected_counter';
+    p.velocity.copy(counterDir).multiplyScalar(counterSpeed);
+    p.age = 0;
+    p.lifetime = 3.0;
+    p.damage = isTorpedo ? 75 : 32;
+    p.shieldDamageMult = isTorpedo ? 1.5 : 1.35;
+    p.targetId = attacker ? attacker.id : null;
+    p.ownerEnemyId = null;
+    p.ringA = undefined;
+    p.ringB = undefined;
+    p.boltHalfLength = 32.0 * 0.46 * lenScale;
+    p.sparkColor = sparkColor;
 
-        const flybyDir = this.tmpVecB
-          .copy(fwd)
-          .addScaledVector(right, sideSign * 0.16)
-          .addScaledVector(up, 0.05)
-          .normalize();
-        const flybySpeed = player.speed + 195;
+    this.vfx.spawnImpactSparks(p.position, 0xffe066, isTorpedo ? 20 : 12);
 
-        p.spoofed = true;
-        p.spoofStunTimer = 0;
-        p.flybyPlayed = true;
-        p.lifetime = p.age + 0.48 + i * 0.06;
-        p.velocity.copy(flybyDir).multiplyScalar(flybySpeed);
-        p.mesh.position.copy(p.position);
-        p.mesh.quaternion.setFromUnitVectors(this.unitY, flybyDir);
+    // Light up Valkyrie's living shield at the localized parry angle!
+    this.computeLocalizedShieldHit(
+      player.position,
+      player.quaternion,
+      p.position,
+      p.position,
+      this.valkyrieShieldRadii,
+      this.tmpHitSurface,
+      this.tmpHitNormal,
+    );
+    this.currentValkyrie?.triggerShieldHit(this.tmpHitNormal, incomingKind);
+  }
 
-        const tailPos = this.tmpVecC.copy(p.position).addScaledVector(flybyDir, -2.8);
-        if (p.ribbon) {
-          this.resetMissileRibbon(p.ribbon, tailPos, false);
-        }
-        this.vfx.spawnImpactSparks(
-          player.position.clone().addScaledVector(right, sideSign * 7.5).addScaledVector(fwd, 2.5),
-          0xff9442,
-          14,
+  private grantDeflectFlowPayoff(
+    player: PlayerState,
+    valkyrie: ValkyrieRig | null,
+    mission: MissionState,
+    reflectedMissile: boolean,
+  ): void {
+    const fwd = this.getForwardVector(player.quaternion, this.tmpForward);
+
+    if (this.deflectRewardCooldown <= 0) {
+      this.deflectRewardCooldown = 0.35;
+
+      // Crisp 48ms impact hitstop
+      player.hitstopTimer = Math.max(player.hitstopTimer, 0.048);
+
+      // Blazing golden shock-ring + impact sparks (+ 4 quick magnesium flares if missile)
+      this.vfx.spawnDeflectRing(player.position, fwd);
+      this.vfx.spawnImpactSparks(player.position, 0xffe066, 22);
+      if (reflectedMissile && valkyrie) {
+        this.spawnMagnesiumFlares(
+          player,
+          valkyrie,
+          [
+            [-36, 10, 38],
+            [36, 10, 38],
+            [-50, -10, 30],
+            [50, -10, 30],
+          ],
+          2.0,
         );
       }
 
-      player.boostEnergy = Math.min(100, player.boostEnergy + 20);
-      player.parryFeedback = 'good';
-      player.parryFeedbackTimer = 1.25;
-      player.parryFeedbackPos = progress;
+      // Drive 3D Valkyrie ring shock-burst & crisp 0.25s post-fx flash
+      player.parryFeedback = 'perfect';
+      player.parryFeedbackTimer = 0.45;
+      player.parryFeedbackPos = player.incomingMissileProgress;
+      player.perfectDeflectTimer = 0.45;
 
-      this.audio.playGoodEvade();
-      this.audio.playMissileFlyby();
+      // Jedi / Sekiro metallic CLANG-BOOM + haptic + punchy shake
+      this.audio.playPerfectParry();
+      if (reflectedMissile) {
+        this.audio.playMissileFlyby();
+      }
       this.onHaptic?.('evade');
-      this.onCameraShake(0.24);
-      this.triggerCallout(player, '✓ MISSILE EVADED · FLARE BREAK', 'cyan', 1.2);
-    } else {
-      // TIER 3 — EARLY · Weak decoy puff, missile veers briefly & loops back for a clean second pass!
-      spawnFlarePattern(
-        [
-          [-28, -14, -10],
-          [28, -14, -10],
-        ],
-        -2.0,
-      );
-      this.vfx.spawnImpactSparks(
-        player.position.clone().addScaledVector(fwd, -4.0),
-        0xffd28a,
-        6,
-      );
+      this.onCameraShake(0.30);
 
-      for (let i = 0; i < chasingMissiles.length; i++) {
-        const p = chasingMissiles[i];
-        p.spoofStunTimer = 0.85;
-        p.parryCuePlayed = false;
-        p.loopBackCount = (p.loopBackCount ?? 0) + 1;
-        if (p.loopBackCount === 1) {
-          p.lifetime = Math.max(p.lifetime, p.age + 3.4);
+      // Instant flow rewards: +35 Boost, shield regen kickstart (+18 shield), 3.0s Golden Overcharge
+      player.boostEnergy = Math.min(100, player.boostEnergy + 35);
+      player.shieldRegenDelay = 0;
+      player.shield = Math.min(player.maxShield, player.shield + 18);
+      player.shieldFlash = 0.85;
+      player.overchargeTimer = Math.max(player.overchargeTimer, 3.0);
+      player.mindSync = Math.min(100, player.mindSync + 20);
+
+      // Minimal zero-clutter 1-word callout
+      this.triggerCallout(player, reflectedMissile ? 'PARRY!' : 'DEFLECT!', 'amber', 0.72);
+
+      if (this.deflectQuipCooldown <= 0 && mission.radioTimer <= 0.35) {
+        const line = DEFLECT_QUIPS[this.deflectQuipIndex % DEFLECT_QUIPS.length];
+        this.deflectQuipIndex += 1;
+        this.setRadio(mission, SPEAKER_MIND, line, 3.6);
+        this.deflectQuipCooldown = 12;
+      }
+    } else if (reflectedMissile) {
+      // If a laser deflected earlier in the same roll, still pop missile flares & upgrade callout!
+      if (valkyrie) {
+        this.spawnMagnesiumFlares(
+          player,
+          valkyrie,
+          [
+            [-36, 10, 38],
+            [36, 10, 38],
+            [-50, -10, 30],
+            [50, -10, 30],
+          ],
+          2.0,
+        );
+      }
+      this.audio.playMissileFlyby();
+      this.triggerCallout(player, 'PARRY!', 'amber', 0.72);
+    }
+  }
+
+  private handleBarrelRollParry(
+    player: PlayerState,
+    valkyrie: ValkyrieRig,
+    mission: MissionState,
+    missilesOnly: boolean,
+  ): boolean {
+    const playerForward = this.getForwardVector(player.quaternion, this.tmpForward).clone();
+    let deflectedAny = false;
+    let reflectedMissile = false;
+    let missileIndex = 0;
+
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const p = this.projectiles[i];
+
+      if (p.kind === 'enemy_missile' && !p.spoofed) {
+        const { dist, tti, closingSpeed } = this.computeMissileTimeToImpact(p, player);
+        if (dist <= BARREL_ROLL_PARRY_RANGE || (closingSpeed > 20 && tti <= BARREL_ROLL_PARRY_TTI)) {
+          this.convertMissileToCounterParry(p, missileIndex, player, valkyrie);
+          missileIndex += 1;
+          reflectedMissile = true;
+          deflectedAny = true;
         }
-
-        const dir = this.tmpVecB.copy(p.velocity).normalize();
-        const sideSign = i % 2 === 0 ? breakSide : -breakSide;
-        dir
-          .addScaledVector(right, sideSign * 0.48)
-          .addScaledVector(up, -0.32)
-          .normalize();
-        p.velocity.copy(dir).multiplyScalar(ENEMY_MISSILE_SPEED);
+        continue;
       }
 
-      player.parryFeedback = 'early';
-      player.parryFeedbackTimer = 1.05;
-      player.parryFeedbackPos = progress;
+      if (missilesOnly) continue;
 
-      this.audio.playFlarePop();
-      this.triggerCallout(player, '✕ TOO EARLY · WAIT FOR GOLD!', 'amber', 1.0);
+      if (p.kind === 'enemy_torpedo') {
+        const { dist, closingSpeed, projClosing, tti, missDist } =
+          this.computeProjectileInterceptMetrics(p, player);
+        const withinParry =
+          dist <= BARREL_ROLL_LASER_RANGE ||
+          ((closingSpeed > 20 || projClosing > 20) &&
+            missDist <= 48 &&
+            (dist <= BARREL_ROLL_PARRY_RANGE || tti <= BARREL_ROLL_PARRY_TTI));
+        if (withinParry) {
+          this.convertShotToGoldenCounter(p, player, playerForward);
+          deflectedAny = true;
+        }
+      } else if (p.kind === 'enemy_laser') {
+        const { dist, projClosing } = this.computeProjectileInterceptMetrics(p, player);
+        if (dist <= BARREL_ROLL_LASER_RANGE && (projClosing > 0 || dist <= 22)) {
+          this.convertShotToGoldenCounter(p, player, playerForward);
+          deflectedAny = true;
+        }
+      }
     }
+
+    if (deflectedAny) {
+      this.grantDeflectFlowPayoff(player, valkyrie, mission, reflectedMissile);
+    }
+    return deflectedAny;
+  }
+
+  private tryBreakChasingMissiles(
+    player: PlayerState,
+    valkyrie: ValkyrieRig,
+  ): void {
+    const chasingMissiles: Projectile[] = [];
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const p = this.projectiles[i];
+      if (p.kind !== 'enemy_missile' || p.spoofed) continue;
+      if (p.position.distanceTo(player.position) <= MISSILE_SPOOF_BREAK_RANGE) {
+        chasingMissiles.push(p);
+      }
+    }
+    if (chasingMissiles.length === 0) return;
+
+    // Pop 5 crisp magnesium flares & spoof chasing missile cleanly past wingtip (zero nag text!)
+    this.spawnMagnesiumFlares(
+      player,
+      valkyrie,
+      [
+        [-34, 8, 34],
+        [34, 8, 34],
+        [-50, -10, 26],
+        [50, -10, 26],
+        [0, -22, 20],
+      ],
+      1.6,
+    );
+
+    const shipQuat = valkyrie.group.quaternion;
+    const right = this.tmpRight.set(1, 0, 0).applyQuaternion(shipQuat).normalize();
+    const up = this.tmpUp.set(0, 1, 0).applyQuaternion(shipQuat).normalize();
+    const fwd = this.tmpForward.set(0, 0, -1).applyQuaternion(shipQuat).normalize();
+    const breakSide =
+      player.activeManeuver === 'roll_left'
+        ? 1
+        : player.activeManeuver === 'roll_right'
+          ? -1
+          : Math.random() < 0.5
+            ? 1
+            : -1;
+
+    for (let i = 0; i < chasingMissiles.length; i++) {
+      const p = chasingMissiles[i];
+      const sideSign = i % 2 === 0 ? breakSide : -breakSide;
+
+      p.position
+        .copy(player.position)
+        .addScaledVector(right, sideSign * (8.5 + i * 2.2))
+        .addScaledVector(up, 1.4 + (i % 2) * 1.0)
+        .addScaledVector(fwd, -12.0 - i * 2.5);
+
+      const flybyDir = this.tmpVecB
+        .copy(fwd)
+        .addScaledVector(right, sideSign * 0.16)
+        .addScaledVector(up, 0.05)
+        .normalize();
+      const flybySpeed = player.speed + 195;
+
+      p.spoofed = true;
+      p.spoofStunTimer = 0;
+      p.flybyPlayed = true;
+      p.lifetime = p.age + 0.48 + i * 0.06;
+      p.velocity.copy(flybyDir).multiplyScalar(flybySpeed);
+      p.mesh.position.copy(p.position);
+      p.mesh.quaternion.setFromUnitVectors(this.unitY, flybyDir);
+
+      const tailPos = this.tmpVecC.copy(p.position).addScaledVector(flybyDir, -2.8);
+      if (p.ribbon) {
+        this.resetMissileRibbon(p.ribbon, tailPos, false);
+      }
+      this.vfx.spawnImpactSparks(
+        player.position.clone().addScaledVector(right, sideSign * 7.5).addScaledVector(fwd, 2.5),
+        0xff9442,
+        12,
+      );
+      this.announcedThreatIds.delete(p.id);
+    }
+
+    this.audio.playFlarePop();
+    this.audio.playMissileFlyby();
+    this.onHaptic?.('evade');
+    this.onCameraShake(0.20);
   }
 
   private updateGridTime(
@@ -4603,7 +4800,7 @@ export class CombatSystem {
       stunnedTimer: 0,
       stunSparkTimer: 0,
       fireCooldown: 1.2,
-      torpedoCooldown: 2.8,
+      torpedoCooldown: 2.0,
       flareCooldown: 1.5,
       burstRemaining: 0,
       burstTimer: 0,
@@ -4724,7 +4921,7 @@ export class CombatSystem {
         stunnedTimer: 0,
         stunSparkTimer: 0,
         fireCooldown: 1.4 + Math.random() * 1.4,
-        torpedoCooldown: 4.5 + Math.random() * 2.5,
+        torpedoCooldown: 2.2 + Math.random() * 2.0,
         flareCooldown: 9.0,
         burstRemaining: 0,
         burstTimer: 0,
@@ -4806,7 +5003,7 @@ export class CombatSystem {
         stunnedTimer: 0,
         stunSparkTimer: 0,
         fireCooldown: 1.3,
-        torpedoCooldown: 3.2,
+        torpedoCooldown: 2.2,
         flareCooldown: 2.0,
         burstRemaining: 0,
         burstTimer: 0,
@@ -5292,12 +5489,12 @@ export class CombatSystem {
         !this.isLineOfSightOccluded(enemy.position, player.position, terrainPushout);
 
       if (hasClearBead) {
-        enemy.lockOnPlayer = Math.min(1, enemy.lockOnPlayer + dt / 2.35);
+        enemy.lockOnPlayer = Math.min(1, enemy.lockOnPlayer + dt / 0.95);
         if (enemy.lockOnPlayer >= 1.0) {
           enemy.lockOnPlayer = 0;
           enemy.hunterMissileCooldown = enemy.isAceDuel
-            ? 5.2 + Math.random() * 1.4
-            : 9.0 + Math.random() * 3.0;
+            ? 4.8 + Math.random() * 1.4
+            : 8.5 + Math.random() * 2.8;
           const muzzle = enemy.rig.getMuzzleWorldPosition();
           const launchDir = this.tmpVecC.subVectors(player.position, muzzle).normalize();
 
@@ -5312,19 +5509,20 @@ export class CombatSystem {
                 .addScaledVector(sideVec, sideSign * 1.15)
                 .addScaledVector(refUp, 0.36)
                 .normalize();
-              initialArcTimer = 0.38;
+              initialArcTimer = 0.34;
             } else {
               launchDir
                 .addScaledVector(sideVec, sideSign * 0.42)
                 .addScaledVector(refUp, 0.16)
                 .normalize();
-              initialArcTimer = 0.14;
+              initialArcTimer = 0.12;
             }
           }
 
           enemy.rig.triggerMuzzleFlash();
           this.spawnEnemyHunterMissile(muzzle, launchDir, enemy.id, initialArcTimer);
           this.audio.playMissileLaunch(0);
+          this.audio.playThreatWarning();
         }
       } else {
         enemy.lockOnPlayer = Math.max(0, enemy.lockOnPlayer - dt * 2.4);
@@ -5333,14 +5531,14 @@ export class CombatSystem {
       enemy.lockOnPlayer = Math.max(0, enemy.lockOnPlayer - dt * 2.4);
     }
 
-    // 2. Telegraphed Crimson Plasma Torpedo (~4.5s for Ace Duel, ~5.5s for raiders)
+    // 2. Fast, Bright Crimson Plasma Torpedoes (~3.2s Ace, ~4.0s Bandits) for regular Star Fox x Jedi deflects!
     enemy.torpedoCooldown -= dt;
     if (enemy.torpedoCooldown <= 0 && enemy.aiState !== 'evade') {
       const toPlayer = this.tmpVecB.subVectors(player.position, enemy.position);
       const distPlayer = toPlayer.length();
-      const maxTorpRange = enemy.isAceDuel ? 520 : 460;
-      const minAlign = enemy.isAceDuel ? 0.62 : 0.72;
-      if (distPlayer < maxTorpRange && distPlayer > 50) {
+      const maxTorpRange = enemy.isAceDuel ? 540 : 500;
+      const minAlign = enemy.isAceDuel ? 0.56 : 0.64;
+      if (distPlayer < maxTorpRange && distPlayer > 65) {
         const alignment = toPlayer.dot(enemyForward) / distPlayer;
         if (alignment > minAlign) {
           const muzzle = enemy.rig.getMuzzleWorldPosition();
@@ -5348,8 +5546,8 @@ export class CombatSystem {
           enemy.rig.triggerMuzzleFlash();
           this.spawnEnemyTorpedo(muzzle, dir, enemy.id);
           enemy.torpedoCooldown = enemy.isAceDuel
-            ? 4.1 + Math.random() * 0.8
-            : 5.2 + Math.random() * 1.4;
+            ? 2.9 + Math.random() * 0.9
+            : 3.5 + Math.random() * 1.4;
           if (distPlayer < maxTorpRange) {
             this.audio.playEnemyLaser();
           }
@@ -5471,17 +5669,15 @@ export class CombatSystem {
     worldDt: number,
     realDt: number,
     player: PlayerState,
-    tuning: FlightTuning,
     cruiser: StarCruiserRig,
     mission: MissionState,
     resolveHits: boolean,
     terrainPushout?: TerrainPushoutFn,
   ): void {
-    const playerForward = this.getForwardVector(player.quaternion, this.tmpForward);
+    const playerForward = this.getForwardVector(player.quaternion, this.tmpForward).clone();
     const inRoll =
       player.activeManeuver === 'roll_left' || player.activeManeuver === 'roll_right';
-    const inPerfectWindow =
-      tuning.mechanics.perfectDeflect && inRoll && this.rollElapsed <= 0.38;
+    const inParryWindow = inRoll && this.rollElapsed <= BARREL_ROLL_PARRY_WINDOW;
 
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i];
@@ -5806,54 +6002,51 @@ export class CombatSystem {
         }
       }
 
-      // Deflected Supercharged Counter-Shot light homing back to attacker!
+      // Deflected White-Gold Counter-Bolt hyper-velocity homing back to shooter!
       if (p.kind === 'deflected_counter') {
         if (p.targetId) {
           const target = this.findEnemyById(p.targetId);
           if (target && target.alive && !target.dying) {
             const desiredDir = this.tmpVecB.subVectors(target.position, p.position).normalize();
+            const currentSpeed = Math.max(DEFLECT_LASER_SPEED, p.velocity.length());
             const currentDir = this.tmpVecC.copy(p.velocity).normalize();
-            currentDir.lerp(desiredDir, Math.min(1, 5.5 * pDt)).normalize();
-            p.velocity.copy(currentDir).multiplyScalar(DEFLECT_COUNTER_SPEED);
+            currentDir.lerp(desiredDir, Math.min(1, 7.5 * pDt)).normalize();
+            p.velocity.copy(currentDir).multiplyScalar(currentSpeed);
             p.mesh.quaternion.setFromUnitVectors(this.unitY, currentDir);
           }
         }
         p.trailTimer -= pDt;
         if (p.trailTimer <= 0) {
-          p.trailTimer = 0.024;
-          this.vfx.spawnMissileTrail(p.position, 0x4ef8ff);
+          p.trailTimer = 0.022;
+          this.vfx.spawnMissileTrail(p.position, 0xffe066);
           this.spawnLaserIonSparks(
             p.position,
             p.velocity,
             p.boltHalfLength ?? 14.5,
-            p.sparkColor ?? 0x88d8ff,
+            p.sparkColor ?? 0xffe478,
             Math.random() < 0.5 ? 2 : 1,
             true,
           );
         }
       }
 
-      // Incoming Enemy Homing Torpedo (dodgeable via ROLL, LOOP, or breaking its 65° seeker cone!)
+      // Incoming Enemy Plasma Torpedo (195 u/s glowing crimson orb — bat back with Barrel-Roll or dodge with LOOP!)
       if (p.kind === 'enemy_torpedo') {
         const distToPlayer = p.position.distanceTo(player.position);
-        const isEvadingManeuver = inRoll || player.activeManeuver === 'loop';
 
         if (p.targetId !== 'evaded') {
           const desiredDir = this.tmpVecB.subVectors(player.position, p.position).normalize();
           const currentDir = this.tmpVecC.copy(p.velocity).normalize();
           const dot = THREE.MathUtils.clamp(currentDir.dot(desiredDir), -1, 1);
 
-          // Break lock on ROLL/LOOP within 130u (when not already reflecting via Perfect Deflect) or past 65° seeker cone!
+          // Break lock on LOOP within 130u or past 65° seeker cone (never prematurely on ROLL so you can bat it back!)
           if (
-            (isEvadingManeuver && distToPlayer < 130 && (!inPerfectWindow || distToPlayer > 55)) ||
+            (player.activeManeuver === 'loop' && distToPlayer < 130) ||
             dot < Math.cos(THREE.MathUtils.degToRad(65))
           ) {
             p.targetId = 'evaded';
-            if (distToPlayer < 145) {
-              this.triggerCallout(player, 'TORPEDO EVADED!', 'emerald', 1.1);
-            }
           } else {
-            const maxTurn = 1.75 * pDt;
+            const maxTurn = 1.55 * pDt;
             const ang = Math.acos(dot);
             if (ang > 0.001) {
               currentDir.lerp(desiredDir, Math.min(1, maxTurn / ang)).normalize();
@@ -6028,12 +6221,12 @@ export class CombatSystem {
               this.triggerCallout(
                 player,
                 p.counterParried
-                  ? '★ COUNTER-PARRY IMPACT! ★'
+                  ? 'COUNTER HIT!'
                   : this.recentMissileHitCount >= 2
                     ? 'SWARM HIT!'
                     : 'MISSILE IMPACT!',
                 'amber',
-                p.counterParried ? 1.35 : 1.15,
+                p.counterParried ? 0.9 : 1.15,
               );
 
               this.damageEnemy(
@@ -6063,18 +6256,20 @@ export class CombatSystem {
                 }
               }
             } else if (p.kind === 'deflected_counter') {
-              this.vfx.spawnExplosion(impactPoint, 1.15, 0x8c72ff);
-              this.audio.playExplosion(0.95);
-              this.onCameraShake(0.35);
+              const isHeavyTorp = p.damage >= 70;
+              this.vfx.spawnExplosion(impactPoint, isHeavyTorp ? 1.45 : 0.95, 0xffd24c);
+              this.vfx.spawnImpactSparks(impactPoint, 0xffe478, isHeavyTorp ? 22 : 14);
+              this.audio.playExplosion(isHeavyTorp ? 1.15 : 0.85);
+              this.onCameraShake(isHeavyTorp ? 0.40 : 0.24);
               this.damageEnemy(
                 enemy,
                 p.damage,
-                1.3,
+                p.shieldDamageMult,
                 player,
                 mission,
                 true,
                 impactPoint,
-                'laser',
+                isHeavyTorp ? 'missile' : 'laser',
               );
             } else {
               if (enemy.shield > 0) {
@@ -6202,6 +6397,15 @@ export class CombatSystem {
           hit = true;
         } else if (
           !p.spoofed &&
+          inParryWindow &&
+          this.currentValkyrie &&
+          p.position.distanceTo(player.position) <= BARREL_ROLL_PARRY_RANGE
+        ) {
+          this.convertMissileToCounterParry(p, 0, player, this.currentValkyrie);
+          this.grantDeflectFlowPayoff(player, this.currentValkyrie, mission, true);
+          continue;
+        } else if (
+          !p.spoofed &&
           this.segmentHitsSphere(prevPos, p.position, player.position, 7.5)
         ) {
           this.computeSegmentSphereHitPoint(
@@ -6238,14 +6442,13 @@ export class CombatSystem {
           player.position,
           directHitRadius,
         );
+        const deflectRadius =
+          p.kind === 'enemy_torpedo' ? BARREL_ROLL_PARRY_RANGE : BARREL_ROLL_LASER_RANGE;
 
-        // PERFECT DEFLECT BARREL ROLL (first 0.38s within 55u OR direct strike during roll!)
-        if (
-          tuning.mechanics.perfectDeflect &&
-          inRoll &&
-          ((inPerfectWindow && distToPlayer <= 55) || struckShip)
-        ) {
-          this.executePerfectDeflect(p, player, playerForward, mission);
+        // ALWAYS-ACTIVE Star Fox x Jedi Barrel-Roll Deflection!
+        if (inRoll && ((inParryWindow && distToPlayer <= deflectRadius) || struckShip)) {
+          this.convertShotToGoldenCounter(p, player, playerForward);
+          this.grantDeflectFlowPayoff(player, this.currentValkyrie, mission, false);
           continue;
         }
 
@@ -6261,26 +6464,12 @@ export class CombatSystem {
           const hitKind: ShieldHitKind =
             p.kind === 'enemy_torpedo' ? 'torpedo' : 'laser';
 
-          if (inRoll) {
-            // Classic Star Fox fallback roll deflection when perfectDeflect toggle is off
-            this.vfx.spawnImpactSparks(impactPoint, 0x5beeff, 13);
-            this.audio.playShieldHit(false);
-            p.velocity.negate();
-            p.velocity.x += (Math.random() - 0.5) * 140;
-            p.velocity.y += (Math.random() - 0.5) * 140;
-            p.velocity.z += (Math.random() - 0.5) * 140;
-            p.kind = 'cruiser_flak';
-            p.lifetime = Math.min(p.lifetime, p.age + 0.45);
-            const deflectedDir = this.tmpVecA.copy(p.velocity).normalize();
-            p.mesh.quaternion.setFromUnitVectors(this.unitY, deflectedDir);
-          } else {
-            if (p.kind === 'enemy_torpedo') {
-              this.vfx.spawnExplosion(impactPoint, 1.15, 0xff2b55);
-              this.audio.playExplosion(0.9);
-            }
-            this.applyPlayerDamage(p.damage, impactPoint, player, mission, hitKind);
-            hit = true;
+          if (p.kind === 'enemy_torpedo') {
+            this.vfx.spawnExplosion(impactPoint, 1.15, 0xff2b55);
+            this.audio.playExplosion(0.9);
           }
+          this.applyPlayerDamage(p.damage, impactPoint, player, mission, hitKind);
+          hit = true;
         } else if (
           this.segmentHitsSphere(
             prevPos,
@@ -6434,129 +6623,8 @@ export class CombatSystem {
     }
   }
 
-  private executePerfectDeflect(
-    p: Projectile,
-    player: PlayerState,
-    playerForward: THREE.Vector3,
-    mission: MissionState,
-  ): void {
-    this.announcedThreatIds.delete(p.id);
-    const incomingKind: ShieldHitKind =
-      p.kind === 'enemy_torpedo' ? 'torpedo' : 'laser';
-
-    // Pick attacker (or nearest alive enemy) to return fire straight back at them!
-    let attacker: EnemyEntity | null = p.ownerEnemyId
-      ? this.findEnemyById(p.ownerEnemyId)
-      : null;
-    if (!attacker || !attacker.alive || attacker.dying) {
-      let bestDist = Infinity;
-      for (let i = 0; i < this.enemies.length; i++) {
-        const e = this.enemies[i];
-        if (!e.alive || e.dying) continue;
-        const d = e.position.distanceTo(player.position);
-        if (d < bestDist) {
-          bestDist = d;
-          attacker = e;
-        }
-      }
-    }
-
-    const counterDir = this.tmpVecA;
-    if (attacker) {
-      counterDir.subVectors(attacker.position, p.position).normalize();
-    } else {
-      counterDir.copy(p.velocity).negate().normalize();
-    }
-
-    // Swap mesh to a blazing HDR supercharged blue-violet counter light-rod (unique pre-compiled variant!)
-    this.combatRoot.remove(p.mesh);
-    const group = new THREE.Group();
-    const lenScale = 0.92 + Math.random() * 0.22;
-    const radScale = 0.94 + Math.random() * 0.16;
-
-    this.lastCounterBoltIdx = this.pickVariantIndex(
-      this.counterBoltMats.length,
-      this.lastCounterBoltIdx,
-    );
-    const counterSparkPalette = [0x68f4ff, 0x9c82ff, 0xd46cff];
-    const sparkColor = counterSparkPalette[this.lastCounterBoltIdx % counterSparkPalette.length];
-
-    const bolt = new THREE.Mesh(
-      this.counterBoltGeo,
-      this.counterBoltMats[this.lastCounterBoltIdx],
-    );
-    bolt.scale.set(radScale, lenScale, radScale);
-    bolt.rotation.y = Math.random() * Math.PI * 2;
-
-    const tipGlare = new THREE.Mesh(this.heavyTipGlareGeo, this.counterGlareMat);
-    tipGlare.position.set(0, 32.0 * 0.46 * lenScale, 0);
-    const glareScale = 0.9 + Math.random() * 0.3;
-    tipGlare.scale.setScalar(glareScale);
-    tipGlare.rotation.set(
-      (Math.random() - 0.5) * 0.24,
-      Math.random() * Math.PI * 2,
-      (Math.random() - 0.5) * 0.42,
-    );
-    group.add(bolt);
-    group.add(tipGlare);
-    group.position.copy(p.position);
-    group.quaternion.setFromUnitVectors(this.unitY, counterDir);
-    this.combatRoot.add(group);
-
-    p.mesh = group;
-    p.kind = 'deflected_counter';
-    p.velocity.copy(counterDir).multiplyScalar(DEFLECT_COUNTER_SPEED);
-    p.age = 0;
-    p.lifetime = 3.0;
-    p.damage = 55;
-    p.shieldDamageMult = 1.3;
-    p.targetId = attacker ? attacker.id : null;
-    p.ownerEnemyId = null;
-    p.ringA = undefined;
-    p.ringB = undefined;
-    p.boltHalfLength = 32.0 * 0.46 * lenScale;
-    p.sparkColor = sparkColor;
-
-    this.vfx.spawnImpactSparks(p.position, 0x4ef8ff, 18);
-
-    // Light up Valkyrie's living shield at the localized parry angle!
-    this.computeLocalizedShieldHit(
-      player.position,
-      player.quaternion,
-      p.position,
-      p.position,
-      this.valkyrieShieldRadii,
-      this.tmpHitSurface,
-      this.tmpHitNormal,
-    );
-    this.currentValkyrie?.triggerShieldHit(this.tmpHitNormal, incomingKind);
-
-    // Grant visceral hitstop + shield/boost/sync rewards once per roll burst
-    if (this.deflectRewardCooldown <= 0) {
-      this.deflectRewardCooldown = 0.28;
-      player.hitstopTimer = 0.065;
-      player.perfectDeflectTimer = 1.0;
-      player.shield = Math.min(player.maxShield, player.shield + 35);
-      player.shieldFlash = 1.0;
-      player.boostEnergy = Math.min(100, player.boostEnergy + 30);
-      player.mindSync = Math.min(100, player.mindSync + 28);
-
-      this.vfx.spawnDeflectRing(player.position, playerForward);
-      this.audio.playPerfectDeflect();
-      this.onCameraShake(0.36);
-      this.triggerCallout(player, 'PERFECT DEFLECT! +35 SHD', 'cyan', 1.45);
-
-      if (this.deflectQuipCooldown <= 0 && mission.radioTimer <= 0.35) {
-        const line = DEFLECT_QUIPS[this.deflectQuipIndex % DEFLECT_QUIPS.length];
-        this.deflectQuipIndex += 1;
-        this.setRadio(mission, SPEAKER_MIND, line, 3.6);
-        this.deflectQuipCooldown = 10;
-      }
-    }
-  }
-
   private updateIncomingThreats(realDt: number, player: PlayerState): void {
-    // Tick down held parry result stamp timer on HUD gauge
+    // Tick down brief deflect shock-burst timer (drives 3D Valkyrie ring + crisp 0.25s post-fx flash)
     if (player.parryFeedbackTimer > 0) {
       player.parryFeedbackTimer = Math.max(0, player.parryFeedbackTimer - realDt);
       if (player.parryFeedbackTimer <= 0) {
@@ -6564,25 +6632,35 @@ export class CombatSystem {
       }
     }
 
-    const prevMissileDist = player.incomingMissileDist;
     this.incomingThreats.length = 0;
-    let hasDeflectable = false;
-    let closestMissile: Projectile | null = null;
-    let closestMissileDist = Infinity;
-    let closestMissileTti = Infinity;
+    let closestAnyMissileDist = Infinity;
+    let closestImminent: Projectile | null = null;
+    let closestImminentTti = Infinity;
+    let closestImminentDist = Infinity;
+    let closestImminentProgress = 0;
 
     for (let i = 0; i < this.projectiles.length; i++) {
       const p = this.projectiles[i];
 
       if (p.kind === 'enemy_missile') {
         if (p.spoofed) continue;
-        const { dist, tti: timeToImpact } = this.computeMissileTimeToImpact(p, player);
-        const rawProg = THREE.MathUtils.clamp(
-          1 - timeToImpact / PARRY_TRACK_DURATION,
-          0,
-          1,
-        );
-        const evadeNow = rawProg >= PARRY_GOOD_START;
+        const { dist, tti: timeToImpact, closingSpeed } = this.computeMissileTimeToImpact(p, player);
+        if (dist < closestAnyMissileDist) {
+          closestAnyMissileDist = dist;
+        }
+
+        const isImminent =
+          closingSpeed > 20 && (timeToImpact <= PARRY_WINDOW_DURATION || dist <= 155);
+        const progress = isImminent
+          ? THREE.MathUtils.clamp(
+              Math.max(
+                1 - timeToImpact / PARRY_WINDOW_DURATION,
+                dist <= 155 ? (1 - dist / 155) * 0.55 : 0,
+              ),
+              0,
+              1,
+            )
+          : 0;
 
         this.incomingThreats.push({
           id: p.id,
@@ -6590,124 +6668,111 @@ export class CombatSystem {
           kind: 'missile',
           timeToImpact,
           distance: dist,
-          evadeNow,
-          deflectable: false,
+          evadeNow: isImminent && progress >= PARRY_PERFECT_PROGRESS,
+          deflectable: isImminent,
         });
 
         if (
-          timeToImpact < closestMissileTti ||
-          (timeToImpact === closestMissileTti && dist < closestMissileDist)
+          isImminent &&
+          (timeToImpact < closestImminentTti ||
+            (timeToImpact === closestImminentTti && dist < closestImminentDist))
         ) {
-          closestMissile = p;
-          closestMissileDist = dist;
-          closestMissileTti = timeToImpact;
+          closestImminent = p;
+          closestImminentTti = timeToImpact;
+          closestImminentDist = dist;
+          closestImminentProgress = progress;
         }
         continue;
       }
 
-      if (p.kind !== 'enemy_laser' && p.kind !== 'enemy_torpedo') continue;
+      if (p.kind === 'enemy_torpedo') {
+        const { dist, closingSpeed, projClosing, tti: timeToImpact, missDist } =
+          this.computeProjectileInterceptMetrics(p, player);
+        if (dist < 0.5) continue;
 
-      this.tmpVecA.subVectors(player.position, p.position);
-      const dist = this.tmpVecA.length();
-      if (dist > 160 || dist < 0.5) continue;
+        const headingToward = projClosing > 20 && (missDist <= 44 || dist <= 48);
+        const isImminent =
+          headingToward &&
+          closingSpeed > 20 &&
+          (timeToImpact <= PARRY_WINDOW_DURATION || dist <= 155);
+        const progress = isImminent
+          ? THREE.MathUtils.clamp(
+              Math.max(
+                1 - timeToImpact / PARRY_WINDOW_DURATION,
+                dist <= 155 ? (1 - dist / 155) * 0.55 : 0,
+              ),
+              0,
+              1,
+            )
+          : 0;
 
-      const closingSpeed = p.velocity.dot(this.tmpVecA) / dist;
-      if (closingSpeed <= 18) continue;
+        if (headingToward && dist <= 185) {
+          this.incomingThreats.push({
+            id: p.id,
+            position: p.position.clone(),
+            kind: 'torpedo',
+            timeToImpact,
+            distance: dist,
+            evadeNow: isImminent && progress >= PARRY_PERFECT_PROGRESS,
+            deflectable: isImminent,
+          });
+        }
 
-      const timeToImpact = dist / closingSpeed;
-      const deflectable = (dist <= 135 && timeToImpact < 0.72) || dist <= 58;
-      if (deflectable) {
-        hasDeflectable = true;
+        if (
+          isImminent &&
+          (timeToImpact < closestImminentTti ||
+            (timeToImpact === closestImminentTti && dist < closestImminentDist))
+        ) {
+          closestImminent = p;
+          closestImminentTti = timeToImpact;
+          closestImminentDist = dist;
+          closestImminentProgress = progress;
+        }
+        continue;
       }
 
-      this.incomingThreats.push({
-        id: p.id,
-        position: p.position.clone(),
-        kind: p.kind === 'enemy_torpedo' ? 'torpedo' : 'bolt',
-        timeToImpact,
-        distance: dist,
-        evadeNow: false,
-        deflectable,
-      });
+      if (p.kind === 'enemy_laser') {
+        const { dist, closingSpeed, tti: timeToImpact } =
+          this.computeProjectileInterceptMetrics(p, player);
+        if (dist > 110 || dist < 0.5 || closingSpeed <= 20) continue;
 
-      // Audio chirp warning on newly incoming plasma torpedoes
-      if (
-        p.kind === 'enemy_torpedo' &&
-        deflectable &&
-        !this.announcedThreatIds.has(p.id)
-      ) {
-        this.announcedThreatIds.add(p.id);
-        this.audio.playThreatWarning();
+        this.incomingThreats.push({
+          id: p.id,
+          position: p.position.clone(),
+          kind: 'bolt',
+          timeToImpact,
+          distance: dist,
+          evadeNow: false,
+          deflectable: dist <= BARREL_ROLL_LASER_RANGE,
+        });
       }
     }
 
-    player.threatIncoming = hasDeflectable;
+    if (closestImminent !== null) {
+      const zone: 'approach' | 'perfect' =
+        closestImminentProgress >= PARRY_PERFECT_PROGRESS ? 'perfect' : 'approach';
+      closestImminent.parryApproachSmooth = closestImminentProgress;
 
-    if (closestMissile !== null) {
-      const rawProgress = THREE.MathUtils.clamp(
-        1 - closestMissileTti / PARRY_TRACK_DURATION,
-        0,
-        1,
-      );
-      const progress =
-        prevMissileDist < 0
-          ? rawProgress
-          : THREE.MathUtils.lerp(
-              player.incomingMissileProgress,
-              rawProgress,
-              1 - Math.exp(-14 * realDt),
-            );
-      closestMissile.parryApproachSmooth = progress;
-
-      let zone: 'approach' | 'good' | 'perfect';
-      if (progress >= PARRY_PERFECT_START && progress <= PARRY_PERFECT_END) {
-        zone = 'perfect';
-      } else if (progress >= PARRY_GOOD_START) {
-        zone = 'good';
-      } else {
-        zone = 'approach';
-      }
-
-      player.incomingMissileDist = closestMissileDist;
-      player.incomingMissileProgress = progress;
-      player.incomingMissileTti = closestMissileTti;
+      player.incomingMissileProgress = closestImminentProgress;
+      player.incomingMissileTti = closestImminentTti;
+      player.incomingMissileDist = closestImminentDist;
       player.incomingMissileZone = zone;
-      player.incomingMissileEvadeNow = zone === 'good' || zone === 'perfect';
+      player.incomingMissileEvadeNow = zone === 'perfect';
+      player.threatIncoming = zone === 'perfect';
 
-      // Expedition 33 Signature Sweet-Spot Cue
-      if (zone === 'perfect' && !closestMissile.parryCuePlayed) {
-        closestMissile.parryCuePlayed = true;
+      // One crisp crystalline SHING! glint per incoming missile or torpedo entering white-gold parry zone
+      if (zone === 'perfect' && !closestImminent.parryCuePlayed) {
+        closestImminent.parryCuePlayed = true;
         this.audio.playParryCue();
       }
     } else {
-      player.incomingMissileDist = -1;
       player.incomingMissileProgress = 0;
       player.incomingMissileZone = 'none';
       player.incomingMissileTti = -1;
       player.incomingMissileEvadeNow = false;
-    }
-
-    if (player.incomingMissileDist > 0) {
-      const urgency = THREE.MathUtils.clamp(
-        1 - (player.incomingMissileDist - 40) / 260,
-        0,
-        1,
-      );
-      this.audio.playRwrWarning('missile', urgency);
-      if (player.incomingMissileEvadeNow) {
-        this.rwrHapticTimer -= realDt;
-        if (this.rwrHapticTimer <= 0) {
-          this.onHaptic?.('rwrAlarm');
-          this.rwrHapticTimer = 0.22;
-        }
-      } else {
-        this.rwrHapticTimer = 0;
-      }
-    } else {
-      this.rwrHapticTimer = 0;
-      if (player.enemyLockProgress > 0.15) {
-        this.audio.playRwrWarning('tracking', player.enemyLockProgress);
-      }
+      player.threatIncoming = false;
+      player.incomingMissileDist =
+        closestAnyMissileDist < Infinity ? closestAnyMissileDist : -1;
     }
   }
 

@@ -213,7 +213,7 @@ const FilmicLensShader = {
       // Delicate optical lens corner falloff
       col *= (1.0 - r2 * uVignette);
 
-      // Expedition-33 golden parry sweet-spot tension & perfect-parry release pulse
+      // Crisp golden flash punch on Barrel-Roll Deflect
       if (uGoldPulse > 0.001) {
         float edgeMask = smoothstep(0.08, 0.52, r2);
         vec3 goldTint = vec3(1.0, 0.80, 0.30);
@@ -990,18 +990,12 @@ function bootstrap(): void {
     const isPerfectParryFlash =
       mission.phase === 'active' &&
       player.parryFeedback === 'perfect' &&
-      player.parryFeedbackTimer > 1.15;
-    const isPerfectFocusZone =
-      mission.phase === 'active' && player.incomingMissileZone === 'perfect';
+      player.parryFeedbackTimer > 0.20;
 
-    // Brief exhilarating FOV punch on Perfect Parry & subtle Expedition-33 focus pull-in in gold sweet spot
-    const targetParryFovOffset = isPerfectParryFlash
-      ? 6.5
-      : isPerfectFocusZone
-        ? -2.8
-        : 0;
+    // Crisp +4.5° FOV punch right when you nail a Barrel-Roll Deflect (zero pre-parry zoom)
+    const targetParryFovOffset = isPerfectParryFlash ? 4.5 : 0;
     const parryFovLambda =
-      Math.abs(targetParryFovOffset) > Math.abs(smoothParryFovOffset) ? 22 : 7.5;
+      Math.abs(targetParryFovOffset) > Math.abs(smoothParryFovOffset) ? 26 : 10;
     smoothParryFovOffset = THREE.MathUtils.damp(
       smoothParryFovOffset,
       targetParryFovOffset,
@@ -1022,8 +1016,7 @@ function bootstrap(): void {
             player.shieldFlash * 0.65,
             player.killConfirmTimer * 0.75,
             player.hitstopTimer > 0 ? 1.0 : 0,
-            isPerfectParryFlash ? 0.95 : 0,
-            isPerfectFocusZone ? 0.78 : player.incomingMissileEvadeNow ? 0.45 : 0
+            isPerfectParryFlash ? 0.9 : 0
           )
         );
         const gKick = THREE.MathUtils.clamp((player.gForce - 4.5) / 4.5, 0, 1) * 0.55;
@@ -1050,13 +1043,11 @@ function bootstrap(): void {
             )
           : 0;
       const gVignetteNorm = THREE.MathUtils.clamp((player.gForce - 1.6) / 5.4, 0, 1);
-      const parryFocusVignette = isPerfectFocusZone ? 0.055 : 0;
-      const targetVignette =
-        0.16 + Math.max(boostNorm, gVignetteNorm) * 0.08 + parryFocusVignette;
+      const targetVignette = 0.16 + Math.max(boostNorm, gVignetteNorm) * 0.08;
       smoothVignette = THREE.MathUtils.damp(smoothVignette, targetVignette, 5.5, realDt);
 
-      const targetGoldPulse = isPerfectParryFlash ? 0.62 : isPerfectFocusZone ? 0.22 : 0;
-      const goldLambda = targetGoldPulse > smoothGoldPulse ? 24 : 8.5;
+      const targetGoldPulse = isPerfectParryFlash ? 0.54 : 0;
+      const goldLambda = targetGoldPulse > smoothGoldPulse ? 28 : 11;
       smoothGoldPulse = THREE.MathUtils.damp(smoothGoldPulse, targetGoldPulse, goldLambda, realDt);
 
       filmicPass.uniforms.uTime.value = elapsed % 1000;

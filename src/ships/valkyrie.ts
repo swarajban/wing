@@ -979,6 +979,80 @@ function createWingtipVaporMaterial(seed: number): THREE.ShaderMaterial {
 }
 
 /**
+ * Lightweight custom GLSL ShaderMaterial for the 3D in-world shrinking parry glint ring:
+ * razor-sharp luminous inner ring edge + 4 crisp cardinal glint ticks at 0°/90°/180°/270°
+ * + subtle high-frequency energy shimmer and white-gold sweet-spot flare.
+ */
+function createParryRingShaderMaterial(): THREE.ShaderMaterial {
+  const mat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    uniforms: {
+      uColor: { value: new THREE.Vector3(1.8, 0.55, 0.35) },
+      uOpacity: { value: 0.0 },
+      uGlint: { value: 0.0 },
+      uTime: { value: 0.0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vLocalPos;
+
+      void main() {
+        vLocalPos = position.xy;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      varying vec2 vLocalPos;
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      uniform float uGlint;
+      uniform float uTime;
+
+      void main() {
+        float r = length(vLocalPos);
+        float radialT = clamp((r - 0.84) / 0.16, 0.0, 1.0);
+        float ang = atan(vLocalPos.y, vLocalPos.x);
+
+        // Smooth edge anti-aliasing so ring polygon stays razor-clean at any scale
+        float innerAA = smoothstep(0.0, 0.09, radialT);
+        float outerAA = 1.0 - smoothstep(0.86, 1.0, radialT);
+
+        // Razor-sharp luminous inner ring edge + sleek outer energy halo
+        float sharpEdge = exp(-pow((radialT - 0.15) / 0.085, 2.0)) * innerAA;
+        float innerCore = exp(-pow((radialT - 0.15) / 0.04, 2.0)) * innerAA;
+        float outerHalo = exp(-pow((radialT - 0.36) / 0.34, 2.0)) * 0.36 * innerAA * outerAA;
+
+        // 4 crisp radial glint ticks at 0°/90°/180°/270°
+        float cos4 = max(0.0, cos(ang * 4.0));
+        float tickRadial = smoothstep(0.02, 0.14, radialT) * (1.0 - smoothstep(0.82, 1.0, radialT));
+        float tickSharp = pow(cos4, 68.0) * tickRadial;
+        float tickFlare = pow(cos4, 20.0) * tickRadial * (0.20 + uGlint * 0.88);
+
+        // Subtle animated energy shimmer + sweet-spot/deflect pulse
+        float shimmer = 0.88 + 0.12 * sin(ang * 8.0 - uTime * 9.5) * cos(ang * 4.0 + uTime * 6.0);
+        float glintPulse = 1.0 + uGlint * (0.26 + 0.14 * sin(uTime * 30.0));
+
+        float energy = (sharpEdge * 1.15 + outerHalo + tickSharp * (1.15 + uGlint * 1.1) + tickFlare)
+                     * shimmer
+                     * glintPulse;
+
+        vec3 whiteHot = vec3(1.5, 1.44, 1.25);
+        float hotMix = clamp(innerCore * (0.35 + uGlint * 0.65) + tickSharp * (0.4 + uGlint * 0.6), 0.0, 1.0);
+        vec3 col = mix(uColor, max(uColor, whiteHot), hotMix) * energy;
+
+        float alpha = clamp(energy * uOpacity, 0.0, 1.0);
+        if (alpha < 0.004) discard;
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+  });
+  mat.customProgramCacheKey = () => 'wing_valkyrie_parry_ring';
+  return mat;
+}
+
+/**
  * Ship-conformal multi-layered procedural GLSL energy shield shader for the VX-9 Valkyrie:
  * - Shared seamlessly across the fuselage conformal shell AND all 4 articulated S-foil wing shells
  *   via uShipInvMatrix so triplanar hex cells, recharge waves, and localized weapon impacts flow
@@ -2549,6 +2623,21 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
   ordnanceMarker.position.set(0, -0.84, -0.68);
   group.add(ordnanceMarker);
 
+  // =========================================================================
+  // 10. SLEEK 3D IN-WORLD SHRINKING PARRY GLINT RING (ZERO POINT LIGHTS)
+  // =========================================================================
+  const parryRingGroup = new THREE.Group();
+  parryRingGroup.name = 'Parry_Glint_Ring';
+  parryRingGroup.position.set(0, 0.1, -0.4);
+  parryRingGroup.visible = false;
+  const parryRingGeo = new THREE.RingGeometry(0.84, 1.0, 48);
+  const parryRingMat = createParryRingShaderMaterial();
+  const parryRingMesh = new THREE.Mesh(parryRingGeo, parryRingMat);
+  parryRingMesh.renderOrder = 7;
+  parryRingMesh.frustumCulled = false;
+  parryRingGroup.add(parryRingMesh);
+  group.add(parryRingGroup);
+
   // --- Dynamic Animation State ---
   const minDihedral = THREE.MathUtils.degToRad(3);
   const maxDihedral = THREE.MathUtils.degToRad(14);
@@ -2805,6 +2894,45 @@ export function createValkyrie(envMap: THREE.Texture): ValkyrieRig {
       shieldMat.uniforms.uFlash.value = flashVal;
       shieldMat.uniforms.uRecharge.value = rechargeAlpha;
       shieldMat.uniforms.uHealth.value = healthRatio;
+    }
+
+    // 6. Sleek 3D in-world shrinking parry glint ring (zero 2D UI clutter)
+    const parryColor = parryRingMat.uniforms.uColor.value as THREE.Vector3;
+    if (state.parryFeedback === 'perfect' && state.parryFeedbackTimer > 0.01) {
+      // State A — Deflect Shock-Burst: blinding white-gold shock ring blasts outward
+      parryRingGroup.visible = true;
+      const burst = 1 - Math.min(1, state.parryFeedbackTimer / 0.45);
+      const burstScale = THREE.MathUtils.lerp(4.6, 15.5, burst);
+      parryRingGroup.scale.setScalar(burstScale);
+      parryRingGroup.rotation.z += safeDt * 2.6;
+      parryColor.set(2.6, 2.35, 1.55);
+      parryRingMat.uniforms.uGlint.value = 1.0;
+      parryRingMat.uniforms.uOpacity.value = Math.pow(Math.max(0, 1 - burst), 1.6);
+      parryRingMat.uniforms.uTime.value = time;
+    } else if (
+      state.incomingMissileZone === 'approach' ||
+      state.incomingMissileZone === 'good' ||
+      state.incomingMissileZone === 'perfect'
+    ) {
+      // State B — Incoming Shot/Missile Shrinking Glint collapsing onto Valkyrie's wings
+      parryRingGroup.visible = true;
+      const prog = THREE.MathUtils.clamp(state.incomingMissileProgress, 0, 1);
+      const shrinkScale = THREE.MathUtils.lerp(10.2, 4.6, prog);
+      parryRingGroup.scale.setScalar(shrinkScale);
+      parryRingGroup.rotation.z = (1 - prog) * 0.45;
+      if (state.incomingMissileZone === 'good' || state.incomingMissileZone === 'perfect') {
+        parryColor.set(2.4, 2.05, 1.05);
+        parryRingMat.uniforms.uOpacity.value = 0.95;
+        parryRingMat.uniforms.uGlint.value = 1.0;
+      } else {
+        parryColor.set(1.8, 0.55, 0.35);
+        parryRingMat.uniforms.uOpacity.value = 0.55;
+        parryRingMat.uniforms.uGlint.value = 0.0;
+      }
+      parryRingMat.uniforms.uTime.value = time;
+    } else {
+      // State C — Normal Flight: completely hidden, zero clutter
+      parryRingGroup.visible = false;
     }
   }
 
