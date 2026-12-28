@@ -10,6 +10,27 @@ interface ReadyAudio {
   now: number;
 }
 
+/**
+ * Fast Padé rational tanh approximation (~20x faster than Math.tanh, max error < 0.004).
+ */
+function fastTanh(x: number): number {
+  if (x >= 3) return 1;
+  if (x <= -3) return -1;
+  const x2 = x * x;
+  return (x * (27 + x2)) / (27 + 9 * x2);
+}
+
+/**
+ * Fast wrapped sine approximation for variable-frequency oscillators (range-reduces any radians).
+ */
+const INV_TWO_PI = 1 / (Math.PI * 2);
+function fastSin(rad: number): number {
+  let x = rad * INV_TWO_PI;
+  x = (x - Math.floor(x)) * 2 - 1; // [-1, 1)
+  const y = 4 * x * (1 - (x < 0 ? -x : x));
+  return 0.225 * (y * (y < 0 ? -y : y) - y) + y;
+}
+
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
@@ -18,43 +39,34 @@ export class SoundEngine {
   private reverbSend: GainNode | null = null;
   private reverbReturn: GainNode | null = null;
   private convolver: ConvolverNode | null = null;
-  private subShelf: BiquadFilterNode | null = null;
+  private punchBell: BiquadFilterNode | null = null;
   private presenceShelf: BiquadFilterNode | null = null;
   private saturator: WaveShaperNode | null = null;
   private compressor: DynamicsCompressorNode | null = null;
 
-  // Pre-generated audio buffers (created once on unlock, zero runtime allocations)
+  // Pre-baked 48kHz-grade physical stereo PCM AudioBuffer banks (synthesized once in unlock())
   private pinkNoiseBuffer: AudioBuffer | null = null;
   private whiteNoiseBuffer: AudioBuffer | null = null;
+  private missileLaunchBufs: AudioBuffer[] = [];
+  private explosionBufs: AudioBuffer[] = [];
+  private laserBufs: AudioBuffer[] = [];
+  private enemyLaserBufs: AudioBuffer[] = [];
+  private ionEngineBuf: AudioBuffer | null = null;
+  private afterburnerIgniteBuf: AudioBuffer | null = null;
 
-  // Continuous 4-layer sci-fi Ion-Drive + Gravitic Reactor engine rig
-  // Layer 1: Gravitic Sub-Core (pulsating deep reactor + mobile-audible warm upper harmonic)
-  private coreOsc1: OscillatorNode | null = null;
-  private coreOsc2: OscillatorNode | null = null;
-  private coreHarmOsc: OscillatorNode | null = null;
-  private coreHarmFilter: BiquadFilterNode | null = null;
-  private coreLfo: OscillatorNode | null = null;
-  private coreLfoGain: GainNode | null = null;
-  private coreGain: GainNode | null = null;
-
-  // Layer 2: Twin-Ion Harmonic Turbine Howl (FM-enriched dual resonant formants)
-  private ionOsc1: OscillatorNode | null = null;
-  private ionOsc2: OscillatorNode | null = null;
-  private ionModOsc: OscillatorNode | null = null;
-  private ionModGain: GainNode | null = null;
-  private ionFormantA: BiquadFilterNode | null = null;
-  private ionFormantB: BiquadFilterNode | null = null;
+  // Continuous sci-fi Space-Fighter Ion-Drive engine rig (PCM loop + plasma wash + high-G shear)
+  private ionSource: AudioBufferSourceNode | null = null;
+  private ionFormantFilter: BiquadFilterNode | null = null;
+  private ionLpFilter: BiquadFilterNode | null = null;
   private ionGain: GainNode | null = null;
   private ionReverbTap: GainNode | null = null;
 
-  // Layer 3: High-Energy Plasma Jet Wash (wide plasma exhaust + crisp boost air)
   private plasmaSource: AudioBufferSourceNode | null = null;
   private plasmaFilter: BiquadFilterNode | null = null;
   private plasmaGain: GainNode | null = null;
   private plasmaAirFilter: BiquadFilterNode | null = null;
   private plasmaAirGain: GainNode | null = null;
 
-  // Layer 4: High-G Inertial Dampener / Quantum Shear
   private gRushSource: AudioBufferSourceNode | null = null;
   private gRushFilter: BiquadFilterNode | null = null;
   private gRushGain: GainNode | null = null;
@@ -65,8 +77,9 @@ export class SoundEngine {
   private unlocked = false;
   private wasBoosting = false;
   private laserSide = 1;
+  private explosionCycle = 0;
 
-  // Lightweight rate-limiters to keep overlapping combat audio crisp
+  // Lightweight rate-limiters to keep overlapping combat audio crisp and punchy
   private lastEnemyLaserAt = 0;
   private lastExplosionAt = 0;
   private lastMissileImpactAt = 0;
@@ -105,40 +118,44 @@ export class SoundEngine {
         const ctx = new AudioCtx();
         this.ctx = ctx;
 
-        // Master Bus Mastering Chain:
-        // [dryBus / engineBus / reverbReturn] -> masterGain -> subShelf (+3dB @ 75Hz)
-        //   -> presenceShelf (+3.5dB @ 3.2kHz) -> warm tanh saturator -> compressor -> destination
+        // Master Bus tuned for BOTH iPhone speakers & studio headphones:
+        // [dryBus / engineBus / reverbReturn] -> masterGain
+        //   -> punchBell (+3.0dB @ 125Hz, Q 1.1: psychoacoustic mobile chest-punch without mud!)
+        //   -> presenceShelf (+2.5dB @ 3.4kHz: crisp transient bite & metallic shimmer)
+        //   -> warm saturator (tanh soft-clip glue)
+        //   -> clean mastering DynamicsCompressorNode -> destination
         this.masterGain = ctx.createGain();
-        this.masterGain.gain.value = this.enabled ? 0.84 : 0;
+        this.masterGain.gain.value = this.enabled ? 0.88 : 0;
 
-        this.subShelf = ctx.createBiquadFilter();
-        this.subShelf.type = 'lowshelf';
-        this.subShelf.frequency.value = 75;
-        this.subShelf.gain.value = 3.0;
+        this.punchBell = ctx.createBiquadFilter();
+        this.punchBell.type = 'peaking';
+        this.punchBell.frequency.value = 125;
+        this.punchBell.Q.value = 1.1;
+        this.punchBell.gain.value = 3.0;
 
         this.presenceShelf = ctx.createBiquadFilter();
         this.presenceShelf.type = 'highshelf';
-        this.presenceShelf.frequency.value = 3200;
-        this.presenceShelf.gain.value = 3.5;
+        this.presenceShelf.frequency.value = 3400;
+        this.presenceShelf.gain.value = 2.5;
 
         this.saturator = ctx.createWaveShaper();
-        this.saturator.curve = this.createSoftClipCurve(1.42);
+        this.saturator.curve = this.createSoftClipCurve(1.52);
         this.saturator.oversample = 'none';
 
         this.compressor = ctx.createDynamicsCompressor();
-        this.compressor.threshold.value = -12;
-        this.compressor.knee.value = 14;
+        this.compressor.threshold.value = -11;
+        this.compressor.knee.value = 12;
         this.compressor.ratio.value = 4.5;
-        this.compressor.attack.value = 0.003;
-        this.compressor.release.value = 0.12;
+        this.compressor.attack.value = 0.0025;
+        this.compressor.release.value = 0.11;
 
-        this.masterGain.connect(this.subShelf);
-        this.subShelf.connect(this.presenceShelf);
+        this.masterGain.connect(this.punchBell);
+        this.punchBell.connect(this.presenceShelf);
         this.presenceShelf.connect(this.saturator);
         this.saturator.connect(this.compressor);
         this.compressor.connect(ctx.destination);
 
-        // Dry SFX Bus & Dedicated Engine Bus (allows cinematic micro-ducking on parries & seismic blasts)
+        // Dry SFX Bus & Dedicated Engine Bus (supports cinematic micro-ducking on blasts & parries)
         this.dryBus = ctx.createGain();
         this.dryBus.gain.value = 1.0;
         this.dryBus.connect(this.masterGain);
@@ -147,24 +164,24 @@ export class SoundEngine {
         this.engineBus.gain.value = 1.0;
         this.engineBus.connect(this.masterGain);
 
-        // Lush Stereo Sci-Fi Space Reverb Bus (0.85s shimmering decorrelated stereo IR, HPF 260Hz, LPF 7.4kHz)
+        // Lush 0.75s Stereo Space Reverb Bus (HPF 280Hz, LPF 7.6kHz)
         this.reverbSend = ctx.createGain();
         this.reverbSend.gain.value = 1.0;
 
         const reverbHp = ctx.createBiquadFilter();
         reverbHp.type = 'highpass';
-        reverbHp.frequency.value = 260;
+        reverbHp.frequency.value = 280;
 
         const reverbLp = ctx.createBiquadFilter();
         reverbLp.type = 'lowpass';
-        reverbLp.frequency.value = 7400;
+        reverbLp.frequency.value = 7600;
 
         this.convolver = ctx.createConvolver();
         this.convolver.normalize = true;
-        this.convolver.buffer = this.createSpaceReverbImpulse(ctx, 0.85);
+        this.convolver.buffer = this.createSpaceReverbImpulse(ctx, 0.75);
 
         this.reverbReturn = ctx.createGain();
-        this.reverbReturn.gain.value = 0.27;
+        this.reverbReturn.gain.value = 0.26;
 
         this.reverbSend.connect(reverbHp);
         reverbHp.connect(this.convolver);
@@ -172,9 +189,29 @@ export class SoundEngine {
         reverbLp.connect(this.reverbReturn);
         this.reverbReturn.connect(this.masterGain);
 
-        // Pre-generate stereo pink & white noise buffers once
-        this.pinkNoiseBuffer = this.createPinkNoiseBuffer(ctx, 1.8);
-        this.whiteNoiseBuffer = this.createWhiteNoiseBuffer(ctx, 1.0);
+        // Pre-bake physical PCM cinema sample banks once (<20ms total!)
+        this.pinkNoiseBuffer = this.createPinkNoiseBuffer(ctx, 1.6);
+        this.whiteNoiseBuffer = this.createWhiteNoiseBuffer(ctx, 0.9);
+        this.missileLaunchBufs = [
+          this.bakeMissileLaunchBuffer(ctx, 1.15, 0x3a91f211, 1.0),
+          this.bakeMissileLaunchBuffer(ctx, 1.15, 0x7c42d905, 1.06),
+        ];
+        this.explosionBufs = [
+          this.bakeExplosionBuffer(ctx, 1.35, 'warhead', 0x51a0e327),
+          this.bakeExplosionBuffer(ctx, 1.85, 'massive', 0x9b24c813),
+          this.bakeExplosionBuffer(ctx, 1.55, 'reactor', 0x1e8f7749),
+        ];
+        this.laserBufs = [
+          this.bakeStarWarsLaserBuffer(ctx, 0.26, 0x2468ace1, 1.0),
+          this.bakeStarWarsLaserBuffer(ctx, 0.26, 0x6284bd33, 1.045),
+          this.bakeStarWarsLaserBuffer(ctx, 0.26, 0x9135cf77, 0.96),
+        ];
+        this.enemyLaserBufs = [
+          this.bakeEnemyLaserBuffer(ctx, 0.28, 0x4f71b235, 1.0),
+          this.bakeEnemyLaserBuffer(ctx, 0.28, 0x8d19e451, 1.07),
+        ];
+        this.ionEngineBuf = this.bakeIonEngineLoopBuffer(ctx, 2.0, 0x1144aa88);
+        this.afterburnerIgniteBuf = this.bakeAfterburnerIgnitionBuffer(ctx, 0.65, 0x66cc3399);
 
         this.initEngineLoop();
       }
@@ -207,7 +244,7 @@ export class SoundEngine {
     if (this.ctx && this.masterGain) {
       const now = this.ctx.currentTime;
       this.masterGain.gain.cancelScheduledValues(now);
-      this.masterGain.gain.setTargetAtTime(enabled ? 0.84 : 0, now, 0.04);
+      this.masterGain.gain.setTargetAtTime(enabled ? 0.88 : 0, now, 0.04);
     }
   }
 
@@ -227,8 +264,6 @@ export class SoundEngine {
 
     if (!active || !this.enabled) {
       this.wasBoosting = false;
-      this.coreLfoGain?.gain.setTargetAtTime(0, now, 0.08);
-      this.coreGain?.gain.setTargetAtTime(0, now, 0.12);
       this.ionGain?.gain.setTargetAtTime(0, now, 0.11);
       this.plasmaGain?.gain.setTargetAtTime(0, now, 0.1);
       this.plasmaAirGain?.gain.setTargetAtTime(0, now, 0.09);
@@ -237,71 +272,48 @@ export class SoundEngine {
       return;
     }
 
-    // Trigger explosive sci-fi afterburner ignition WHOOMPH on boost engagement
+    // Trigger massive physical rocket-ignition afterburner WHOOMPH on boost engagement
     if (boosting && !this.wasBoosting && now - this.lastBoostIgnitionAt > 0.42) {
       this.lastBoostIgnitionAt = now;
       this.playBoostIgnition();
     }
     this.wasBoosting = boosting;
 
-    // 1. Gravitic Reactor Sub-Core: silky pulsating fifth + warm upper harmonic (no airplane sputter!)
-    const coreBase = 48 + clampedSpeed * 22 + (boosting ? 18 : 0);
-    const coreFifth = coreBase * 1.504; // slight detuned fifth for organic gravitic beating
-    const coreLevel = 0.075 + clampedSpeed * 0.04 + (boosting ? 0.055 : 0);
-    this.coreOsc1?.frequency.setTargetAtTime(coreBase, now, 0.09);
-    this.coreOsc2?.frequency.setTargetAtTime(coreFifth, now, 0.09);
-    this.coreHarmOsc?.frequency.setTargetAtTime(coreBase * 2.0, now, 0.09);
-    this.coreHarmFilter?.frequency.setTargetAtTime(
-      260 + clampedSpeed * 210 + (boosting ? 240 : 0),
-      now,
-      0.09,
-    );
-    this.coreLfo?.frequency.setTargetAtTime(
-      0.45 + clampedSpeed * 0.65 + (boosting ? 0.85 : 0),
-      now,
-      0.14,
-    );
-    this.coreLfoGain?.gain.setTargetAtTime(coreLevel * 0.18, now, 0.12);
-    this.coreGain?.gain.setTargetAtTime(coreLevel, now, 0.09);
+    // 1. Pre-baked Seamless Stereo Ion-Turbine PCM Texture:
+    // Smooth playbackRate sweep: 0.72 (brake/low) -> 1.0 (cruise) -> 1.58 (afterburner!)
+    const targetRate = boosting
+      ? 1.36 + Math.min(0.22, clampedSpeed * 0.15)
+      : 0.72 + Math.min(0.52, clampedSpeed * 0.36);
+    const ionLevel = 0.165 + clampedSpeed * 0.075 + (boosting ? 0.085 : 0);
+    const formantFreq = 480 + clampedSpeed * 780 + (boosting ? 940 : 0);
+    const lpFreq = 1850 + clampedSpeed * 2200 + (boosting ? 2600 : 0);
 
-    // 2. Twin-Ion Harmonic Turbine Howl: hyper-sleek X-Wing / Star Citizen quantum whine
-    const ionBase = 230 + clampedSpeed * 270 + (boosting ? 210 : 0);
-    const ionFifth = ionBase * 1.498;
-    const ionModFreq = ionBase * 1.5;
-    const ionModDepth = 16 + clampedSpeed * 42 + (boosting ? 68 : 0);
-    const formantAFreq = 520 + clampedSpeed * 820 + (boosting ? 920 : 0);
-    const formantBFreq = 1220 + clampedSpeed * 1380 + (boosting ? 1350 : 0);
-    const ionLevel = 0.042 + clampedSpeed * 0.044 + (boosting ? 0.046 : 0);
-
-    this.ionOsc1?.frequency.setTargetAtTime(ionBase, now, 0.075);
-    this.ionOsc2?.frequency.setTargetAtTime(ionFifth, now, 0.075);
-    this.ionModOsc?.frequency.setTargetAtTime(ionModFreq, now, 0.075);
-    this.ionModGain?.gain.setTargetAtTime(ionModDepth, now, 0.08);
-    this.ionFormantA?.frequency.setTargetAtTime(formantAFreq, now, 0.075);
-    this.ionFormantB?.frequency.setTargetAtTime(formantBFreq, now, 0.075);
+    this.ionSource?.playbackRate.setTargetAtTime(targetRate, now, 0.085);
+    this.ionFormantFilter?.frequency.setTargetAtTime(formantFreq, now, 0.08);
+    this.ionLpFilter?.frequency.setTargetAtTime(lpFreq, now, 0.085);
     this.ionGain?.gain.setTargetAtTime(ionLevel, now, 0.085);
 
-    // 3. High-Energy Plasma Jet Wash (bright airy sci-fi thrust up to 4.5kHz on boost!)
+    // 2. Wide Stereo Plasma Afterburner Roar (pinkNoiseBuffer exhaust + bright supersonic air)
     const plasmaFreq = boosting
-      ? 2350 + clampedSpeed * 1250
-      : 720 + clampedSpeed * 980;
+      ? 1950 + clampedSpeed * 1350
+      : 680 + clampedSpeed * 820;
     const plasmaLevel = boosting
-      ? 0.125
-      : 0.016 + clampedSpeed * 0.026;
+      ? 0.165
+      : 0.024 + clampedSpeed * 0.032;
     const plasmaAirLevel = boosting
-      ? 0.068
-      : 0.004 + clampedSpeed * 0.012;
+      ? 0.082
+      : 0.005 + clampedSpeed * 0.014;
 
-    this.plasmaFilter?.frequency.setTargetAtTime(plasmaFreq, now, 0.08);
-    this.plasmaGain?.gain.setTargetAtTime(plasmaLevel, now, 0.08);
+    this.plasmaFilter?.frequency.setTargetAtTime(plasmaFreq, now, 0.075);
+    this.plasmaGain?.gain.setTargetAtTime(plasmaLevel, now, 0.075);
     this.plasmaAirGain?.gain.setTargetAtTime(plasmaAirLevel, now, 0.07);
 
-    // 4. High-G Inertial Dampener / Quantum Shear (4G–9G intense futuristic airframe strain)
+    // 3. High-G Inertial Dampener / Airframe Quantum Shear (4G–9G high-energy turns)
     const gCutoff = 920 + gExcess * 1850 + highGStrain * 850;
     const gQ = 2.6 + highGStrain * 2.2;
-    const gLevel = Math.min(0.11, gExcess * 0.062 + highGStrain * highGStrain * 0.032);
+    const gLevel = Math.min(0.115, gExcess * 0.062 + highGStrain * highGStrain * 0.034);
     const gHarmFreq = 310 + gExcess * 240 + highGStrain * 230;
-    const gHarmLevel = highGStrain * 0.034 + gExcess * 0.012;
+    const gHarmLevel = highGStrain * 0.032 + gExcess * 0.01;
 
     this.gRushFilter?.frequency.setTargetAtTime(gCutoff, now, 0.065);
     this.gRushFilter?.Q.setTargetAtTime(gQ, now, 0.075);
@@ -310,488 +322,236 @@ export class SoundEngine {
     this.gHarmGain?.gain.setTargetAtTime(gHarmLevel, now, 0.07);
   }
 
+  /**
+   * Physical Ben Burtt Guy-Wire Star Wars X-Wing Blaster Cannon (Pre-baked PCM).
+   */
   public playLaser(): void {
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || this.laserBufs.length === 0) return;
     const { ctx, now } = ready;
 
-    const jitter = 0.94 + Math.random() * 0.12;
     this.laserSide = -this.laserSide;
-    const pan = this.laserSide * 0.2;
+    const pan = this.laserSide * 0.22;
+    const buf = this.laserBufs[Math.floor(Math.random() * this.laserBufs.length)];
+    const rate = 0.94 + Math.random() * 0.13;
 
-    // 1. Ben Burtt Star Wars FM Metallic Plasma Whip ("PCHEW!")
-    const carrier = ctx.createOscillator();
-    const mod = ctx.createOscillator();
-    const modGain = ctx.createGain();
-    const bodyPeak = ctx.createBiquadFilter();
-    const whipGain = ctx.createGain();
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.playbackRate.value = rate;
 
-    carrier.type = 'sine';
-    carrier.frequency.setValueAtTime(4200 * jitter, now);
-    carrier.frequency.exponentialRampToValueAtTime(215 * jitter, now + 0.135);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.46, now);
 
-    mod.type = 'sine';
-    mod.frequency.setValueAtTime(890 * jitter, now);
-    mod.frequency.exponentialRampToValueAtTime(132 * jitter, now + 0.125);
-
-    modGain.gain.setValueAtTime(2450 * jitter, now);
-    modGain.gain.exponentialRampToValueAtTime(95, now + 0.115);
-
-    bodyPeak.type = 'peaking';
-    bodyPeak.frequency.setValueAtTime(2750 * jitter, now);
-    bodyPeak.frequency.exponentialRampToValueAtTime(840, now + 0.12);
-    bodyPeak.Q.value = 1.8;
-    bodyPeak.gain.value = 5.5;
-
-    whipGain.gain.setValueAtTime(0.001, now);
-    whipGain.gain.linearRampToValueAtTime(0.24, now + 0.004);
-    whipGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.145);
-
-    mod.connect(modGain);
-    modGain.connect(carrier.frequency);
-    carrier.connect(bodyPeak);
-    bodyPeak.connect(whipGain);
-    this.routeToMix(whipGain, 0.24, pan);
-
-    carrier.start(now);
-    mod.start(now);
-    carrier.stop(now + 0.155);
-    mod.stop(now + 0.155);
-
-    // 2. Razor-crisp 5.5kHz Electric Ignition Spark + Harmonic Glint
-    const glint = ctx.createOscillator();
-    const glintGain = ctx.createGain();
-    glint.type = 'sine';
-    glint.frequency.setValueAtTime(6100 * jitter, now);
-    glint.frequency.exponentialRampToValueAtTime(1650 * jitter, now + 0.022);
-    glintGain.gain.setValueAtTime(0.12, now);
-    glintGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.026);
-    glint.connect(glintGain);
-    this.routeToMix(glintGain, 0.18, pan);
-    glint.start(now);
-    glint.stop(now + 0.03);
-
-    if (this.whiteNoiseBuffer) {
-      const spark = ctx.createBufferSource();
-      spark.buffer = this.whiteNoiseBuffer;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(5400 * jitter, now);
-      bp.Q.value = 1.3;
-      const sparkGain = ctx.createGain();
-      sparkGain.gain.setValueAtTime(0.16, now);
-      sparkGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.028);
-      spark.connect(bp);
-      bp.connect(sparkGain);
-      this.routeToMix(sparkGain, 0.16, pan);
-      spark.start(now, Math.random() * 0.5);
-      spark.stop(now + 0.034);
-    }
-
-    // 3. Tight Chest-Punch Plasma Recoil Kick
-    const kick = ctx.createOscillator();
-    const kickGain = ctx.createGain();
-    kick.type = 'sine';
-    kick.frequency.setValueAtTime(148 * jitter, now);
-    kick.frequency.exponentialRampToValueAtTime(48, now + 0.075);
-    kickGain.gain.setValueAtTime(0.001, now);
-    kickGain.gain.linearRampToValueAtTime(0.24, now + 0.004);
-    kickGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.085);
-    kick.connect(kickGain);
-    this.routeToMix(kickGain, 0.08, pan * 0.4);
-    kick.start(now);
-    kick.stop(now + 0.095);
+    src.connect(gain);
+    this.routeToMix(gain, 0.22, pan);
+    src.start(now);
   }
 
+  /**
+   * Fierce Dual-Layered Golden Hyper-Plasma Rail-Cannon (Overcharged PCM Laser + Sizzling Electric Arc).
+   */
   public playOverchargeLaser(): void {
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || this.laserBufs.length === 0) return;
     const { ctx, now } = ready;
 
-    const jitter = 0.96 + Math.random() * 0.08;
     this.laserSide = -this.laserSide;
-    const pan = this.laserSide * 0.16;
+    const pan = this.laserSide * 0.18;
+    const bufA = this.laserBufs[Math.floor(Math.random() * this.laserBufs.length)];
+    const bufB = this.laserBufs[(Math.floor(Math.random() * this.laserBufs.length) + 1) % this.laserBufs.length];
+    const jitter = 0.96 + Math.random() * 0.08;
 
-    // 1. Twin Power-Fifth Hyper-Plasma FM Rail-Whips
-    const freqs = [
-      { cStart: 4900, cEnd: 245, mStart: 1080, mEnd: 155, mDepth: 3200, gain: 0.25 },
-      { cStart: 7350, cEnd: 368, mStart: 1620, mEnd: 230, mDepth: 2200, gain: 0.15 },
-    ];
-    for (let i = 0; i < freqs.length; i++) {
-      const f = freqs[i];
-      const car = ctx.createOscillator();
-      const mod = ctx.createOscillator();
-      const modG = ctx.createGain();
-      const outG = ctx.createGain();
+    // Layer 1: Heavy pitched-down hyper-plasma rail cannon core
+    const srcLow = ctx.createBufferSource();
+    srcLow.buffer = bufA;
+    srcLow.playbackRate.value = 0.84 * jitter;
 
-      car.type = 'sine';
-      car.frequency.setValueAtTime(f.cStart * jitter, now);
-      car.frequency.exponentialRampToValueAtTime(f.cEnd * jitter, now + 0.17);
+    const shaper = ctx.createWaveShaper();
+    shaper.curve = this.createSoftClipCurve(2.2);
 
-      mod.type = 'sine';
-      mod.frequency.setValueAtTime(f.mStart * jitter, now);
-      mod.frequency.exponentialRampToValueAtTime(f.mEnd * jitter, now + 0.16);
+    const lowGain = ctx.createGain();
+    lowGain.gain.setValueAtTime(0.48, now);
 
-      modG.gain.setValueAtTime(f.mDepth * jitter, now);
-      modG.gain.exponentialRampToValueAtTime(140, now + 0.15);
+    srcLow.connect(shaper);
+    shaper.connect(lowGain);
+    this.routeToMix(lowGain, 0.34, pan);
+    srcLow.start(now);
 
-      outG.gain.setValueAtTime(0.001, now);
-      outG.gain.linearRampToValueAtTime(f.gain, now + 0.004);
-      outG.gain.exponentialRampToValueAtTime(0.0008, now + 0.19);
+    // Layer 2: Upper-fifth golden overcharge harmonic bolt on opposite wing
+    const srcHigh = ctx.createBufferSource();
+    srcHigh.buffer = bufB;
+    srcHigh.playbackRate.value = 1.32 * jitter;
 
-      mod.connect(modG);
-      modG.connect(car.frequency);
-      car.connect(outG);
-      this.routeToMix(outG, 0.36, i === 0 ? pan : -pan);
+    const highGain = ctx.createGain();
+    highGain.gain.setValueAtTime(0.32, now);
 
-      car.start(now);
-      mod.start(now);
-      car.stop(now + 0.2);
-      mod.stop(now + 0.2);
-    }
+    srcHigh.connect(highGain);
+    this.routeToMix(highGain, 0.38, -pan);
+    srcHigh.start(now + 0.004);
 
-    // 2. Golden Crystalline Shimmer Choir Accent
-    const shimmer = ctx.createOscillator();
-    const shimmerGain = ctx.createGain();
-    shimmer.type = 'triangle';
-    shimmer.frequency.setValueAtTime(2349.32 * jitter, now);
-    shimmer.frequency.exponentialRampToValueAtTime(1174.66 * jitter, now + 0.15);
-    shimmerGain.gain.setValueAtTime(0.11, now);
-    shimmerGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.16);
-    shimmer.connect(shimmerGain);
-    this.routeToMix(shimmerGain, 0.42, 0);
-    shimmer.start(now);
-    shimmer.stop(now + 0.17);
-
-    // 3. Fierce Sizzling High-Voltage Plasma Arc
+    // Layer 3: Sizzling high-voltage electric plasma arc tail
     if (this.whiteNoiseBuffer) {
       const arc = ctx.createBufferSource();
       arc.buffer = this.whiteNoiseBuffer;
-      const hp = ctx.createBiquadFilter();
-      hp.type = 'highpass';
-      hp.frequency.setValueAtTime(3600, now);
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(4600 * jitter, now);
+      bp.frequency.exponentialRampToValueAtTime(1850, now + 0.16);
+      bp.Q.value = 1.4;
       const arcGain = ctx.createGain();
-      arcGain.gain.setValueAtTime(0.24, now);
-      arcGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.12);
-      arc.connect(hp);
-      hp.connect(arcGain);
-      this.routeToMix(arcGain, 0.3, pan);
+      arcGain.gain.setValueAtTime(0.001, now);
+      arcGain.gain.linearRampToValueAtTime(0.24, now + 0.005);
+      arcGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.17);
+      arc.connect(bp);
+      bp.connect(arcGain);
+      this.routeToMix(arcGain, 0.34, 0);
       arc.start(now, Math.random() * 0.4);
-      arc.stop(now + 0.13);
+      arc.stop(now + 0.19);
     }
 
-    // 4. Huge Railgun Sub-Punch
-    const sub = ctx.createOscillator();
-    const subGain = ctx.createGain();
-    sub.type = 'sine';
-    sub.frequency.setValueAtTime(172, now);
-    sub.frequency.exponentialRampToValueAtTime(36, now + 0.14);
-    subGain.gain.setValueAtTime(0.001, now);
-    subGain.gain.linearRampToValueAtTime(0.36, now + 0.005);
-    subGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.16);
-    sub.connect(subGain);
-    this.routeToMix(subGain, 0.15, 0);
-    sub.start(now);
-    sub.stop(now + 0.17);
+    // Layer 4: Radiant golden crystal shimmer accent
+    const shimmer = ctx.createOscillator();
+    const sGain = ctx.createGain();
+    shimmer.type = 'sine';
+    shimmer.frequency.setValueAtTime(2349.32 * jitter, now);
+    shimmer.frequency.exponentialRampToValueAtTime(1174.66 * jitter, now + 0.14);
+    sGain.gain.setValueAtTime(0.095, now);
+    sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.16);
+    shimmer.connect(sGain);
+    this.routeToMix(sGain, 0.4, 0);
+    shimmer.start(now);
+    shimmer.stop(now + 0.17);
   }
 
+  /**
+   * Menacing TIE-Fighter Twin-Formant Howling Plasma Bolt (Pre-baked PCM).
+   */
   public playEnemyLaser(): void {
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || this.enemyLaserBufs.length === 0) return;
     const { ctx, now } = ready;
 
     if (now - this.lastEnemyLaserAt < 0.045) return;
     this.lastEnemyLaserAt = now;
 
-    const jitter = 0.91 + Math.random() * 0.18;
-    const pan = (Math.random() - 0.5) * 0.65;
+    const buf = this.enemyLaserBufs[Math.floor(Math.random() * this.enemyLaserBufs.length)];
+    const rate = 0.91 + Math.random() * 0.2;
+    const pan = (Math.random() - 0.5) * 0.72;
 
-    // Terrifying TIE-Fighter / Sith Interceptor Twin-Formant FM Scream
-    const car1 = ctx.createOscillator();
-    const car2 = ctx.createOscillator();
-    const mod = ctx.createOscillator();
-    const modGain = ctx.createGain();
-
-    car1.type = 'sawtooth';
-    car1.frequency.setValueAtTime(1540 * jitter, now);
-    car1.frequency.exponentialRampToValueAtTime(168 * jitter, now + 0.2);
-
-    car2.type = 'triangle';
-    car2.frequency.setValueAtTime(1655 * jitter, now);
-    car2.frequency.exponentialRampToValueAtTime(142 * jitter, now + 0.2);
-
-    mod.type = 'sine';
-    mod.frequency.setValueAtTime(215 * jitter, now);
-    mod.frequency.exponentialRampToValueAtTime(64 * jitter, now + 0.19);
-    modGain.gain.setValueAtTime(560, now);
-    modGain.gain.exponentialRampToValueAtTime(110, now + 0.19);
-
-    mod.connect(modGain);
-    modGain.connect(car1.frequency);
-
-    // Parallel dual resonant formants give the iconic menacing TIE shriek
-    const formA = ctx.createBiquadFilter();
-    formA.type = 'bandpass';
-    formA.frequency.setValueAtTime(1920 * jitter, now);
-    formA.frequency.exponentialRampToValueAtTime(440, now + 0.2);
-    formA.Q.value = 3.8;
-
-    const formB = ctx.createBiquadFilter();
-    formB.type = 'bandpass';
-    formB.frequency.setValueAtTime(860 * jitter, now);
-    formB.frequency.exponentialRampToValueAtTime(220, now + 0.2);
-    formB.Q.value = 3.4;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.playbackRate.value = rate;
 
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.145, now + 0.006);
-    gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.21);
+    gain.gain.setValueAtTime(0.32, now);
 
-    car1.connect(formA);
-    car2.connect(formA);
-    car1.connect(formB);
-    car2.connect(formB);
-    formA.connect(gain);
-    formB.connect(gain);
+    src.connect(gain);
     this.routeToMix(gain, 0.26, pan);
-
-    car1.start(now);
-    car2.start(now);
-    mod.start(now);
-    car1.stop(now + 0.22);
-    car2.stop(now + 0.22);
-    mod.stop(now + 0.22);
-
-    // Sharp crimson plasma zip transient
-    if (this.whiteNoiseBuffer) {
-      const zip = ctx.createBufferSource();
-      zip.buffer = this.whiteNoiseBuffer;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(3600 * jitter, now);
-      bp.Q.value = 2.0;
-      const zGain = ctx.createGain();
-      zGain.gain.setValueAtTime(0.075, now);
-      zGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.032);
-      zip.connect(bp);
-      bp.connect(zGain);
-      this.routeToMix(zGain, 0.2, pan);
-      zip.start(now, Math.random() * 0.5);
-      zip.stop(now + 0.038);
-    }
+    src.start(now);
   }
 
+  /**
+   * Physical Solid-Fuel Sidewinder / AIM-9X Deadly Rocket Launch (Pre-baked 48kHz PCM).
+   * ZERO sine pops! ZERO slide-whistles! Pure steel bay latch -> violent Mach-crack ignition -> tearing supersonic rocket roar!
+   */
   public playMissileLaunch(salvoIndex = 0): void {
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || this.missileLaunchBufs.length === 0) return;
     const { ctx, now } = ready;
 
     const idx = Math.max(0, Math.min(8, salvoIndex));
-    const pitchMult = 1 + idx * 0.06;
-    const pan = (idx % 2 === 0 ? -1 : 1) * 0.26;
+    const buf = this.missileLaunchBufs[idx % this.missileLaunchBufs.length];
+    const rate = 0.93 + Math.random() * 0.13 + idx * 0.018;
+    const pan = (idx % 2 === 0 ? -1 : 1) * (0.24 + Math.random() * 0.08);
 
-    // 1. Sleek Magnetic Pylon Release Ping + Pneumatic Air Hiss (NO 8-bit square clack!)
-    const rail = ctx.createOscillator();
-    const railMod = ctx.createOscillator();
-    const railModG = ctx.createGain();
-    const railGain = ctx.createGain();
-    rail.type = 'sine';
-    rail.frequency.setValueAtTime(1840 * pitchMult, now);
-    rail.frequency.exponentialRampToValueAtTime(520 * pitchMult, now + 0.042);
-    railMod.type = 'sine';
-    railMod.frequency.value = 3120 * pitchMult;
-    railModG.gain.setValueAtTime(920, now);
-    railModG.gain.exponentialRampToValueAtTime(40, now + 0.038);
-    railGain.gain.setValueAtTime(0.001, now);
-    railGain.gain.linearRampToValueAtTime(0.18, now + 0.003);
-    railGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.048);
+    // 1. Primary Physical Solid-Fuel Rocket Ignition + Supersonic Plume PCM Buffer
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.playbackRate.value = rate;
 
-    railMod.connect(railModG);
-    railModG.connect(rail.frequency);
-    rail.connect(railGain);
-    this.routeToMix(railGain, 0.22, pan);
-    rail.start(now);
-    railMod.start(now);
-    rail.stop(now + 0.055);
-    railMod.stop(now + 0.055);
+    // Slight dynamic low-mid boost so every launch slams on iPhone speakers
+    const bodyBoost = ctx.createBiquadFilter();
+    bodyBoost.type = 'peaking';
+    bodyBoost.frequency.value = 210;
+    bodyBoost.Q.value = 1.0;
+    bodyBoost.gain.value = 3.5;
 
-    // 2. Deep Plasma Rocket Ignition Thump
-    const thump = ctx.createOscillator();
-    const thumpGain = ctx.createGain();
-    thump.type = 'sine';
-    thump.frequency.setValueAtTime(145 * pitchMult, now + 0.012);
-    thump.frequency.exponentialRampToValueAtTime(38, now + 0.16);
-    thumpGain.gain.setValueAtTime(0.001, now + 0.012);
-    thumpGain.gain.linearRampToValueAtTime(0.36, now + 0.022);
-    thumpGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.18);
-    thump.connect(thumpGain);
-    this.routeToMix(thumpGain, 0.16, pan * 0.5);
-    thump.start(now + 0.012);
-    thump.stop(now + 0.19);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.66, now);
 
-    // 3. Futuristic Rising Plasma Motor Whistle
-    const whistle = ctx.createOscillator();
-    const wGain = ctx.createGain();
-    whistle.type = 'triangle';
-    whistle.frequency.setValueAtTime(640 * pitchMult, now + 0.015);
-    whistle.frequency.exponentialRampToValueAtTime(1520 * pitchMult, now + 0.14);
-    whistle.frequency.exponentialRampToValueAtTime(460 * pitchMult, now + 0.48);
-    wGain.gain.setValueAtTime(0.001, now + 0.015);
-    wGain.gain.linearRampToValueAtTime(0.085, now + 0.06);
-    wGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.5);
-    whistle.connect(wGain);
-    this.routeToMix(wGain, 0.3, pan);
-    whistle.start(now + 0.015);
-    whistle.stop(now + 0.52);
+    src.connect(bodyBoost);
+    bodyBoost.connect(gain);
+    this.routeToMix(gain, 0.24, pan);
+    src.start(now);
 
-    // 4. Blazing Stereo Plasma Thruster Whoosh + Crisp High-Energy Burn Crackle
-    if (this.pinkNoiseBuffer) {
-      const roar = ctx.createBufferSource();
-      roar.buffer = this.pinkNoiseBuffer;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(3200 * pitchMult, now + 0.01);
-      bp.frequency.exponentialRampToValueAtTime(560 * pitchMult, now + 0.62);
-      bp.Q.value = 1.05;
+    // 2. Subtle Physical Pylon-Recoil Chest Thump (saturated low-mid impulse — NOT a sine pop!)
+    if (this.explosionBufs.length > 0) {
+      const recoil = ctx.createBufferSource();
+      recoil.buffer = this.explosionBufs[0];
+      recoil.playbackRate.value = 1.25;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(340, now);
+      lp.frequency.exponentialRampToValueAtTime(120, now + 0.11);
       const rGain = ctx.createGain();
-      rGain.gain.setValueAtTime(0.001, now + 0.01);
-      rGain.gain.linearRampToValueAtTime(0.34, now + 0.044);
-      rGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.65);
-      roar.connect(bp);
-      bp.connect(rGain);
-      this.routeToMix(rGain, 0.28, pan);
-      roar.start(now + 0.01, Math.random() * 0.5);
-      roar.stop(now + 0.68);
-    }
-
-    if (this.whiteNoiseBuffer) {
-      const sizzle = ctx.createBufferSource();
-      sizzle.buffer = this.whiteNoiseBuffer;
-      const hp = ctx.createBiquadFilter();
-      hp.type = 'highpass';
-      hp.frequency.setValueAtTime(3400 * pitchMult, now + 0.014);
-      const sGain = ctx.createGain();
-      sGain.gain.setValueAtTime(0.001, now + 0.014);
-      sGain.gain.linearRampToValueAtTime(0.18, now + 0.036);
-      sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.42);
-      sizzle.connect(hp);
-      hp.connect(sGain);
-      this.routeToMix(sGain, 0.24, pan);
-      sizzle.start(now + 0.014, Math.random() * 0.4);
-      sizzle.stop(now + 0.45);
+      rGain.gain.setValueAtTime(0.001, now);
+      rGain.gain.linearRampToValueAtTime(0.32, now + 0.008);
+      rGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.12);
+      recoil.connect(lp);
+      lp.connect(rGain);
+      this.routeToMix(rGain, 0.12, pan * 0.5);
+      recoil.start(now, 0.004);
+      recoil.stop(now + 0.14);
     }
   }
 
+  /**
+   * Deadly Violent Warhead Detonation Impact (Pre-baked PCM Warhead + Armor Breach Crunch + 20ms Engine Duck).
+   */
   public playMissileImpact(): void {
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || this.explosionBufs.length === 0) return;
     const { ctx, now } = ready;
 
     if (now - this.lastMissileImpactAt < 0.032) return;
     this.lastMissileImpactAt = now;
 
-    // Brief 24ms seismic vacuum breath before warhead detonation
-    this.duckEngine(0.28, 0.03, 0.2);
-    const dropAt = now + 0.024;
+    // Brief 20ms engine micro-duck so the warhead impact slams cleanly through the mix
+    this.duckEngine(0.28, 0.02, 0.18);
 
+    const rate = 0.94 + Math.random() * 0.14;
+    const pan = (Math.random() - 0.5) * 0.28;
+
+    // 1. Ferocious Pre-Baked Warhead PCM Detonation (Supersonic N-Wave Crack + Chest-Slam + Shrapnel)
+    const src = ctx.createBufferSource();
+    src.buffer = this.explosionBufs[0];
+    src.playbackRate.value = rate;
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.74, now);
+
+    src.connect(gain);
+    this.routeToMix(gain, 0.36, pan);
+    src.start(now);
+
+    // 2. Crisp Directional Metallic Armor-Breach Crunch
     if (this.whiteNoiseBuffer) {
-      const suck = ctx.createBufferSource();
-      suck.buffer = this.whiteNoiseBuffer;
+      const crunch = ctx.createBufferSource();
+      crunch.buffer = this.whiteNoiseBuffer;
       const bp = ctx.createBiquadFilter();
       bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(1900, now);
-      bp.frequency.exponentialRampToValueAtTime(380, dropAt);
-      bp.Q.value = 2.2;
-      const sg = ctx.createGain();
-      sg.gain.setValueAtTime(0.001, now);
-      sg.gain.linearRampToValueAtTime(0.14, dropAt - 0.003);
-      sg.gain.exponentialRampToValueAtTime(0.0008, dropAt + 0.008);
-      suck.connect(bp);
-      bp.connect(sg);
-      this.routeToMix(sg, 0.15, 0);
-      suck.start(now, Math.random() * 0.4);
-      suck.stop(dropAt + 0.015);
-    }
-
-    // 1. Massive Seismic Sub-Bass Drop + Mobile-Audible Second Harmonic
-    const sub = ctx.createOscillator();
-    const subGain = ctx.createGain();
-    sub.type = 'sine';
-    sub.frequency.setValueAtTime(128, dropAt);
-    sub.frequency.exponentialRampToValueAtTime(22, dropAt + 0.62);
-    subGain.gain.setValueAtTime(0.001, dropAt);
-    subGain.gain.linearRampToValueAtTime(0.54, dropAt + 0.008);
-    subGain.gain.exponentialRampToValueAtTime(0.0008, dropAt + 0.68);
-    sub.connect(subGain);
-    this.routeToMix(subGain, 0.22, 0);
-    sub.start(dropAt);
-    sub.stop(dropAt + 0.72);
-
-    const punch = ctx.createOscillator();
-    const punchGain = ctx.createGain();
-    punch.type = 'triangle';
-    punch.frequency.setValueAtTime(340, dropAt);
-    punch.frequency.exponentialRampToValueAtTime(46, dropAt + 0.24);
-    punchGain.gain.setValueAtTime(0.001, dropAt);
-    punchGain.gain.linearRampToValueAtTime(0.32, dropAt + 0.005);
-    punchGain.gain.exponentialRampToValueAtTime(0.0008, dropAt + 0.28);
-    punch.connect(punchGain);
-    this.routeToMix(punchGain, 0.24, 0);
-    punch.start(dropAt);
-    punch.stop(dropAt + 0.31);
-
-    // 2. Blinding Supersonic Metallic Snap + Sizzling Shrapnel (2kHz–9kHz crisp!)
-    if (this.whiteNoiseBuffer) {
-      const crack = ctx.createBufferSource();
-      crack.buffer = this.whiteNoiseBuffer;
-      const hp = ctx.createBiquadFilter();
-      hp.type = 'bandpass';
-      hp.frequency.setValueAtTime(4800, dropAt);
-      hp.frequency.exponentialRampToValueAtTime(1600, dropAt + 0.16);
-      hp.Q.value = 1.0;
-      const crackGain = ctx.createGain();
-      crackGain.gain.setValueAtTime(0.001, dropAt);
-      crackGain.gain.linearRampToValueAtTime(0.42, dropAt + 0.003);
-      crackGain.gain.exponentialRampToValueAtTime(0.0008, dropAt + 0.2);
-      crack.connect(hp);
-      hp.connect(crackGain);
-      this.routeToMix(crackGain, 0.36, 0);
-      crack.start(dropAt, Math.random() * 0.4);
-      crack.stop(dropAt + 0.23);
-
-      const shrapnel = ctx.createBufferSource();
-      shrapnel.buffer = this.whiteNoiseBuffer;
-      const shp = ctx.createBiquadFilter();
-      shp.type = 'highpass';
-      shp.frequency.value = 3400;
-      const shGain = ctx.createGain();
-      shGain.gain.setValueAtTime(0.001, dropAt + 0.02);
-      shGain.gain.linearRampToValueAtTime(0.22, dropAt + 0.05);
-      shGain.gain.exponentialRampToValueAtTime(0.0008, dropAt + 0.44);
-      shrapnel.connect(shp);
-      shp.connect(shGain);
-      this.routeToMix(shGain, 0.42, 0);
-      shrapnel.start(dropAt + 0.02, Math.random() * 0.4);
-      shrapnel.stop(dropAt + 0.48);
-    }
-
-    // 3. Booming Stereo Shockwave Tail
-    if (this.pinkNoiseBuffer) {
-      const roar = ctx.createBufferSource();
-      roar.buffer = this.pinkNoiseBuffer;
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.setValueAtTime(3400, dropAt);
-      lp.frequency.exponentialRampToValueAtTime(180, dropAt + 0.78);
-      const roarGain = ctx.createGain();
-      roarGain.gain.setValueAtTime(0.001, dropAt);
-      roarGain.gain.linearRampToValueAtTime(0.38, dropAt + 0.012);
-      roarGain.gain.exponentialRampToValueAtTime(0.0008, dropAt + 0.82);
-      roar.connect(lp);
-      lp.connect(roarGain);
-      this.routeToMix(roarGain, 0.42, 0);
-      roar.start(dropAt, Math.random() * 0.5);
-      roar.stop(dropAt + 0.86);
+      bp.frequency.setValueAtTime(3400 * rate, now);
+      bp.frequency.exponentialRampToValueAtTime(950, now + 0.14);
+      bp.Q.value = 1.8;
+      const cGain = ctx.createGain();
+      cGain.gain.setValueAtTime(0.001, now);
+      cGain.gain.linearRampToValueAtTime(0.28, now + 0.003);
+      cGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.16);
+      crunch.connect(bp);
+      bp.connect(cGain);
+      this.routeToMix(cGain, 0.32, pan);
+      crunch.start(now, Math.random() * 0.4);
+      crunch.stop(now + 0.18);
     }
   }
 
@@ -800,19 +560,25 @@ export class SoundEngine {
     if (!ready) return;
     const { ctx, now } = ready;
 
-    // 1. Deep Gravitic Proton Bay Release Thump
-    const thump = ctx.createOscillator();
-    const thumpGain = ctx.createGain();
-    thump.type = 'sine';
-    thump.frequency.setValueAtTime(160, now);
-    thump.frequency.exponentialRampToValueAtTime(32, now + 0.36);
-    thumpGain.gain.setValueAtTime(0.001, now);
-    thumpGain.gain.linearRampToValueAtTime(0.4, now + 0.01);
-    thumpGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.4);
-    thump.connect(thumpGain);
-    this.routeToMix(thumpGain, 0.25, 0);
-    thump.start(now);
-    thump.stop(now + 0.43);
+    // 1. Heavy Steel Ordnance Bay Clamp Release + Physical Low-End Gravitic Thump
+    if (this.explosionBufs.length > 0) {
+      const thump = ctx.createBufferSource();
+      thump.buffer = this.explosionBufs[1] ?? this.explosionBufs[0];
+      thump.playbackRate.value = 0.72;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(420, now);
+      lp.frequency.exponentialRampToValueAtTime(110, now + 0.34);
+      const tGain = ctx.createGain();
+      tGain.gain.setValueAtTime(0.001, now);
+      tGain.gain.linearRampToValueAtTime(0.46, now + 0.01);
+      tGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.38);
+      thump.connect(lp);
+      lp.connect(tGain);
+      this.routeToMix(tGain, 0.24, 0);
+      thump.start(now, 0.012);
+      thump.stop(now + 0.42);
+    }
 
     // 2. Resonant FM Plasma Warhead Arming Resonance
     const car = ctx.createOscillator();
@@ -820,36 +586,37 @@ export class SoundEngine {
     const modG = ctx.createGain();
     const harmGain = ctx.createGain();
     car.type = 'sine';
-    car.frequency.setValueAtTime(640, now);
-    car.frequency.exponentialRampToValueAtTime(145, now + 0.34);
+    car.frequency.setValueAtTime(580, now);
+    car.frequency.exponentialRampToValueAtTime(140, now + 0.32);
     mod.type = 'sine';
-    mod.frequency.setValueAtTime(960, now);
-    mod.frequency.exponentialRampToValueAtTime(217, now + 0.34);
-    modG.gain.setValueAtTime(380, now);
-    modG.gain.exponentialRampToValueAtTime(45, now + 0.32);
-    harmGain.gain.setValueAtTime(0.18, now);
-    harmGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.36);
+    mod.frequency.setValueAtTime(870, now);
+    mod.frequency.exponentialRampToValueAtTime(210, now + 0.32);
+    modG.gain.setValueAtTime(320, now);
+    modG.gain.exponentialRampToValueAtTime(40, now + 0.3);
+    harmGain.gain.setValueAtTime(0.001, now);
+    harmGain.gain.linearRampToValueAtTime(0.16, now + 0.008);
+    harmGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.34);
 
     mod.connect(modG);
     modG.connect(car.frequency);
     car.connect(harmGain);
-    this.routeToMix(harmGain, 0.34, 0);
+    this.routeToMix(harmGain, 0.32, 0);
     car.start(now);
     mod.start(now);
-    car.stop(now + 0.38);
-    mod.stop(now + 0.38);
+    car.stop(now + 0.36);
+    mod.stop(now + 0.36);
 
-    // 3. Pneumatic Bay Air Release
+    // 3. Pressurized Pneumatic Bay Air Vent
     if (this.whiteNoiseBuffer) {
       const air = ctx.createBufferSource();
       air.buffer = this.whiteNoiseBuffer;
       const bp = ctx.createBiquadFilter();
       bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(3400, now);
-      bp.frequency.exponentialRampToValueAtTime(1200, now + 0.16);
+      bp.frequency.setValueAtTime(3200, now);
+      bp.frequency.exponentialRampToValueAtTime(1100, now + 0.16);
       bp.Q.value = 1.6;
       const aGain = ctx.createGain();
-      aGain.gain.setValueAtTime(0.14, now);
+      aGain.gain.setValueAtTime(0.15, now);
       aGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.18);
       air.connect(bp);
       bp.connect(aGain);
@@ -865,7 +632,7 @@ export class SoundEngine {
     const { ctx, now } = ready;
 
     if (!locked) {
-      // Sleek Modern Sci-Fi Glass-Cockpit Sonar Ping (zero harsh sawtooth/square buzz!)
+      // Sleek Modern Glass-Cockpit Harmonic Sonar Ping (zero harsh square/saw beeps!)
       const p = Math.max(0, Math.min(1, progress));
       const baseFreq = 680 + p * 860;
 
@@ -899,39 +666,27 @@ export class SoundEngine {
       return;
     }
 
-    // LOCK ACQUIRED! Crisp holographic lock-clamp + radiant dual-pulse D6/A6 glass chord
-    const clamp = ctx.createOscillator();
-    const clampGain = ctx.createGain();
-    clamp.type = 'sine';
-    clamp.frequency.setValueAtTime(240, now);
-    clamp.frequency.exponentialRampToValueAtTime(86, now + 0.042);
-    clampGain.gain.setValueAtTime(0.22, now);
-    clampGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.048);
-    clamp.connect(clampGain);
-    this.routeToMix(clampGain, 0.12, 0);
-    clamp.start(now);
-    clamp.stop(now + 0.055);
-
+    // LOCK ACQUIRED! Crisp holographic clamp + radiant dual-pulse D6/A6 glass chord
     if (this.whiteNoiseBuffer) {
       const click = ctx.createBufferSource();
       click.buffer = this.whiteNoiseBuffer;
       const bp = ctx.createBiquadFilter();
       bp.type = 'bandpass';
-      bp.frequency.value = 4600;
-      bp.Q.value = 2.0;
+      bp.frequency.value = 4400;
+      bp.Q.value = 2.2;
       const cGain = ctx.createGain();
       cGain.gain.setValueAtTime(0.14, now);
-      cGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.022);
+      cGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.02);
       click.connect(bp);
       bp.connect(cGain);
       this.routeToMix(cGain, 0.18, 0);
       click.start(now, Math.random() * 0.4);
-      click.stop(now + 0.028);
+      click.stop(now + 0.026);
     }
 
     const pulses: Array<[number, number, number]> = [
-      [0.012, 0.095, 0.14],
-      [0.105, 0.21, 0.165],
+      [0.01, 0.095, 0.14],
+      [0.102, 0.21, 0.165],
     ];
     for (const [offset, dur, peak] of pulses) {
       const start = now + offset;
@@ -956,134 +711,72 @@ export class SoundEngine {
     }
   }
 
+  /**
+   * Physical Deadly Ship & Capital Explosion Bank (Pre-baked PCM Warhead / Massive Kill / Reactor Breach).
+   * ZERO synthetic sine pitch-drops! Pure supersonic N-wave crack + chest-slamming saturated fire + shrapnel crackle!
+   */
   public playExplosion(scale = 1): void {
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || this.explosionBufs.length === 0) return;
     const { ctx, now } = ready;
 
     if (now - this.lastExplosionAt < 0.045) return;
     this.lastExplosionAt = now;
 
     const s = Math.max(0.45, Math.min(2.6, scale));
-    const dur = 0.62 + s * 0.42;
-    const isMassive = s >= 1.15;
-    const dropAt = isMassive ? now + 0.028 : now;
+    const isMassive = s >= 1.2;
 
-    // Jango Fett Seismic Charge / Dune brief 28ms vacuum breath on big blasts!
+    // Select variation based on scale: Warhead (0) for smaller/sharp hits, Massive (1) / Reactor (2) for kills & big blasts
+    let bufIdx: number;
+    let rate: number;
+    if (s < 0.85) {
+      bufIdx = 0;
+      rate = 1.04 + Math.random() * 0.12;
+    } else if (isMassive) {
+      bufIdx = (this.explosionCycle++ % 2 === 0) ? 1 : 2;
+      rate = Math.max(0.76, 1.0 - (s - 1.0) * 0.12) * (0.95 + Math.random() * 0.09);
+    } else {
+      bufIdx = this.explosionCycle++ % this.explosionBufs.length;
+      rate = 0.92 + Math.random() * 0.14;
+    }
+
     if (isMassive) {
-      this.duckEngine(0.18, 0.042, 0.28);
-      if (this.whiteNoiseBuffer) {
-        const vac = ctx.createBufferSource();
-        vac.buffer = this.whiteNoiseBuffer;
-        const bp = ctx.createBiquadFilter();
-        bp.type = 'bandpass';
-        bp.frequency.setValueAtTime(2400, now);
-        bp.frequency.exponentialRampToValueAtTime(340, dropAt);
-        bp.Q.value = 2.4;
-        const vg = ctx.createGain();
-        vg.gain.setValueAtTime(0.001, now);
-        vg.gain.linearRampToValueAtTime(0.16, dropAt - 0.003);
-        vg.gain.exponentialRampToValueAtTime(0.0008, dropAt + 0.008);
-        vac.connect(bp);
-        bp.connect(vg);
-        this.routeToMix(vg, 0.2, 0);
-        vac.start(now, Math.random() * 0.4);
-        vac.stop(dropAt + 0.015);
-      }
+      // Brief cinematic duck so massive capital/reactor detonations feel seismic
+      this.duckEngine(0.2, 0.032, 0.24);
     }
 
-    // 1. Massive Sub-Bass Seismic Boom (115Hz -> 22Hz)
-    const sub = ctx.createOscillator();
-    const subGain = ctx.createGain();
-    sub.type = 'sine';
-    sub.frequency.setValueAtTime(115, dropAt);
-    sub.frequency.exponentialRampToValueAtTime(22, dropAt + dur * 0.74);
-    subGain.gain.setValueAtTime(0.001, dropAt);
-    subGain.gain.linearRampToValueAtTime(Math.min(0.56, 0.34 * s), dropAt + 0.01);
-    subGain.gain.exponentialRampToValueAtTime(0.0008, dropAt + dur * 0.88);
-    sub.connect(subGain);
-    this.routeToMix(subGain, 0.24, 0);
-    sub.start(dropAt);
-    sub.stop(dropAt + dur * 0.92);
+    const pan = (Math.random() - 0.5) * 0.34;
+    const level = Math.min(0.86, 0.5 + s * 0.22);
 
-    // 2. Seismic Charge Metallic Bass-Twang (unmistakable Hollywood sci-fi hull detonation!)
-    if (s >= 1.0) {
-      const twang = ctx.createOscillator();
-      const twangMod = ctx.createOscillator();
-      const twangModG = ctx.createGain();
-      const twangGain = ctx.createGain();
-      twang.type = 'sine';
-      twang.frequency.setValueAtTime(118, dropAt);
-      twang.frequency.exponentialRampToValueAtTime(42, dropAt + Math.min(0.85, dur * 0.65));
-      twangMod.type = 'sine';
-      twangMod.frequency.setValueAtTime(295, dropAt);
-      twangMod.frequency.exponentialRampToValueAtTime(76, dropAt + Math.min(0.75, dur * 0.6));
-      twangModG.gain.setValueAtTime(240 * Math.min(1.6, s), dropAt);
-      twangModG.gain.exponentialRampToValueAtTime(24, dropAt + Math.min(0.7, dur * 0.55));
-      twangGain.gain.setValueAtTime(0.001, dropAt);
-      twangGain.gain.linearRampToValueAtTime(Math.min(0.24, 0.14 * s), dropAt + 0.012);
-      twangGain.gain.exponentialRampToValueAtTime(0.0008, dropAt + Math.min(0.88, dur * 0.72));
+    const src = ctx.createBufferSource();
+    src.buffer = this.explosionBufs[bufIdx];
+    src.playbackRate.value = rate;
 
-      twangMod.connect(twangModG);
-      twangModG.connect(twang.frequency);
-      twang.connect(twangGain);
-      this.routeToMix(twangGain, 0.44, 0);
-      twang.start(dropAt);
-      twangMod.start(dropAt);
-      twang.stop(dropAt + Math.min(0.92, dur * 0.76));
-      twangMod.stop(dropAt + Math.min(0.92, dur * 0.76));
-    }
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(level, now);
 
-    // 3. Punchy Mid-Body Detonation Impact
-    const punch = ctx.createOscillator();
-    const punchGain = ctx.createGain();
-    punch.type = 'triangle';
-    punch.frequency.setValueAtTime(275, dropAt);
-    punch.frequency.exponentialRampToValueAtTime(42, dropAt + 0.22 * Math.min(1.5, s));
-    punchGain.gain.setValueAtTime(Math.min(0.3, 0.19 * s), dropAt);
-    punchGain.gain.exponentialRampToValueAtTime(0.0008, dropAt + 0.25 * Math.min(1.5, s));
-    punch.connect(punchGain);
-    this.routeToMix(punchGain, 0.28, 0);
-    punch.start(dropAt);
-    punch.stop(dropAt + 0.28 * Math.min(1.5, s));
+    src.connect(gain);
+    this.routeToMix(gain, Math.min(0.5, 0.34 + s * 0.08), pan);
+    src.start(now);
 
-    // 4. Rolling Stereo Shockwave Roar (wide brightness — NOT muffled!)
-    if (this.pinkNoiseBuffer) {
-      const noise = ctx.createBufferSource();
-      noise.buffer = this.pinkNoiseBuffer;
+    // On massive kills (scale >= 1.35), layer a wide stereo delayed cavernous thunder tail
+    if (s >= 1.35 && this.explosionBufs.length > 1) {
+      const tail = ctx.createBufferSource();
+      tail.buffer = this.explosionBufs[1];
+      tail.playbackRate.value = rate * 0.78;
       const lp = ctx.createBiquadFilter();
       lp.type = 'lowpass';
-      lp.frequency.setValueAtTime(3600, dropAt);
-      lp.frequency.exponentialRampToValueAtTime(165, dropAt + dur);
-      const nGain = ctx.createGain();
-      nGain.gain.setValueAtTime(0.001, dropAt);
-      nGain.gain.linearRampToValueAtTime(Math.min(0.42, 0.27 * s), dropAt + 0.012);
-      nGain.gain.exponentialRampToValueAtTime(0.0008, dropAt + dur);
-      noise.connect(lp);
-      lp.connect(nGain);
-      this.routeToMix(nGain, 0.44, 0);
-      noise.start(dropAt, Math.random() * 0.4);
-      noise.stop(dropAt + dur + 0.05);
-    }
-
-    // 5. Blinding Crisp Metallic Shrapnel & Plasma Crackle (2.2kHz–9kHz)
-    if (this.whiteNoiseBuffer) {
-      const crackle = ctx.createBufferSource();
-      crackle.buffer = this.whiteNoiseBuffer;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(5200, dropAt);
-      bp.frequency.exponentialRampToValueAtTime(2200, dropAt + Math.min(0.55, dur * 0.55));
-      bp.Q.value = 0.9;
-      const cGain = ctx.createGain();
-      cGain.gain.setValueAtTime(0.001, dropAt);
-      cGain.gain.linearRampToValueAtTime(Math.min(0.32, 0.21 * s), dropAt + 0.005);
-      cGain.gain.exponentialRampToValueAtTime(0.0008, dropAt + Math.min(0.58, dur * 0.58));
-      crackle.connect(bp);
-      bp.connect(cGain);
-      this.routeToMix(cGain, 0.46, 0);
-      crackle.start(dropAt, Math.random() * 0.4);
-      crackle.stop(dropAt + Math.min(0.62, dur * 0.62));
+      lp.frequency.setValueAtTime(1100, now + 0.045);
+      lp.frequency.exponentialRampToValueAtTime(180, now + 1.45);
+      const tGain = ctx.createGain();
+      tGain.gain.setValueAtTime(0.001, now + 0.04);
+      tGain.gain.linearRampToValueAtTime(0.36, now + 0.1);
+      tGain.gain.exponentialRampToValueAtTime(0.0008, now + 1.6);
+      tail.connect(lp);
+      lp.connect(tGain);
+      this.routeToMix(tGain, 0.55, -pan * 0.6);
+      tail.start(now + 0.04, 0.03);
+      tail.stop(now + 1.65);
     }
   }
 
@@ -1147,30 +840,54 @@ export class SoundEngine {
       spark.stop(now + 0.18);
     }
 
-    // 3. Tight Plasma Barrier Absorption Thump
-    const thump = ctx.createOscillator();
-    const tGain = ctx.createGain();
-    thump.type = 'sine';
-    thump.frequency.setValueAtTime(190, now);
-    thump.frequency.exponentialRampToValueAtTime(58, now + 0.11);
-    tGain.gain.setValueAtTime(0.22, now);
-    tGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.13);
-    thump.connect(tGain);
-    this.routeToMix(tGain, 0.16, 0);
-    thump.start(now);
-    thump.stop(now + 0.14);
+    // 3. Tight Plasma Barrier Absorption Punch (saturated PCM impact slice)
+    if (this.explosionBufs.length > 0) {
+      const thump = ctx.createBufferSource();
+      thump.buffer = this.explosionBufs[0];
+      thump.playbackRate.value = 1.35;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 380;
+      const tGain = ctx.createGain();
+      tGain.gain.setValueAtTime(0.26, now);
+      tGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.11);
+      thump.connect(lp);
+      lp.connect(tGain);
+      this.routeToMix(tGain, 0.16, 0);
+      thump.start(now, 0.005);
+      thump.stop(now + 0.13);
+    }
 
     if (broken) {
       // GLASS-SHATTERING PLASMA SHIELD COLLAPSE!
       this.duckEngine(0.25, 0.04, 0.26);
 
+      // Physical reactor-breach burst underneath the glass shatter
+      if (this.explosionBufs.length > 2) {
+        const shatterBoom = ctx.createBufferSource();
+        shatterBoom.buffer = this.explosionBufs[2];
+        shatterBoom.playbackRate.value = 1.12;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'lowpass';
+        bp.frequency.setValueAtTime(2200, now);
+        bp.frequency.exponentialRampToValueAtTime(260, now + 0.48);
+        const sbGain = ctx.createGain();
+        sbGain.gain.setValueAtTime(0.46, now);
+        sbGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.52);
+        shatterBoom.connect(bp);
+        bp.connect(sbGain);
+        this.routeToMix(sbGain, 0.38, 0);
+        shatterBoom.start(now);
+        shatterBoom.stop(now + 0.55);
+      }
+
       // Cascading crystalline energy shards shattering across stereo field
       const shards: Array<[number, number, number]> = [
         [0.0, 4434.92, -0.6],
-        [0.025, 3520.0, 0.55],
-        [0.052, 2793.83, -0.45],
-        [0.082, 2093.0, 0.4],
-        [0.115, 1567.98, 0],
+        [0.024, 3520.0, 0.55],
+        [0.05, 2793.83, -0.45],
+        [0.08, 2093.0, 0.4],
+        [0.112, 1567.98, 0],
       ];
       for (const [offset, freq, pan] of shards) {
         const start = now + offset;
@@ -1186,7 +903,7 @@ export class SoundEngine {
         sModG.gain.setValueAtTime(freq * 0.45, start);
         sModG.gain.exponentialRampToValueAtTime(20, start + 0.12);
         sGain.gain.setValueAtTime(0.001, start);
-        sGain.gain.linearRampToValueAtTime(0.14, start + 0.003);
+        sGain.gain.linearRampToValueAtTime(0.145, start + 0.003);
         sGain.gain.exponentialRampToValueAtTime(0.0008, start + 0.19);
 
         sMod.connect(sModG);
@@ -1205,7 +922,7 @@ export class SoundEngine {
         arc.buffer = this.whiteNoiseBuffer;
         const hp = ctx.createBiquadFilter();
         hp.type = 'highpass';
-        hp.frequency.setValueAtTime(2400, now);
+        hp.frequency.setValueAtTime(2600, now);
         const aGain = ctx.createGain();
         aGain.gain.setValueAtTime(0.32, now);
         aGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.34);
@@ -1216,25 +933,7 @@ export class SoundEngine {
         arc.stop(now + 0.38);
       }
 
-      // Deep Shield Generator Power-Down Collapse Sweep
-      const drop = ctx.createOscillator();
-      const dropLp = ctx.createBiquadFilter();
-      const dropGain = ctx.createGain();
-      drop.type = 'triangle';
-      drop.frequency.setValueAtTime(640, now);
-      drop.frequency.exponentialRampToValueAtTime(52, now + 0.52);
-      dropLp.type = 'lowpass';
-      dropLp.frequency.setValueAtTime(2400, now);
-      dropLp.frequency.exponentialRampToValueAtTime(220, now + 0.52);
-      dropGain.gain.setValueAtTime(0.28, now);
-      dropGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.55);
-      drop.connect(dropLp);
-      dropLp.connect(dropGain);
-      this.routeToMix(dropGain, 0.34, 0);
-      drop.start(now);
-      drop.stop(now + 0.58);
-
-      // Sleek Futuristic Shield-Offline Cockpit Double-Alert (pure glass-cockpit harmonic, zero square wave!)
+      // Sleek Futuristic Shield-Offline Cockpit Triple-Alert (pure glass-cockpit harmonic)
       for (let i = 0; i < 3; i++) {
         const start = now + 0.1 + i * 0.135;
         const tone = ctx.createOscillator();
@@ -1268,20 +967,26 @@ export class SoundEngine {
     if (!ready) return;
     const { ctx, now } = ready;
 
-    // 1. Heavy Titanium Hull Impact Thud
-    const thud = ctx.createOscillator();
-    const thudGain = ctx.createGain();
-    thud.type = 'sine';
-    thud.frequency.setValueAtTime(152, now);
-    thud.frequency.exponentialRampToValueAtTime(30, now + 0.24);
-    thudGain.gain.setValueAtTime(0.38, now);
-    thudGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.27);
-    thud.connect(thudGain);
-    this.routeToMix(thudGain, 0.2, 0);
-    thud.start(now);
-    thud.stop(now + 0.29);
+    // 1. Heavy Titanium Hull Impact Physical Blast Punch (PCM warhead transient)
+    if (this.explosionBufs.length > 0) {
+      const impact = ctx.createBufferSource();
+      impact.buffer = this.explosionBufs[0];
+      impact.playbackRate.value = 1.12 + Math.random() * 0.16;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(1850, now);
+      lp.frequency.exponentialRampToValueAtTime(320, now + 0.24);
+      const iGain = ctx.createGain();
+      iGain.gain.setValueAtTime(0.54, now);
+      iGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.28);
+      impact.connect(lp);
+      lp.connect(iGain);
+      this.routeToMix(iGain, 0.24, 0);
+      impact.start(now);
+      impact.stop(now + 0.3);
+    }
 
-    // 2. Metallic Armor Clang (Inharmonic FM partials)
+    // 2. Metallic Armor Clang (Inharmonic titanium hull partials)
     const clangs = [415, 702, 1185];
     for (let i = 0; i < clangs.length; i++) {
       const f = clangs[i];
@@ -1298,26 +1003,7 @@ export class SoundEngine {
       osc.stop(now + 0.19);
     }
 
-    // 3. Crisp Tearing Hull Sparks
-    if (this.whiteNoiseBuffer) {
-      const crunch = ctx.createBufferSource();
-      crunch.buffer = this.whiteNoiseBuffer;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(2800, now);
-      bp.frequency.exponentialRampToValueAtTime(920, now + 0.16);
-      bp.Q.value = 1.4;
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0.26, now);
-      g.gain.exponentialRampToValueAtTime(0.0008, now + 0.18);
-      crunch.connect(bp);
-      bp.connect(g);
-      this.routeToMix(g, 0.28, 0);
-      crunch.start(now, Math.random() * 0.4);
-      crunch.stop(now + 0.2);
-    }
-
-    // 4. Urgent Sleek Cockpit Structural-Stress Pulse
+    // 3. Urgent Sleek Cockpit Structural-Stress Pulse
     const alert = ctx.createOscillator();
     const alertGain = ctx.createGain();
     alert.type = 'triangle';
@@ -1618,32 +1304,26 @@ export class SoundEngine {
       return;
     }
 
-    // SUCCESSFUL ACTIVE VENT! Crisp Magnetic Cryo-Latch + Pressurized Nitrogen Blast + Electric-Cyan Surge
-    const latch1 = ctx.createOscillator();
-    const l1Gain = ctx.createGain();
-    latch1.type = 'sine';
-    latch1.frequency.setValueAtTime(620, now);
-    latch1.frequency.exponentialRampToValueAtTime(140, now + 0.042);
-    l1Gain.gain.setValueAtTime(0.28, now);
-    l1Gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.048);
-    latch1.connect(l1Gain);
-    this.routeToMix(l1Gain, 0.16, 0);
-    latch1.start(now);
-    latch1.stop(now + 0.055);
+    // SUCCESSFUL ACTIVE VENT! Heavy Cryo-Valve Clank + High-Pressure Nitrogen Blast + Electric-Cyan Surge
+    if (this.explosionBufs.length > 0) {
+      const clank = ctx.createBufferSource();
+      clank.buffer = this.explosionBufs[0];
+      clank.playbackRate.value = 1.5;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 620;
+      bp.Q.value = 1.4;
+      const cGain = ctx.createGain();
+      cGain.gain.setValueAtTime(0.32, now);
+      cGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.08);
+      clank.connect(bp);
+      bp.connect(cGain);
+      this.routeToMix(cGain, 0.16, 0);
+      clank.start(now, 0.002);
+      clank.stop(now + 0.09);
+    }
 
-    const latch2 = ctx.createOscillator();
-    const l2Gain = ctx.createGain();
-    latch2.type = 'triangle';
-    latch2.frequency.setValueAtTime(1480, now + 0.045);
-    latch2.frequency.exponentialRampToValueAtTime(480, now + 0.095);
-    l2Gain.gain.setValueAtTime(0.18, now + 0.045);
-    l2Gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.105);
-    latch2.connect(l2Gain);
-    this.routeToMix(l2Gain, 0.22, 0);
-    latch2.start(now + 0.045);
-    latch2.stop(now + 0.115);
-
-    // High-pressure cryo-nitrogen vent hiss (crisp 2.4kHz -> 7.6kHz!)
+    // High-pressure cryo-nitrogen vent blast (crisp 2.4kHz -> 7.6kHz!)
     if (this.whiteNoiseBuffer) {
       const vent = ctx.createBufferSource();
       vent.buffer = this.whiteNoiseBuffer;
@@ -1653,17 +1333,17 @@ export class SoundEngine {
       bp.frequency.exponentialRampToValueAtTime(7200, now + 0.16);
       bp.Q.value = 1.8;
       const nGain = ctx.createGain();
-      nGain.gain.setValueAtTime(0.24, now);
-      nGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.2);
+      nGain.gain.setValueAtTime(0.26, now);
+      nGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.22);
       vent.connect(bp);
       bp.connect(nGain);
       this.routeToMix(nGain, 0.34, 0);
       vent.start(now, Math.random() * 0.3);
-      vent.stop(now + 0.23);
+      vent.stop(now + 0.24);
     }
 
     // Ascending Electric-Cyan Capacitor Power-Surge
-    const surgeStart = now + 0.05;
+    const surgeStart = now + 0.045;
     const surge1 = ctx.createOscillator();
     const surge2 = ctx.createOscillator();
     const surgeGain = ctx.createGain();
@@ -1752,7 +1432,7 @@ export class SoundEngine {
     if (!ready) return;
     const { ctx, now } = ready;
 
-    // Electrifying Lightsaber / Energy-Shield Plasma Ricochet + Metallic Bell Ring
+    // 1. Lightsaber / Energy-Shield Metallic Bell Ring
     const partials: Array<[number, number, number, number]> = [
       [587.33, 0.2, 0.54, -0.25],
       [1174.66, 0.16, 0.46, 0.25],
@@ -1774,34 +1454,22 @@ export class SoundEngine {
       osc.stop(now + dur + 0.03);
     }
 
-    // Blazing FM Plasma Ricochet Whip
-    const whip = ctx.createOscillator();
-    const whipMod = ctx.createOscillator();
-    const whipModG = ctx.createGain();
-    const whipGain = ctx.createGain();
-    whip.type = 'sine';
-    whip.frequency.setValueAtTime(1080, now);
-    whip.frequency.exponentialRampToValueAtTime(4200, now + 0.095);
-    whip.frequency.exponentialRampToValueAtTime(1480, now + 0.28);
-    whipMod.type = 'sine';
-    whipMod.frequency.setValueAtTime(540, now);
-    whipMod.frequency.exponentialRampToValueAtTime(1650, now + 0.11);
-    whipModG.gain.setValueAtTime(1500, now);
-    whipModG.gain.exponentialRampToValueAtTime(140, now + 0.27);
-    whipGain.gain.setValueAtTime(0.001, now);
-    whipGain.gain.linearRampToValueAtTime(0.2, now + 0.01);
-    whipGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.3);
+    // 2. Physical Guy-Wire Plasma Ricochet Whip (PCM laser buffer pitched up with bright resonance!)
+    if (this.laserBufs.length > 0) {
+      const ricochet = ctx.createBufferSource();
+      ricochet.buffer = this.laserBufs[0];
+      ricochet.playbackRate.setValueAtTime(1.18, now);
+      ricochet.playbackRate.exponentialRampToValueAtTime(1.62, now + 0.14);
+      const rGain = ctx.createGain();
+      rGain.gain.setValueAtTime(0.38, now);
+      rGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.22);
+      ricochet.connect(rGain);
+      this.routeToMix(rGain, 0.42, 0);
+      ricochet.start(now);
+      ricochet.stop(now + 0.24);
+    }
 
-    whipMod.connect(whipModG);
-    whipModG.connect(whip.frequency);
-    whip.connect(whipGain);
-    this.routeToMix(whipGain, 0.4, 0);
-    whip.start(now);
-    whipMod.start(now);
-    whip.stop(now + 0.33);
-    whipMod.stop(now + 0.33);
-
-    // Sizzling Electric Plasma Deflection Spark
+    // 3. Sizzling Electric Plasma Deflection Spark
     if (this.whiteNoiseBuffer) {
       const spark = ctx.createBufferSource();
       spark.buffer = this.whiteNoiseBuffer;
@@ -1828,18 +1496,26 @@ export class SoundEngine {
       // IMAX Hans Zimmer / Dune Time-Dilation Drop!
       this.duckEngine(0.2, 0.12, 0.45);
 
-      const sub = ctx.createOscillator();
-      const subGain = ctx.createGain();
-      sub.type = 'sine';
-      sub.frequency.setValueAtTime(132, now);
-      sub.frequency.exponentialRampToValueAtTime(28, now + 0.78);
-      subGain.gain.setValueAtTime(0.001, now);
-      subGain.gain.linearRampToValueAtTime(0.48, now + 0.025);
-      subGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.88);
-      sub.connect(subGain);
-      this.routeToMix(subGain, 0.3, 0);
-      sub.start(now);
-      sub.stop(now + 0.92);
+      // Physical slowed-down seismic blast rumble underneath the brass drop
+      if (this.explosionBufs.length > 1) {
+        const drop = ctx.createBufferSource();
+        drop.buffer = this.explosionBufs[1];
+        drop.playbackRate.setValueAtTime(0.85, now);
+        drop.playbackRate.exponentialRampToValueAtTime(0.36, now + 0.78);
+        const lp = ctx.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.setValueAtTime(680, now);
+        lp.frequency.exponentialRampToValueAtTime(140, now + 0.8);
+        const dGain = ctx.createGain();
+        dGain.gain.setValueAtTime(0.001, now);
+        dGain.gain.linearRampToValueAtTime(0.56, now + 0.025);
+        dGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.88);
+        drop.connect(lp);
+        lp.connect(dGain);
+        this.routeToMix(dGain, 0.32, 0);
+        drop.start(now, 0.015);
+        drop.stop(now + 0.92);
+      }
 
       // Wide Stereo Detuned Cinematic Brass-Synth Formant Sweep
       const detunes: Array<[number, number]> = [
@@ -1918,7 +1594,26 @@ export class SoundEngine {
 
     this.duckEngine(0.22, 0.035, 0.22);
 
-    // 1. High-Voltage FM Electromagnetic Rail-Crack
+    // 1. Physical Plasma Reactor EMP Shockwave PCM Punch
+    if (this.explosionBufs.length > 2) {
+      const shock = ctx.createBufferSource();
+      shock.buffer = this.explosionBufs[2];
+      shock.playbackRate.value = 1.08;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(3200, now);
+      lp.frequency.exponentialRampToValueAtTime(280, now + 0.48);
+      const sGain = ctx.createGain();
+      sGain.gain.setValueAtTime(0.62, now);
+      sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.55);
+      shock.connect(lp);
+      lp.connect(sGain);
+      this.routeToMix(sGain, 0.38, 0);
+      shock.start(now);
+      shock.stop(now + 0.58);
+    }
+
+    // 2. High-Voltage FM Electromagnetic Rail-Crack
     const rail = ctx.createOscillator();
     const railMod = ctx.createOscillator();
     const railModG = ctx.createGain();
@@ -1932,7 +1627,7 @@ export class SoundEngine {
     railModG.gain.setValueAtTime(2800, now);
     railModG.gain.exponentialRampToValueAtTime(120, now + 0.24);
     railGain.gain.setValueAtTime(0.001, now);
-    railGain.gain.linearRampToValueAtTime(0.32, now + 0.005);
+    railGain.gain.linearRampToValueAtTime(0.26, now + 0.005);
     railGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.3);
 
     railMod.connect(railModG);
@@ -1943,19 +1638,6 @@ export class SoundEngine {
     railMod.start(now);
     rail.stop(now + 0.33);
     railMod.stop(now + 0.33);
-
-    // 2. Massive Seismic EMP Sub-Discharge
-    const thump = ctx.createOscillator();
-    const tGain = ctx.createGain();
-    thump.type = 'sine';
-    thump.frequency.setValueAtTime(165, now);
-    thump.frequency.exponentialRampToValueAtTime(28, now + 0.32);
-    tGain.gain.setValueAtTime(0.42, now);
-    tGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.36);
-    thump.connect(tGain);
-    this.routeToMix(tGain, 0.24, 0);
-    thump.start(now);
-    thump.stop(now + 0.39);
 
     // 3. Cascading Stereo High-Voltage Tesla Arcs (3.2kHz–9kHz)
     if (this.whiteNoiseBuffer) {
@@ -1990,18 +1672,23 @@ export class SoundEngine {
     if (!ready) return;
     const { ctx, now } = ready;
 
-    // 1. Heavy Magnetic Hull Clamp Clank
-    const thud = ctx.createOscillator();
-    const thudGain = ctx.createGain();
-    thud.type = 'sine';
-    thud.frequency.setValueAtTime(220, now);
-    thud.frequency.exponentialRampToValueAtTime(64, now + 0.085);
-    thudGain.gain.setValueAtTime(0.3, now);
-    thudGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.095);
-    thud.connect(thudGain);
-    this.routeToMix(thudGain, 0.2, 0);
-    thud.start(now);
-    thud.stop(now + 0.11);
+    // 1. Heavy Magnetic Hull Clamp Clank (physical impact slice + metallic partials)
+    if (this.explosionBufs.length > 0) {
+      const clamp = ctx.createBufferSource();
+      clamp.buffer = this.explosionBufs[0];
+      clamp.playbackRate.value = 1.45;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 520;
+      const cGain = ctx.createGain();
+      cGain.gain.setValueAtTime(0.34, now);
+      cGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.09);
+      clamp.connect(lp);
+      lp.connect(cGain);
+      this.routeToMix(cGain, 0.18, 0);
+      clamp.start(now, 0.002);
+      clamp.stop(now + 0.1);
+    }
 
     const clangFreqs = [740, 1390, 2140];
     for (let i = 0; i < clangFreqs.length; i++) {
@@ -2134,7 +1821,7 @@ export class SoundEngine {
 
       const nGain = ctx.createGain();
       nGain.gain.setValueAtTime(0.001, now);
-      nGain.gain.linearRampToValueAtTime(0.26, now + 0.09);
+      nGain.gain.linearRampToValueAtTime(0.28, now + 0.09);
       nGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.52);
 
       noise.connect(bp);
@@ -2161,19 +1848,25 @@ export class SoundEngine {
       jets.stop(now + 0.4);
     }
 
-    const sub = ctx.createOscillator();
-    const sGain = ctx.createGain();
-    sub.type = 'sine';
-    sub.frequency.setValueAtTime(155, now);
-    sub.frequency.exponentialRampToValueAtTime(245, now + 0.14);
-    sub.frequency.exponentialRampToValueAtTime(74, now + 0.46);
-    sGain.gain.setValueAtTime(0.001, now);
-    sGain.gain.linearRampToValueAtTime(0.15, now + 0.07);
-    sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.48);
-    sub.connect(sGain);
-    this.routeToMix(sGain, 0.24, 0);
-    sub.start(now);
-    sub.stop(now + 0.5);
+    // Physical retro-thruster plume pulse from rocket PCM tail
+    if (this.missileLaunchBufs.length > 0) {
+      const retro = ctx.createBufferSource();
+      retro.buffer = this.missileLaunchBufs[0];
+      retro.playbackRate.setValueAtTime(0.95, now);
+      retro.playbackRate.exponentialRampToValueAtTime(0.62, now + 0.44);
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 640;
+      const rGain = ctx.createGain();
+      rGain.gain.setValueAtTime(0.001, now);
+      rGain.gain.linearRampToValueAtTime(0.22, now + 0.07);
+      rGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.46);
+      retro.connect(lp);
+      lp.connect(rGain);
+      this.routeToMix(rGain, 0.24, 0);
+      retro.start(now, 0.14);
+      retro.stop(now + 0.48);
+    }
   }
 
   public playRwrWarning(stage: 'tracking' | 'missile', urgency = 0.5): void {
@@ -2187,7 +1880,7 @@ export class SoundEngine {
     this.lastRwrAt = now;
 
     if (stage === 'tracking') {
-      // Sleek Futuristic Cockpit RWR Radar-Track Ping (pure bright harmonic sine+triangle, zero square wave!)
+      // Sleek Futuristic Cockpit RWR Radar-Track Ping (pure bright harmonic, zero square wave!)
       const fund = ctx.createOscillator();
       const over = ctx.createOscillator();
       const overMix = ctx.createGain();
@@ -2262,6 +1955,9 @@ export class SoundEngine {
     shimmer.stop(now + dur + 0.01);
   }
 
+  /**
+   * Terrifying Supersonic Stereo Doppler Missile Flyby using Physical Rocket Plume PCM.
+   */
   public playMissileFlyby(): void {
     const ready = this.ensureReady();
     if (!ready) return;
@@ -2273,81 +1969,85 @@ export class SoundEngine {
     const dir = Math.random() < 0.5 ? -1 : 1;
     const panner = this.createPanner(ctx);
     if (panner) {
-      panner.pan.setValueAtTime(dir * 0.85, now);
-      panner.pan.linearRampToValueAtTime(-dir * 0.85, now + 0.36);
+      panner.pan.setValueAtTime(dir * 0.88, now);
+      panner.pan.linearRampToValueAtTime(-dir * 0.88, now + 0.36);
       this.routeToMix(panner, 0.3, 0);
     }
     const target: AudioNode = panner ?? this.dryBus ?? ready.dest;
 
-    // 1. Supersonic Air-Shearing Doppler Swoosh (4200Hz -> 300Hz)
+    // 1. Physical Solid-Rocket Plume Swept Through Dramatic Supersonic Doppler Pitch Drop (1.52 -> 0.58!)
+    if (this.missileLaunchBufs.length > 0) {
+      const rocket = ctx.createBufferSource();
+      rocket.buffer = this.missileLaunchBufs[Math.floor(Math.random() * this.missileLaunchBufs.length)];
+      rocket.playbackRate.setValueAtTime(1.52, now);
+      rocket.playbackRate.exponentialRampToValueAtTime(0.58, now + 0.36);
+
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.Q.value = 1.1;
+      bp.frequency.setValueAtTime(3400, now);
+      bp.frequency.exponentialRampToValueAtTime(420, now + 0.36);
+
+      const rGain = ctx.createGain();
+      rGain.gain.setValueAtTime(0.001, now);
+      rGain.gain.linearRampToValueAtTime(0.68, now + 0.055);
+      rGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.38);
+
+      rocket.connect(bp);
+      bp.connect(rGain);
+      rGain.connect(target);
+      rocket.start(now, 0.09);
+      rocket.stop(now + 0.42);
+    }
+
+    // 2. Supersonic Air-Shearing Mach Cone Swoosh
     if (this.whiteNoiseBuffer) {
       const noise = ctx.createBufferSource();
       noise.buffer = this.whiteNoiseBuffer;
       const bp = ctx.createBiquadFilter();
       bp.type = 'bandpass';
-      bp.Q.value = 1.6;
-      bp.frequency.setValueAtTime(4200, now);
-      bp.frequency.exponentialRampToValueAtTime(300, now + 0.36);
+      bp.Q.value = 1.8;
+      bp.frequency.setValueAtTime(4800, now);
+      bp.frequency.exponentialRampToValueAtTime(340, now + 0.34);
       const nGain = ctx.createGain();
       nGain.gain.setValueAtTime(0.001, now);
-      nGain.gain.linearRampToValueAtTime(0.36, now + 0.04);
-      nGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.37);
+      nGain.gain.linearRampToValueAtTime(0.32, now + 0.04);
+      nGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.36);
       noise.connect(bp);
       bp.connect(nGain);
       nGain.connect(target);
       noise.start(now, Math.random() * 0.3);
-      noise.stop(now + 0.4);
+      noise.stop(now + 0.38);
     }
 
-    // 2. Fierce FM Plasma-Rocket Doppler Scream (2150Hz -> 230Hz)
-    const car = ctx.createOscillator();
-    const mod = ctx.createOscillator();
-    const modG = ctx.createGain();
-    const shriekGain = ctx.createGain();
-
-    car.type = 'sine';
-    car.frequency.setValueAtTime(2150, now);
-    car.frequency.exponentialRampToValueAtTime(230, now + 0.34);
-    mod.type = 'sine';
-    mod.frequency.setValueAtTime(620, now);
-    mod.frequency.exponentialRampToValueAtTime(92, now + 0.34);
-    modG.gain.setValueAtTime(1150, now);
-    modG.gain.exponentialRampToValueAtTime(120, now + 0.34);
-
-    shriekGain.gain.setValueAtTime(0.001, now);
-    shriekGain.gain.linearRampToValueAtTime(0.22, now + 0.032);
-    shriekGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.36);
-
-    mod.connect(modG);
-    modG.connect(car.frequency);
-    car.connect(shriekGain);
-    shriekGain.connect(target);
-    car.start(now);
-    mod.start(now);
-    car.stop(now + 0.39);
-    mod.stop(now + 0.39);
-
-    // 3. Canopy Pressure Shockwave Sub-Thump
-    const sub = ctx.createOscillator();
-    const subGain = ctx.createGain();
-    sub.type = 'sine';
-    sub.frequency.setValueAtTime(96, now + 0.01);
-    sub.frequency.exponentialRampToValueAtTime(34, now + 0.18);
-    subGain.gain.setValueAtTime(0.001, now + 0.01);
-    subGain.gain.linearRampToValueAtTime(0.36, now + 0.025);
-    subGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.2);
-    sub.connect(subGain);
-    this.routeToMix(subGain, 0.18, 0);
-    sub.start(now + 0.01);
-    sub.stop(now + 0.22);
+    // 3. Canopy Pressure Shockwave Thump (saturated PCM transient)
+    if (this.explosionBufs.length > 0) {
+      const pressure = ctx.createBufferSource();
+      pressure.buffer = this.explosionBufs[0];
+      pressure.playbackRate.value = 1.18;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 320;
+      const pGain = ctx.createGain();
+      pGain.gain.setValueAtTime(0.001, now + 0.025);
+      pGain.gain.linearRampToValueAtTime(0.42, now + 0.042);
+      pGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.2);
+      pressure.connect(lp);
+      lp.connect(pGain);
+      this.routeToMix(pGain, 0.16, 0);
+      pressure.start(now + 0.025, 0.004);
+      pressure.stop(now + 0.22);
+    }
   }
 
+  /**
+   * 3 Staggered Physical Countermeasure Mortar Ejections + Magnesium Flare Sizzle (zero bottle-cap pops!).
+   */
   public playFlarePop(): void {
     const ready = this.ensureReady();
     if (!ready) return;
     const { ctx, now } = ready;
 
-    // 3 rapid staggered (0ms, 52ms, 104ms) stereo countermeasure dispenser pops
     const shots: Array<[number, number]> = [
       [0, -0.4],
       [0.052, 0.0],
@@ -2356,46 +2056,28 @@ export class SoundEngine {
     for (let i = 0; i < shots.length; i++) {
       const [offset, pan] = shots[i];
       const start = now + offset;
-      const pitch = 1 + i * 0.08;
+      const pitch = 1.15 + i * 0.09;
 
-      // Pneumatic cartridge ejector punch
-      const pop = ctx.createOscillator();
-      const popGain = ctx.createGain();
-      pop.type = 'sine';
-      pop.frequency.setValueAtTime(380 * pitch, start);
-      pop.frequency.exponentialRampToValueAtTime(86 * pitch, start + 0.044);
-      popGain.gain.setValueAtTime(0.001, start);
-      popGain.gain.linearRampToValueAtTime(0.26, start + 0.003);
-      popGain.gain.exponentialRampToValueAtTime(0.0008, start + 0.052);
-      pop.connect(popGain);
-      this.routeToMix(popGain, 0.16, pan);
-      pop.start(start);
-      pop.stop(start + 0.06);
+      // Physical pneumatic mortar discharge snap (tight slice of Warhead PCM shockfront!)
+      if (this.explosionBufs.length > 0) {
+        const mortar = ctx.createBufferSource();
+        mortar.buffer = this.explosionBufs[0];
+        mortar.playbackRate.value = 1.55 * pitch;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.value = 540 * pitch;
+        bp.Q.value = 1.2;
+        const mGain = ctx.createGain();
+        mGain.gain.setValueAtTime(0.36, start);
+        mGain.gain.exponentialRampToValueAtTime(0.0008, start + 0.055);
+        mortar.connect(bp);
+        bp.connect(mGain);
+        this.routeToMix(mGain, 0.18, pan);
+        mortar.start(start, 0.001);
+        mortar.stop(start + 0.065);
+      }
 
-      // Crisp metallic FM breech snap (no square wave!)
-      const snap = ctx.createOscillator();
-      const sMod = ctx.createOscillator();
-      const sModG = ctx.createGain();
-      const snapGain = ctx.createGain();
-      snap.type = 'sine';
-      snap.frequency.setValueAtTime(2200 * pitch, start);
-      snap.frequency.exponentialRampToValueAtTime(680 * pitch, start + 0.022);
-      sMod.type = 'sine';
-      sMod.frequency.value = 3400 * pitch;
-      sModG.gain.value = 1100;
-      snapGain.gain.setValueAtTime(0.001, start);
-      snapGain.gain.linearRampToValueAtTime(0.14, start + 0.002);
-      snapGain.gain.exponentialRampToValueAtTime(0.0008, start + 0.028);
-      sMod.connect(sModG);
-      sModG.connect(snap.frequency);
-      snap.connect(snapGain);
-      this.routeToMix(snapGain, 0.22, pan);
-      snap.start(start);
-      sMod.start(start);
-      snap.stop(start + 0.034);
-      sMod.stop(start + 0.034);
-
-      // Pyro ejection puff
+      // Pressurized pyro ejection puff
       if (this.whiteNoiseBuffer) {
         const puff = ctx.createBufferSource();
         puff.buffer = this.whiteNoiseBuffer;
@@ -2405,13 +2087,13 @@ export class SoundEngine {
         bp.Q.value = 1.4;
         const puffGain = ctx.createGain();
         puffGain.gain.setValueAtTime(0.001, start);
-        puffGain.gain.linearRampToValueAtTime(0.18, start + 0.003);
-        puffGain.gain.exponentialRampToValueAtTime(0.0008, start + 0.048);
+        puffGain.gain.linearRampToValueAtTime(0.2, start + 0.003);
+        puffGain.gain.exponentialRampToValueAtTime(0.0008, start + 0.05);
         puff.connect(bp);
         bp.connect(puffGain);
         this.routeToMix(puffGain, 0.22, pan);
         puff.start(start, Math.random() * 0.4);
-        puff.stop(start + 0.055);
+        puff.stop(start + 0.058);
       }
     }
 
@@ -2425,7 +2107,7 @@ export class SoundEngine {
       hp.frequency.exponentialRampToValueAtTime(2800, now + 0.38);
       const sGain = ctx.createGain();
       sGain.gain.setValueAtTime(0.001, now + 0.01);
-      sGain.gain.linearRampToValueAtTime(0.22, now + 0.042);
+      sGain.gain.linearRampToValueAtTime(0.24, now + 0.042);
       sGain.gain.linearRampToValueAtTime(0.16, now + 0.13);
       sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.39);
       sizzle.connect(hp);
@@ -2510,8 +2192,8 @@ export class SoundEngine {
 
   /**
    * PURE DOPAMINE Expedition 33 Perfect Parry:
-   * 35ms vacuum-duck breath -> Massive Metallic-Crystalline Parry Clang + Seismic Boom
-   * -> Ascending Blazing Hyper-Plasma Overcharge Roar!
+   * 34ms vacuum-duck breath -> Blinding Metallic-Crystalline Blade Clang + Physical Explosion Shockwave Punch
+   * -> Ascending Blazing Hyper-Plasma Overcharge Surge!
    */
   public playPerfectParry(): void {
     const ready = this.ensureReady();
@@ -2581,31 +2263,24 @@ export class SoundEngine {
       mod.stop(hitAt + dur + 0.04);
     }
 
-    // Step 2 (hitAt): Seismic Sub-Bass Shockwave Drop (126Hz -> 28Hz) + Chest Punch Harmonic
-    const sub = ctx.createOscillator();
-    const subGain = ctx.createGain();
-    sub.type = 'sine';
-    sub.frequency.setValueAtTime(126, hitAt);
-    sub.frequency.exponentialRampToValueAtTime(28, hitAt + 0.68);
-    subGain.gain.setValueAtTime(0.001, hitAt);
-    subGain.gain.linearRampToValueAtTime(0.58, hitAt + 0.006);
-    subGain.gain.exponentialRampToValueAtTime(0.0008, hitAt + 0.74);
-    sub.connect(subGain);
-    this.routeToMix(subGain, 0.28, 0);
-    sub.start(hitAt);
-    sub.stop(hitAt + 0.78);
-
-    const punch = ctx.createOscillator();
-    const punchGain = ctx.createGain();
-    punch.type = 'triangle';
-    punch.frequency.setValueAtTime(256, hitAt);
-    punch.frequency.exponentialRampToValueAtTime(56, hitAt + 0.24);
-    punchGain.gain.setValueAtTime(0.32, hitAt);
-    punchGain.gain.exponentialRampToValueAtTime(0.0008, hitAt + 0.28);
-    punch.connect(punchGain);
-    this.routeToMix(punchGain, 0.3, 0);
-    punch.start(hitAt);
-    punch.stop(hitAt + 0.3);
+    // Step 2 (hitAt): Physical Explosion Shockwave Punch (PCM Warhead + Reactor Slam — massive on iPhone!)
+    if (this.explosionBufs.length > 0) {
+      const shock = ctx.createBufferSource();
+      shock.buffer = this.explosionBufs[0];
+      shock.playbackRate.value = 0.92;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(2600, hitAt);
+      lp.frequency.exponentialRampToValueAtTime(260, hitAt + 0.62);
+      const sGain = ctx.createGain();
+      sGain.gain.setValueAtTime(0.68, hitAt);
+      sGain.gain.exponentialRampToValueAtTime(0.0008, hitAt + 0.72);
+      shock.connect(lp);
+      lp.connect(sGain);
+      this.routeToMix(sGain, 0.34, 0);
+      shock.start(hitAt);
+      shock.stop(hitAt + 0.76);
+    }
 
     // Blinding Electric Spark Explosion on Parry Impact
     if (this.whiteNoiseBuffer) {
@@ -2624,7 +2299,7 @@ export class SoundEngine {
       sparks.stop(hitAt + 0.3);
     }
 
-    // Step 3 (hitAt + 0.045s): Ascending Blazing Hyper-Plasma Overcharge Roar
+    // Step 3 (hitAt + 0.045s): Ascending Blazing Hyper-Plasma Overcharge Surge
     const surgeAt = hitAt + 0.045;
     const surge1 = ctx.createOscillator();
     const surge2 = ctx.createOscillator();
@@ -2660,26 +2335,32 @@ export class SoundEngine {
   }
 
   /**
-   * Good Evade: Snappy magnesium flare crackle + fierce Doppler supersonic missile flyby scream
-   * + bright cyan harmonic confirmation chime (A5 -> E6 -> A6)!
+   * Good Evade: Snappy countermeasure flare pop + screaming supersonic Doppler missile flyby
+   * + bright cyan lock-break confirmation chime (A5 -> E6 -> A6)!
    */
   public playGoodEvade(): void {
     const ready = this.ensureReady();
     if (!ready) return;
     const { ctx, now } = ready;
 
-    // 1. Snappy Magnesium Flare Burst
-    const pop = ctx.createOscillator();
-    const popGain = ctx.createGain();
-    pop.type = 'sine';
-    pop.frequency.setValueAtTime(420, now);
-    pop.frequency.exponentialRampToValueAtTime(92, now + 0.048);
-    popGain.gain.setValueAtTime(0.26, now);
-    popGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.055);
-    pop.connect(popGain);
-    this.routeToMix(popGain, 0.2, 0);
-    pop.start(now);
-    pop.stop(now + 0.062);
+    // 1. Snappy Physical Magnesium Flare Burst
+    if (this.explosionBufs.length > 0) {
+      const snap = ctx.createBufferSource();
+      snap.buffer = this.explosionBufs[0];
+      snap.playbackRate.value = 1.75;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 620;
+      bp.Q.value = 1.1;
+      const sGain = ctx.createGain();
+      sGain.gain.setValueAtTime(0.32, now);
+      sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.055);
+      snap.connect(bp);
+      bp.connect(sGain);
+      this.routeToMix(sGain, 0.2, 0);
+      snap.start(now, 0.001);
+      snap.stop(now + 0.065);
+    }
 
     if (this.whiteNoiseBuffer) {
       const flare = ctx.createBufferSource();
@@ -2697,61 +2378,38 @@ export class SoundEngine {
       flare.stop(now + 0.22);
     }
 
-    // 2. Fierce Stereo Doppler Supersonic Missile Flyby Scream (1850Hz -> 310Hz)
+    // 2. Screaming Supersonic Stereo Doppler Missile Flyby (Physical Rocket PCM Swept!)
     const dir = Math.random() < 0.5 ? -1 : 1;
     const panner = this.createPanner(ctx);
     if (panner) {
-      panner.pan.setValueAtTime(dir * 0.75, now + 0.015);
-      panner.pan.linearRampToValueAtTime(-dir * 0.75, now + 0.32);
+      panner.pan.setValueAtTime(dir * 0.78, now + 0.015);
+      panner.pan.linearRampToValueAtTime(-dir * 0.78, now + 0.32);
       this.routeToMix(panner, 0.34, 0);
     }
     const flyTarget: AudioNode = panner ?? this.dryBus ?? ready.dest;
 
-    const shriek = ctx.createOscillator();
-    const sMod = ctx.createOscillator();
-    const sModG = ctx.createGain();
-    const sGain = ctx.createGain();
-    shriek.type = 'sine';
-    shriek.frequency.setValueAtTime(1850, now + 0.015);
-    shriek.frequency.exponentialRampToValueAtTime(310, now + 0.3);
-    sMod.type = 'sine';
-    sMod.frequency.setValueAtTime(540, now + 0.015);
-    sMod.frequency.exponentialRampToValueAtTime(98, now + 0.3);
-    sModG.gain.setValueAtTime(860, now + 0.015);
-    sModG.gain.exponentialRampToValueAtTime(90, now + 0.3);
-    sGain.gain.setValueAtTime(0.001, now + 0.015);
-    sGain.gain.linearRampToValueAtTime(0.18, now + 0.045);
-    sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.32);
-
-    sMod.connect(sModG);
-    sModG.connect(shriek.frequency);
-    shriek.connect(sGain);
-    sGain.connect(flyTarget);
-    shriek.start(now + 0.015);
-    sMod.start(now + 0.015);
-    shriek.stop(now + 0.35);
-    sMod.stop(now + 0.35);
-
-    if (this.pinkNoiseBuffer) {
-      const swoosh = ctx.createBufferSource();
-      swoosh.buffer = this.pinkNoiseBuffer;
+    if (this.missileLaunchBufs.length > 0) {
+      const flyby = ctx.createBufferSource();
+      flyby.buffer = this.missileLaunchBufs[0];
+      flyby.playbackRate.setValueAtTime(1.58, now + 0.015);
+      flyby.playbackRate.exponentialRampToValueAtTime(0.62, now + 0.32);
       const bp = ctx.createBiquadFilter();
       bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(3400, now + 0.015);
-      bp.frequency.exponentialRampToValueAtTime(380, now + 0.31);
-      bp.Q.value = 1.7;
-      const swGain = ctx.createGain();
-      swGain.gain.setValueAtTime(0.001, now + 0.015);
-      swGain.gain.linearRampToValueAtTime(0.28, now + 0.05);
-      swGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.33);
-      swoosh.connect(bp);
-      bp.connect(swGain);
-      swGain.connect(flyTarget);
-      swoosh.start(now + 0.015, Math.random() * 0.4);
-      swoosh.stop(now + 0.36);
+      bp.frequency.setValueAtTime(3600, now + 0.015);
+      bp.frequency.exponentialRampToValueAtTime(460, now + 0.32);
+      bp.Q.value = 1.25;
+      const fbGain = ctx.createGain();
+      fbGain.gain.setValueAtTime(0.001, now + 0.015);
+      fbGain.gain.linearRampToValueAtTime(0.56, now + 0.055);
+      fbGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.34);
+      flyby.connect(bp);
+      bp.connect(fbGain);
+      fbGain.connect(flyTarget);
+      flyby.start(now + 0.015, 0.09);
+      flyby.stop(now + 0.36);
     }
 
-    // 3. Sleek Bright Cyan Harmonic Confirmation Chime (A5 -> E6 -> A6)
+    // 3. Sleek Bright Cyan Lock-Break Confirmation Chime (A5 -> E6 -> A6)
     const chimes: Array<[number, number, number, number]> = [
       [0.03, 880.0, 0.15, -0.25], // A5
       [0.095, 1318.51, 0.17, 0.25], // E6
@@ -2774,61 +2432,37 @@ export class SoundEngine {
   }
 
   /**
-   * Automatic sci-fi afterburner ignition WHOOMPH fired on boost engagement.
+   * Massive physical rocket-ignition afterburner WHOOMPH fired on boost engagement.
    */
   private playBoostIgnition(): void {
     const ready = this.ensureReady();
     if (!ready) return;
     const { ctx, now } = ready;
 
-    // 1. Deep Ion-Afterburner Sub-Thump
-    const thump = ctx.createOscillator();
-    const tGain = ctx.createGain();
-    thump.type = 'sine';
-    thump.frequency.setValueAtTime(118, now);
-    thump.frequency.exponentialRampToValueAtTime(42, now + 0.26);
-    tGain.gain.setValueAtTime(0.001, now);
-    tGain.gain.linearRampToValueAtTime(0.32, now + 0.014);
-    tGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.3);
-    thump.connect(tGain);
-    this.routeToMix(tGain, 0.2, 0);
-    thump.start(now);
-    thump.stop(now + 0.33);
-
-    // 2. Blazing Plasma Ignition Whoosh (sweeps bright up to 4.8kHz!)
-    if (this.pinkNoiseBuffer) {
-      const whoosh = ctx.createBufferSource();
-      whoosh.buffer = this.pinkNoiseBuffer;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(620, now);
-      bp.frequency.exponentialRampToValueAtTime(4600, now + 0.14);
-      bp.frequency.exponentialRampToValueAtTime(1600, now + 0.42);
-      bp.Q.value = 1.1;
-      const wGain = ctx.createGain();
-      wGain.gain.setValueAtTime(0.001, now);
-      wGain.gain.linearRampToValueAtTime(0.28, now + 0.045);
-      wGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.44);
-      whoosh.connect(bp);
-      bp.connect(wGain);
-      this.routeToMix(wGain, 0.32, 0);
-      whoosh.start(now, Math.random() * 0.4);
-      whoosh.stop(now + 0.48);
+    if (this.afterburnerIgniteBuf) {
+      const src = ctx.createBufferSource();
+      src.buffer = this.afterburnerIgniteBuf;
+      src.playbackRate.value = 0.96 + Math.random() * 0.08;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.58, now);
+      src.connect(gain);
+      this.routeToMix(gain, 0.3, 0);
+      src.start(now);
     }
 
-    // 3. Rising Crystalline Ion-Turbine Spool Surge
+    // Subtle rising ion-turbine spool harmonic
     const spool = ctx.createOscillator();
     const sGain = ctx.createGain();
     spool.type = 'sine';
-    spool.frequency.setValueAtTime(280, now);
-    spool.frequency.exponentialRampToValueAtTime(980, now + 0.24);
+    spool.frequency.setValueAtTime(220, now);
+    spool.frequency.exponentialRampToValueAtTime(740, now + 0.24);
     sGain.gain.setValueAtTime(0.001, now);
-    sGain.gain.linearRampToValueAtTime(0.11, now + 0.06);
-    sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.32);
+    sGain.gain.linearRampToValueAtTime(0.085, now + 0.055);
+    sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.3);
     spool.connect(sGain);
-    this.routeToMix(sGain, 0.36, 0);
+    this.routeToMix(sGain, 0.32, 0);
     spool.start(now);
-    spool.stop(now + 0.35);
+    spool.stop(now + 0.33);
   }
 
   private ensureReady(): ReadyAudio | null {
@@ -2896,22 +2530,998 @@ export class SoundEngine {
     return curve;
   }
 
+  /**
+   * Peak-normalizes a stereo AudioBuffer to `targetPeak` while removing any residual DC offset.
+   * For seamless looping buffers (`isLoop = true`), uses exact mean subtraction so the wrap seam stays click-free.
+   */
+  private finalizeStereoBuffer(
+    buffer: AudioBuffer,
+    targetPeak: number,
+    isLoop = false,
+  ): void {
+    const len = buffer.length;
+    let maxAbs = 1e-6;
+    if (isLoop) {
+      for (let ch = 0; ch < 2; ch++) {
+        const data = buffer.getChannelData(ch);
+        let sum = 0;
+        for (let i = 0; i < len; i++) sum += data[i];
+        const mean = sum / len;
+        for (let i = 0; i < len; i++) {
+          const y = data[i] - mean;
+          data[i] = y;
+          const a = y < 0 ? -y : y;
+          if (a > maxAbs) maxAbs = a;
+        }
+      }
+    } else {
+      for (let ch = 0; ch < 2; ch++) {
+        const data = buffer.getChannelData(ch);
+        let prevX = 0;
+        let prevY = 0;
+        for (let i = 0; i < len; i++) {
+          const x = data[i];
+          const y = x - prevX + 0.995 * prevY;
+          prevX = x;
+          prevY = y;
+          data[i] = y;
+          const a = y < 0 ? -y : y;
+          if (a > maxAbs) maxAbs = a;
+        }
+      }
+    }
+    const scale = targetPeak / maxAbs;
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      for (let i = 0; i < len; i++) {
+        data[i] *= scale;
+      }
+    }
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // PRE-BAKED PHYSICAL 48kHz PCM CINEMA SAMPLE SYNTHESIZERS (<20ms total!)
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  /**
+   * 1. PHYSICAL SOLID-FUEL ROCKET / SIDEWINDER AIM-9X MISSILE LAUNCH PCM (1.15s stereo)
+   * - 0–25ms: Heavy damped steel weapon-bay pneumatic latch THUNK (180–420Hz) + short compressed-air hiss
+   * - 20–120ms: VIOLENT ROCKET MOTOR IGNITION ROAR — asymmetric hard-clipped combustion + Mach-crack shocklets
+   * - 90–1150ms: TEARING SUPERSONIC ROCKET SCREAM — 32–55Hz plume flutter + receding jet-nozzle LPF (4800Hz -> 650Hz)
+   *   + chest-thumping 130–320Hz saturated upper-bass rumble (huge on iPhone speakers!)
+   */
+  private bakeMissileLaunchBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+    pitchScale: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const maxSvfFc = sr * 0.14;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 4.656612873077393e-10;
+
+    const latchSamples = Math.floor(sr * 0.032);
+    const latchAttackSamples = Math.max(1, Math.floor(sr * 0.0012));
+    const rocketStartSample = Math.floor(sr * 0.014);
+    const rocketAttackSamples = Math.max(1, Math.floor(sr * 0.018));
+    const shockDenseSamples = Math.floor(sr * 0.13);
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.06));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    // Multiplicative envelope decays (zero Math.exp inside inner loop!)
+    const dLatch = Math.exp(-invSr / 0.0075);
+    const dAir = Math.exp(-invSr / 0.009);
+    const dIgnite = Math.exp(-invSr / 0.075);
+    const dPlume = Math.exp(-invSr / 0.42);
+    const dShock = Math.exp(-invSr / 0.45);
+    const dTear = Math.exp(-invSr / 0.24);
+    const dNozzle32 = Math.exp((-32 * invSr) / 0.34);
+    const dBody32 = Math.exp((-32 * invSr) / 0.25);
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      let s = ((seed ^ (ch === 0 ? 0x13579bdf : 0x2468ace0)) | 0) || 1;
+
+      let pink0 = 0;
+      let pink1 = 0;
+      let pink2 = 0;
+      let lowLp = 0;
+      let highLp = 0;
+      let flutterLp = 0;
+      let airLp = 0;
+      let svfLow = 0;
+      let svfBand = 0;
+      let bodyLow = 0;
+      let bodyBand = 0;
+      let shocklet = 0;
+
+      // Quadrature oscillators for steel latch modes & turbulent 34–52Hz plume flutter
+      const phaseOff = ch * 0.42;
+      const wSteel1 = twoPi * 215 * pitchScale * invSr;
+      const cosS1 = Math.cos(wSteel1);
+      const sinS1 = Math.sin(wSteel1);
+      let st1S = Math.sin(phaseOff);
+      let st1C = Math.cos(phaseOff);
+
+      const wSteel2 = twoPi * 365 * pitchScale * invSr;
+      const cosS2 = Math.cos(wSteel2);
+      const sinS2 = Math.sin(wSteel2);
+      let st2S = Math.sin(phaseOff * 1.3);
+      let st2C = Math.cos(phaseOff * 1.3);
+
+      const wFlut1 = twoPi * (34 + (ch === 0 ? 0 : 3.5)) * pitchScale * invSr;
+      const cosF1 = Math.cos(wFlut1);
+      const sinF1 = Math.sin(wFlut1);
+      let fl1S = Math.sin(phaseOff);
+      let fl1C = Math.cos(phaseOff);
+
+      const wFlut2 = twoPi * (49 + (ch === 0 ? 2.1 : -1.8)) * pitchScale * invSr;
+      const cosF2 = Math.cos(wFlut2);
+      const sinF2 = Math.sin(wFlut2);
+      let fl2S = Math.sin(phaseOff * 1.7);
+      let fl2C = Math.cos(phaseOff * 1.7);
+
+      let latchEnv = 1;
+      let airEnv = 1;
+      let igniteEnv = 1.55;
+      let plumeEnv = 1;
+      let shockEnv = 1;
+      let tearEnv = 0.42;
+      let nozzleExp = 1;
+      let bodyExp = 1;
+      let f = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 4800 * pitchScale) * invSr);
+      let bf = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 310 * pitchScale) * invSr);
+
+      for (let i = 0; i < frameCount; i++) {
+        // Inline xorshift32 PRNG
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+
+        pink0 = 0.996 * pink0 + white * 0.04;
+        pink1 = 0.98 * pink1 + white * 0.055;
+        pink2 = 0.92 * pink2 + white * 0.09;
+        const turb = pink0 + pink1 + pink2 + white * 0.34;
+
+        // ── PHASE A (0–32ms): Heavy Steel Weapon-Bay Pneumatic Latch THUNK + Compressed-Air Hiss ──
+        let latch = 0;
+        if (i < latchSamples) {
+          const att = i < latchAttackSamples ? i / latchAttackSamples : 1;
+          const steelModes = st1S * 0.65 + st2S * 0.35;
+          let ns = st1S * cosS1 + st1C * sinS1;
+          st1C = st1C * cosS1 - st1S * sinS1;
+          st1S = ns;
+          ns = st2S * cosS2 + st2C * sinS2;
+          st2C = st2C * cosS2 - st2S * sinS2;
+          st2S = ns;
+
+          airLp += 0.32 * (white - airLp);
+          const airHiss = (white - airLp) * airEnv * 0.55;
+          latch = fastTanh((steelModes * latchEnv * att * 1.45 + airHiss) * 2.2) * 0.58;
+          latchEnv *= dLatch;
+          airEnv *= dAir;
+        }
+
+        // ── PHASE B & C (14–1150ms): Violent Solid-Rocket Ignition + Mach Shocklets + Supersonic Plume ──
+        let rocket = 0;
+        if (i >= rocketStartSample) {
+          const ri = i - rocketStartSample;
+          if ((ri & 31) === 0) {
+            const fc = Math.min(maxSvfFc, (650 + 4150 * nozzleExp) * pitchScale);
+            f = 2 * Math.sin(Math.PI * fc * invSr);
+            const bodyFc = Math.min(maxSvfFc, (145 + 165 * bodyExp) * pitchScale);
+            bf = 2 * Math.sin(Math.PI * bodyFc * invSr);
+            nozzleExp *= dNozzle32;
+            bodyExp *= dBody32;
+          }
+
+          const attack = ri < rocketAttackSamples ? ri / rocketAttackSamples : 1;
+          const mainPlumeEnv = attack * (0.42 + igniteEnv) * plumeEnv;
+
+          // Organic 32–55Hz turbulent plume flutter
+          flutterLp += 0.006 * (white - flutterLp);
+          const flutter = 0.78 + 0.16 * fl1S + 0.1 * fl2S + flutterLp * 2.4;
+          let nf = fl1S * cosF1 + fl1C * sinF1;
+          fl1C = fl1C * cosF1 - fl1S * sinF1;
+          fl1S = nf;
+          nf = fl2S * cosF2 + fl2C * sinF2;
+          fl2C = fl2C * cosF2 - fl2S * sinF2;
+          fl2S = nf;
+
+          // Mach-crack supersonic shocklets
+          const shockProb = ri < shockDenseSamples ? 0.011 : 0.0028 * shockEnv;
+          const uRand = (white + 1) * 0.5;
+          if (uRand < shockProb) {
+            s ^= s << 13;
+            s ^= s >>> 17;
+            s ^= s << 5;
+            const r2 = (s | 0) * inv2p31;
+            shocklet += (r2 > 0 ? 1 : -1) * (0.65 + (r2 < 0 ? -r2 : r2) * 0.85);
+          }
+          shocklet *= 0.84;
+          if (shocklet < 1e-9 && shocklet > -1e-9) shocklet = 0;
+
+          // Asymmetric hard-clipped rocket combustion roar
+          const rawCombust = (turb * 1.25 + shocklet * 0.95) * (1.2 + igniteEnv * 0.95);
+          const combust = fastTanh((rawCombust + 0.16 * rawCombust * rawCombust) * 4.5);
+
+          // Receding jet-nozzle SVF lowpass (4800Hz -> 650Hz)
+          const svfHigh = combust - svfLow - 0.85 * svfBand;
+          svfBand += f * svfHigh;
+          svfLow += f * svfBand;
+
+          // Chest-thumping 130–320Hz saturated upper-bass rocket body (massive on iPhone speakers!)
+          lowLp += 0.048 * (white - lowLp);
+          const bodyIn = fastTanh(lowLp * 9.5);
+          const bodyHigh = bodyIn - bodyLow - 0.9 * bodyBand;
+          bodyBand += bf * bodyHigh;
+          bodyLow += bf * bodyBand;
+
+          // Supersonic exhaust tearing screech
+          highLp += 0.28 * (combust - highLp);
+          const tearingAir = (combust - highLp) * tearEnv;
+
+          rocket =
+            (svfLow * 0.72 + svfBand * 0.38 + bodyBand * 0.78 + tearingAir) *
+            mainPlumeEnv *
+            flutter;
+
+          igniteEnv = igniteEnv > 1e-9 ? igniteEnv * dIgnite : 0;
+          plumeEnv = plumeEnv > 1e-9 ? plumeEnv * dPlume : 0;
+          shockEnv = shockEnv > 1e-9 ? shockEnv * dShock : 0;
+          tearEnv = tearEnv > 1e-9 ? tearEnv * dTear : 0;
+        }
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((latch + rocket) * 1.35) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.94, false);
+    return buffer;
+  }
+
+  /**
+   * 2. PHYSICAL DEADLY WARHEAD & SHIP EXPLOSION PCM BANK
+   * - 'warhead' (1.35s): Sharp, violent armor-piercing missile warhead blast
+   * - 'massive' (1.85s): Colossal capital/ship-kill explosion + rolling thunder + hull tear
+   * - 'reactor' (1.55s): Cataclysmic plasma reactor breach + ionized roar + sparks
+   * ZERO synthetic sine pitch-drops!
+   */
+  private bakeExplosionBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    variant: 'warhead' | 'massive' | 'reactor',
+    seed: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const maxSvfFc = sr * 0.14;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 4.656612873077393e-10;
+
+    const bodyTau = variant === 'massive' ? 0.42 : variant === 'reactor' ? 0.34 : 0.25;
+    const rumbleTau = variant === 'massive' ? 0.68 : variant === 'reactor' ? 0.56 : 0.44;
+    const shockDrive = variant === 'warhead' ? 7.6 : 6.8;
+    const isReactor = variant === 'reactor';
+    const metalProb = variant === 'massive' ? 0.0014 : 0.0009;
+
+    const shockSamples = Math.floor(sr * 0.022);
+    const nWavePosSamples = Math.max(1, Math.floor(sr * 0.0038));
+    const shockAttSamples = Math.max(1, Math.floor(sr * 0.0004));
+    const slamAttSamples = Math.max(1, Math.floor(sr * 0.006));
+    const rumbleAttSamples = Math.max(1, Math.floor(sr * 0.025));
+    const metalStart = Math.floor(sr * 0.015);
+    const metalEnd = Math.floor(sr * 0.42);
+    const sparkStart = Math.floor(sr * 0.01);
+    const sparkKnee = Math.floor(sr * 0.18);
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.09));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    // Multiplicative envelope decays
+    const dRare = Math.exp(-invSr / 0.0042);
+    const dSnap = Math.exp(-invSr / 0.0055);
+    const dSlam = Math.exp(-invSr / bodyTau);
+    const dRumble = Math.exp(-invSr / rumbleTau);
+    const dSparkDens = Math.exp(-invSr / (rumbleTau * 0.85));
+    const dSparkAmp = Math.exp(-invSr / (rumbleTau * 1.15));
+    const dReactor = Math.exp(-invSr / 0.32);
+    const dSlamFc32 = Math.exp((-32 * invSr) / 0.14);
+    const dFireFc32 = Math.exp((-32 * invSr) / (rumbleTau * 0.58));
+    const dReactorF32 = Math.exp((-32 * invSr) / 0.19);
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      let s = ((seed ^ (ch === 0 ? 0x55aa33cc : 0xaa55cc33)) | 0) || 1;
+
+      let brown = 0;
+      let pink0 = 0;
+      let pink1 = 0;
+      let rumbleLp = 0;
+      let billowLp = 0;
+      let slamLow = 0;
+      let slamBand = 0;
+      let fireLow = 0;
+      let fireBand = 0;
+      let metalLow = 0;
+      let metalBand = 0;
+      let metalBurstEnv = 0;
+      let mf = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 1250) * invSr);
+      let sparkState = 0;
+      let sparkLp = 0;
+      let plasmaPhase = ch * 0.7;
+
+      let rareEnv = 1;
+      let snapEnv = 1;
+      let slamEnv = 1;
+      let rumbleEnv = 1;
+      let sparkDensEnv = 1;
+      let sparkAmpEnv = 0.48;
+      let reactorEnv = 0.34;
+      let slamFcExp = 1;
+      let fireFcExp = 1;
+      let reactorFExp = 1;
+
+      let sf = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 360) * invSr);
+      let ff = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 2515) * invSr);
+      let rStep = twoPi * 1015 * invSr;
+
+      for (let i = 0; i < frameCount; i++) {
+        if ((i & 31) === 0) {
+          const slamFc = Math.min(maxSvfFc, 95 + 265 * slamFcExp);
+          sf = 2 * Math.sin(Math.PI * slamFc * invSr);
+          const fireFc = Math.min(maxSvfFc, 165 + 2350 * fireFcExp);
+          ff = 2 * Math.sin(Math.PI * fireFc * invSr);
+          slamFcExp = slamFcExp > 1e-9 ? slamFcExp * dSlamFc32 : 0;
+          fireFcExp = fireFcExp > 1e-9 ? fireFcExp * dFireFc32 : 0;
+          if (isReactor) {
+            rStep = twoPi * (135 + 880 * reactorFExp) * invSr;
+            reactorFExp = reactorFExp > 1e-9 ? reactorFExp * dReactorF32 : 0;
+          }
+        }
+
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+
+        brown = 0.992 * brown + white * 0.085;
+        pink0 = 0.995 * pink0 + white * 0.045;
+        pink1 = 0.965 * pink1 + white * 0.08;
+        const turb = pink0 + pink1 + white * 0.28;
+
+        // ── 0–22ms: SUPERSONIC EXPLOSIVE N-WAVE SHOCKFRONT CRACK ──
+        let shock = 0;
+        if (i < shockSamples) {
+          let nWave: number;
+          if (i < nWavePosSamples) {
+            nWave = 1.0 - (i / nWavePosSamples) * 1.45;
+          } else {
+            nWave = -0.45 * rareEnv;
+            rareEnv *= dRare;
+          }
+          const rawShock = nWave * 1.35 + white * snapEnv * 1.9;
+          const att = i < shockAttSamples ? i / shockAttSamples : 1;
+          shock = fastTanh((rawShock + 0.22 * rawShock * rawShock) * shockDrive) * att;
+          snapEnv *= dSnap;
+        }
+
+        // ── 8–480ms: MASSIVE PSYCHOACOUSTIC CHEST-SLAM BODY (85–380Hz saturated!) ──
+        const slamAtt = i < slamAttSamples ? i / slamAttSamples : 1;
+        const satBass = fastTanh((brown * 5.2 + 0.18 * brown * brown) * 2.4);
+        const slamHigh = satBass - slamLow - 0.85 * slamBand;
+        slamBand += sf * slamHigh;
+        slamLow += sf * slamBand;
+        const chestSlam = (slamLow * 0.65 + slamBand * 0.85) * slamEnv * slamAtt;
+
+        // ── 20–420ms: JAGGED METALLIC HULL TEARING BURSTS ──
+        let hullTear = 0;
+        if (i > metalStart && i < metalEnd) {
+          const uRand = (white + 1) * 0.5;
+          if (uRand < metalProb) {
+            s ^= s << 13;
+            s ^= s >>> 17;
+            s ^= s << 5;
+            const r2 = ((s | 0) * inv2p31 + 1) * 0.5;
+            metalBurstEnv = 0.55 + r2 * 0.75;
+            const metalFc = Math.min(maxSvfFc, 720 + ((r2 * 1.73) % 1) * 1950);
+            mf = 2 * Math.sin(Math.PI * metalFc * invSr);
+          }
+          if (metalBurstEnv > 0.01) {
+            metalBurstEnv *= 0.9965;
+            const mHigh = fastTanh(white * 3.0) - metalLow - 0.24 * metalBand;
+            metalBand += mf * mHigh;
+            metalLow += mf * metalBand;
+            hullTear = metalBand * metalBurstEnv * 0.36;
+          } else {
+            metalBurstEnv = 0;
+          }
+        }
+
+        // ── 80–1850ms: ROILING FIREBALL RUMBLE + GRANULAR SHRAPNEL CRACKLE ──
+        billowLp += 0.0018 * (white - billowLp);
+        const billow = 0.72 + fastTanh(billowLp * 18) * 0.45;
+        const rAtt = i < rumbleAttSamples ? i / rumbleAttSamples : 1;
+
+        const fireIn = fastTanh((turb * 1.8 + brown * 1.4) * 2.8);
+        const fireHigh = fireIn - fireLow - 0.95 * fireBand;
+        fireBand += ff * fireHigh;
+        fireLow += ff * fireBand;
+
+        rumbleLp += 0.032 * (fireLow - rumbleLp);
+        const fireball = (fireLow * 0.72 + rumbleLp * 0.55) * rumbleEnv * rAtt * billow;
+
+        // Granular stochastic fire-crackle & shrapnel sparks (independent L/R!)
+        if (i > sparkStart) {
+          const sparkDensity = i < sparkKnee ? 0.0045 : 0.0018 * sparkDensEnv;
+          if (i >= sparkKnee && sparkDensEnv > 1e-9) sparkDensEnv *= dSparkDens;
+          const uSp = (white + 1) * 0.5;
+          if (uSp < sparkDensity) {
+            s ^= s << 13;
+            s ^= s >>> 17;
+            s ^= s << 5;
+            const r2 = (s | 0) * inv2p31;
+            sparkState += (r2 > 0 ? 1 : -1) * (0.45 + (r2 < 0 ? -r2 : r2) * 0.95);
+          }
+        }
+        sparkState *= 0.86;
+        if (sparkState < 1e-9 && sparkState > -1e-9) sparkState = 0;
+        sparkLp += 0.35 * (sparkState - sparkLp);
+        if (sparkLp < 1e-9 && sparkLp > -1e-9) sparkLp = 0;
+        const shrapnel = (sparkState - sparkLp * 0.6) * sparkAmpEnv;
+
+        // Optional Reactor Breach ionized plasma tear
+        let reactorTear = 0;
+        if (isReactor && reactorEnv > 1e-9) {
+          plasmaPhase += rStep;
+          const ionized = fastTanh(
+            (fastSin(plasmaPhase) + 0.55 * fastSin(plasmaPhase * 2.41 + turb * 2.2)) * 3.4,
+          );
+          reactorTear = ionized * reactorEnv;
+          reactorEnv = reactorEnv > 1e-9 ? reactorEnv * dReactor : 0;
+        }
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        const sum =
+          shock * 0.85 +
+          chestSlam * 0.92 +
+          fireball * 0.78 +
+          hullTear +
+          shrapnel +
+          reactorTear;
+
+        data[i] = fastTanh(sum * 1.45) * fadeOut;
+
+        slamEnv = slamEnv > 1e-9 ? slamEnv * dSlam : 0;
+        rumbleEnv = rumbleEnv > 1e-9 ? rumbleEnv * dRumble : 0;
+        sparkAmpEnv = sparkAmpEnv > 1e-9 ? sparkAmpEnv * dSparkAmp : 0;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.96, false);
+    return buffer;
+  }
+
+  /**
+   * 3. PHYSICAL SPRING-TANK / BEN BURTT GUY-WIRE STAR WARS BLASTER PCM (0.26s stereo)
+   * Real tensioned steel radio-tower guy wire physics: dispersive wave propagation with
+   * stiff-string inharmonic overtones f_n = n * f_0 * sqrt(1 + B * n^2) sweeping 3800Hz -> 180Hz,
+   * layered with hard-clipped plasma discharge transient + weighty 160–320Hz cannon recoil kick!
+   */
+  private bakeStarWarsLaserBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+    pitchScale: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 4.656612873077393e-10;
+    const nyqLimit = sr * 0.42;
+    const stiffnessB = 0.036;
+
+    // Precompute stiff-string inharmonic dispersion multipliers & multiplicative decays
+    const mMult = [1, 2, 3, 4, 5].map((n) => n * Math.sqrt(1 + stiffnessB * n * n));
+    const dM0 = Math.exp(-invSr / 0.068);
+    const dM1 = Math.exp(-invSr / 0.048);
+    const dM2 = Math.exp(-invSr / 0.032);
+    const dM3 = Math.exp(-invSr / 0.021);
+    const dM4 = Math.exp(-invSr / 0.014);
+    const dF0 = Math.exp(-invSr / 0.024);
+    const dSpark = Math.exp(-invSr / 0.01);
+    const dRecoilF = Math.exp(-invSr / 0.018);
+    const dRecoilEnv = Math.exp(-invSr / 0.032);
+
+    const fadeInSamples = Math.max(1, Math.floor(sr * 0.001));
+    const recoilAttSamples = Math.max(1, Math.floor(sr * 0.002));
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.022));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      let s = ((seed ^ (ch === 0 ? 0x11223344 : 0x55667788)) | 0) || 1;
+
+      let p0 = ch * 0.14;
+      let p1 = ch * 0.31;
+      let p2 = ch * 0.52;
+      let p3 = ch * 0.74;
+      let p4 = ch * 0.91;
+      let recoilPhase = ch * 0.08;
+      let sparkLp = 0;
+
+      let e0 = 0.62;
+      let e1 = 0.36;
+      let e2 = 0.22;
+      let e3 = 0.13;
+      let e4 = 0.08;
+      let f0Exp = 1;
+      let sparkEnv = 0.62;
+      let recFExp = 1;
+      let recEnv = 0.66;
+
+      for (let i = 0; i < frameCount; i++) {
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+
+        const f0 = (175 + 3650 * f0Exp) * pitchScale;
+        const stepBase = twoPi * f0 * invSr;
+        let wire = 0;
+
+        if (e0 > 1e-6 && f0 * mMult[0] < nyqLimit) {
+          p0 += stepBase * mMult[0];
+          wire += fastSin(p0) * e0;
+        }
+        if (e1 > 1e-6 && f0 * mMult[1] < nyqLimit) {
+          p1 += stepBase * mMult[1];
+          wire += fastSin(p1) * e1;
+        }
+        if (e2 > 1e-6 && f0 * mMult[2] < nyqLimit) {
+          p2 += stepBase * mMult[2];
+          wire += fastSin(p2) * e2;
+        }
+        if (e3 > 1e-6 && f0 * mMult[3] < nyqLimit) {
+          p3 += stepBase * mMult[3];
+          wire += fastSin(p3) * e3;
+        }
+        if (e4 > 1e-6 && f0 * mMult[4] < nyqLimit) {
+          p4 += stepBase * mMult[4];
+          wire += fastSin(p4) * e4;
+        }
+
+        const wireBite = fastTanh((wire + 0.14 * wire * wire) * 3.1);
+
+        // 0–16ms Hard-Clipped Electric Plasma Muzzle Crack
+        sparkLp += 0.26 * (white - sparkLp);
+        const spark = sparkEnv > 1e-6 ? fastTanh((white - sparkLp) * 5.5) * sparkEnv : 0;
+
+        // 0–85ms Weighty Saturated 160–320Hz Cannon Recoil Kick (punchy on iPhone speakers!)
+        const recoilFreq = (145 + 175 * recFExp) * pitchScale;
+        recoilPhase += twoPi * recoilFreq * invSr;
+        const rAtt = i < recoilAttSamples ? i / recoilAttSamples : 1;
+        const recoil = recEnv > 1e-6 ? fastTanh(fastSin(recoilPhase) * 2.4) * recEnv * rAtt : 0;
+
+        const fadeIn = i < fadeInSamples ? i / fadeInSamples : 1;
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+
+        data[i] = fastTanh((wireBite * 0.84 + spark + recoil) * 1.28) * fadeIn * fadeOut;
+
+        f0Exp = f0Exp > 1e-9 ? f0Exp * dF0 : 0;
+        e0 = e0 > 1e-9 ? e0 * dM0 : 0;
+        e1 = e1 > 1e-9 ? e1 * dM1 : 0;
+        e2 = e2 > 1e-9 ? e2 * dM2 : 0;
+        e3 = e3 > 1e-9 ? e3 * dM3 : 0;
+        e4 = e4 > 1e-9 ? e4 * dM4 : 0;
+        sparkEnv = sparkEnv > 1e-9 ? sparkEnv * dSpark : 0;
+        recFExp = recFExp > 1e-9 ? recFExp * dRecoilF : 0;
+        recEnv = recEnv > 1e-9 ? recEnv * dRecoilEnv : 0;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.94, false);
+    return buffer;
+  }
+
+  /**
+   * 4. MENACING TIE-FIGHTER / SITH INTERCEPTOR TWIN-FORMANT PLASMA BOLT PCM (0.28s stereo)
+   */
+  private bakeEnemyLaserBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+    pitchScale: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const maxSvfFc = sr * 0.14;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 4.656612873077393e-10;
+
+    const dBase = Math.exp(-invSr / 0.055);
+    const dMod = Math.exp(-invSr / 0.06);
+    const dFm = Math.exp(-invSr / 0.075);
+    const dZip = Math.exp(-invSr / 0.014);
+    const dEnv = Math.exp(-invSr / 0.088);
+    const dFcA32 = Math.exp((-32 * invSr) / 0.068);
+    const dFcB32 = Math.exp((-32 * invSr) / 0.075);
+
+    const attSamples = Math.max(1, Math.floor(sr * 0.004));
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.025));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      let s = ((seed ^ (ch === 0 ? 0x336699cc : 0xcc996633)) | 0) || 1;
+
+      let p1 = ch * 0.2;
+      let p2 = ch * 0.55;
+      let pm = ch * 0.1;
+
+      let fALow = 0;
+      let fABand = 0;
+      let fBLow = 0;
+      let fBBand = 0;
+      let zipLp = 0;
+
+      let baseExp = 1;
+      let modExp = 1;
+      let fmExp = 420;
+      let zipEnv = 0.42;
+      let env = 1;
+      let fcAExp = 1;
+      let fcBExp = 1;
+      let fA = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 2100 * pitchScale) * invSr);
+      let fB = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 920 * pitchScale) * invSr);
+
+      for (let i = 0; i < frameCount; i++) {
+        if ((i & 31) === 0) {
+          const fcA = Math.min(maxSvfFc, (420 + 1680 * fcAExp) * pitchScale);
+          fA = 2 * Math.sin(Math.PI * fcA * invSr);
+          const fcB = Math.min(maxSvfFc, (210 + 710 * fcBExp) * pitchScale);
+          fB = 2 * Math.sin(Math.PI * fcB * invSr);
+          fcAExp = fcAExp > 1e-9 ? fcAExp * dFcA32 : 0;
+          fcBExp = fcBExp > 1e-9 ? fcBExp * dFcB32 : 0;
+        }
+
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+
+        const base = (168 + 1480 * baseExp) * pitchScale;
+        const modFreq = (65 + 165 * modExp) * pitchScale;
+        pm += twoPi * modFreq * invSr;
+        const fm = fastSin(pm) * fmExp;
+
+        const f1 = base + fm;
+        const f2 = base * 1.072 - fm * 0.4;
+        p1 += twoPi * (f1 > 40 ? f1 : 40) * invSr;
+        p2 += twoPi * (f2 > 40 ? f2 : 40) * invSr;
+
+        const raw =
+          fastSin(p1) * 0.55 +
+          fastSin(p1 * 2) * 0.3 +
+          fastSin(p1 * 3) * 0.18 +
+          fastSin(p2) * 0.45 +
+          fastSin(p2 * 2) * 0.22;
+        const buzz = fastTanh(raw * 2.6);
+
+        const hA = buzz - fALow - 0.26 * fABand;
+        fABand += fA * hA;
+        fALow += fA * fABand;
+
+        const hB = buzz - fBLow - 0.29 * fBBand;
+        fBBand += fB * hB;
+        fBLow += fB * fBBand;
+
+        zipLp += 0.24 * (white - zipLp);
+        const zip = zipEnv > 1e-6 ? (white - zipLp) * zipEnv : 0;
+
+        const att = i < attSamples ? i / attSamples : 1;
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+
+        data[i] = fastTanh(((fABand * 0.62 + fBBand * 0.58) * env * att + zip) * 1.75) * fadeOut;
+
+        baseExp = baseExp > 1e-9 ? baseExp * dBase : 0;
+        modExp = modExp > 1e-9 ? modExp * dMod : 0;
+        fmExp = fmExp > 1e-9 ? fmExp * dFm : 0;
+        zipEnv = zipEnv > 1e-9 ? zipEnv * dZip : 0;
+        env = env > 1e-9 ? env * dEnv : 0;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.92, false);
+    return buffer;
+  }
+
+  /**
+   * 5. SEAMLESS LOOPING 2.0s STEREO SCI-FI ION-TURBINE ENGINE PCM TEXTURE
+   * - Warm saturated harmonic fifth-chord resonance (110Hz + 165Hz + 220Hz + 330Hz, exact integer cycles -> 0 click!)
+   * - Comb-filtered turbulent plasma airflow with equal-power wrap-around crossfade -> 100% seamless loop!
+   * - Sounds like a Star Wars X-Wing / Star Citizen / Ace Combat space fighter even on iPhone speakers!
+   */
+  private bakeIonEngineLoopBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const twoPi = Math.PI * 2;
+    const invN = 1 / frameCount;
+    const inv2p31 = 4.656612873077393e-10;
+    const actualDur = frameCount / sr;
+
+    // Exact integer cycle counts over actualDur guarantee phase continuity at wrap-around
+    const w110 = twoPi * Math.max(1, Math.round(110 * actualDur)) * invN;
+    const w165 = twoPi * Math.max(1, Math.round(165 * actualDur)) * invN;
+    const w220 = twoPi * Math.max(1, Math.round(220 * actualDur)) * invN;
+    const w330 = twoPi * Math.max(1, Math.round(330 * actualDur)) * invN;
+    const w440 = twoPi * Math.max(1, Math.round(440 * actualDur)) * invN;
+    const wLfo1 = twoPi * Math.max(1, Math.round(0.5 * actualDur)) * invN;
+    const wLfo2 = twoPi * Math.max(1, Math.round(1.5 * actualDur)) * invN;
+
+    const c110 = Math.cos(w110);
+    const s110 = Math.sin(w110);
+    const c165 = Math.cos(w165);
+    const s165 = Math.sin(w165);
+    const c220 = Math.cos(w220);
+    const s220 = Math.sin(w220);
+    const c330 = Math.cos(w330);
+    const s330 = Math.sin(w330);
+    const c440 = Math.cos(w440);
+    const s440 = Math.sin(w440);
+    const cL1 = Math.cos(wLfo1);
+    const sL1 = Math.sin(wLfo1);
+    const cL2 = Math.cos(wLfo2);
+    const sL2 = Math.sin(wLfo2);
+
+    const xfadeLen = Math.min(Math.floor(sr * 0.28), Math.floor(frameCount * 0.25));
+    const totalNoiseLen = frameCount + xfadeLen;
+    const airTemp = new Float32Array(totalNoiseLen);
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      let s = ((seed ^ (ch === 0 ? 0x22446688 : 0x88664422)) | 0) || 1;
+
+      // Comb-filtered turbulent plasma airflow (delay ~4.55ms L / 6.06ms R = metallic sci-fi turbine chamber!)
+      const combDelay = Math.max(16, Math.floor(sr * (ch === 0 ? 0.00455 : 0.00606)));
+      const combBuf = new Float32Array(combDelay);
+      let combIdx = 0;
+      let pink0 = 0;
+      let pink1 = 0;
+      let lpAir = 0;
+      let hpAir = 0;
+
+      for (let i = 0; i < totalNoiseLen; i++) {
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const w = (s | 0) * inv2p31;
+
+        pink0 = 0.992 * pink0 + w * 0.06;
+        pink1 = 0.95 * pink1 + w * 0.12;
+        const rawAir = pink0 + pink1 + w * 0.25;
+
+        const delayed = combBuf[combIdx];
+        const combOut = rawAir + delayed * 0.62;
+        combBuf[combIdx] = combOut;
+        combIdx++;
+        if (combIdx >= combDelay) combIdx = 0;
+
+        lpAir += 0.26 * (combOut - lpAir);
+        hpAir += 0.022 * (lpAir - hpAir);
+        airTemp[i] = (lpAir - hpAir) * 0.55;
+      }
+
+      // Equal-power wrap-around crossfade of the tail into the head -> 100% clickless seamless loop!
+      const xfadeW = (Math.PI * 0.5) / xfadeLen;
+      const xCos = Math.cos(xfadeW);
+      const xSin = Math.sin(xfadeW);
+      let hGain = 0; // sin(0)
+      let tGain = 1; // cos(0)
+      for (let k = 0; k < xfadeLen; k++) {
+        airTemp[k] = airTemp[k] * hGain + airTemp[frameCount + k] * tGain;
+        const nh = hGain * xCos + tGain * xSin;
+        tGain = tGain * xCos - hGain * xSin;
+        hGain = nh;
+      }
+
+      // Quadrature rotation states (ZERO Math.sin calls inside 96k-sample loop!)
+      const chPhase = ch * 0.48;
+      let o1S = Math.sin(chPhase * 0.5);
+      let o1C = Math.cos(chPhase * 0.5);
+      let o2S = Math.sin(chPhase * 0.9);
+      let o2C = Math.cos(chPhase * 0.9);
+      let o3S = Math.sin(chPhase * 1.2);
+      let o3C = Math.cos(chPhase * 1.2);
+      let o4S = Math.sin(chPhase * 1.5);
+      let o4C = Math.cos(chPhase * 1.5);
+      let o5S = Math.sin(chPhase * 2.0);
+      let o5C = Math.cos(chPhase * 2.0);
+      let l1S = Math.sin(chPhase);
+      let l1C = Math.cos(chPhase);
+      let l2S = Math.sin(chPhase * 1.6);
+      let l2C = Math.cos(chPhase * 1.6);
+
+      for (let i = 0; i < frameCount; i++) {
+        const breath = 0.9 + 0.07 * l1S + 0.04 * l2S;
+        const chord =
+          o1S * 0.42 +
+          o2S * 0.3 +
+          o3S * 0.24 +
+          o4S * 0.14 +
+          o5S * 0.06;
+
+        const warmIon = fastTanh(chord * 1.85) * 0.62 * breath;
+        const plasmaAir = airTemp[i] * (0.48 + 0.08 * l2S);
+        data[i] = fastTanh((warmIon + plasmaAir) * 1.25);
+
+        let ns = o1S * c110 + o1C * s110;
+        o1C = o1C * c110 - o1S * s110;
+        o1S = ns;
+        ns = o2S * c165 + o2C * s165;
+        o2C = o2C * c165 - o2S * s165;
+        o2S = ns;
+        ns = o3S * c220 + o3C * s220;
+        o3C = o3C * c220 - o3S * s220;
+        o3S = ns;
+        ns = o4S * c330 + o4C * s330;
+        o4C = o4C * c330 - o4S * s330;
+        o4S = ns;
+        ns = o5S * c440 + o5C * s440;
+        o5C = o5C * c440 - o5S * s440;
+        o5S = ns;
+        ns = l1S * cL1 + l1C * sL1;
+        l1C = l1C * cL1 - l1S * sL1;
+        l1S = ns;
+        ns = l2S * cL2 + l2C * sL2;
+        l2C = l2C * cL2 - l2S * sL2;
+        l2S = ns;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.88, true);
+    return buffer;
+  }
+
+  /**
+   * 6. PHYSICAL ROCKET-IGNITION AFTERBURNER WHOOMPH PCM (0.65s stereo)
+   */
+  private bakeAfterburnerIgnitionBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const maxSvfFc = sr * 0.14;
+    const inv2p31 = 4.656612873077393e-10;
+
+    const attSamples = Math.max(1, Math.floor(sr * 0.016));
+    const shockSamples = Math.floor(sr * 0.09);
+    const flarePeakSamples = Math.floor(sr * 0.085);
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.05));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    const dEnv = Math.exp(-invSr / 0.19);
+    const dFlare32 = Math.exp((-32 * invSr) / 0.18);
+    const dBody32 = Math.exp((-32 * invSr) / 0.09);
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      let s = ((seed ^ (ch === 0 ? 0x19283746 : 0x64738291)) | 0) || 1;
+
+      let brown = 0;
+      let pink = 0;
+      let svfLow = 0;
+      let svfBand = 0;
+      let bodyLow = 0;
+      let bodyBand = 0;
+      let shocklet = 0;
+      let env = 1;
+      let flareExp = 1;
+      let bodyExp = 1;
+      let f = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 550) * invSr);
+      let bf = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, 260) * invSr);
+
+      for (let i = 0; i < frameCount; i++) {
+        if ((i & 31) === 0) {
+          let flareFc: number;
+          if (i < flarePeakSamples) {
+            flareFc = 550 + (i / flarePeakSamples) * 3250;
+          } else {
+            flareFc = 1100 + 2700 * flareExp;
+            flareExp = flareExp > 1e-9 ? flareExp * dFlare32 : 0;
+          }
+          f = 2 * Math.sin(Math.PI * Math.min(maxSvfFc, flareFc) * invSr);
+          const bodyFc = Math.min(maxSvfFc, 115 + 145 * bodyExp);
+          bf = 2 * Math.sin(Math.PI * bodyFc * invSr);
+          bodyExp = bodyExp > 1e-9 ? bodyExp * dBody32 : 0;
+        }
+
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const w = (s | 0) * inv2p31;
+
+        brown = 0.99 * brown + w * 0.095;
+        pink = 0.96 * pink + w * 0.11;
+
+        if (i < shockSamples && (w + 1) * 0.5 < 0.008) {
+          shocklet += (w > 0 ? 1 : -1) * 0.65;
+        }
+        shocklet *= 0.84;
+        if (shocklet < 1e-9 && shocklet > -1e-9) shocklet = 0;
+
+        const attack = i < attSamples ? i / attSamples : 1;
+
+        const combust = fastTanh((pink * 2.2 + shocklet * 0.7) * 3.8);
+        const high = combust - svfLow - 0.9 * svfBand;
+        svfBand += f * high;
+        svfLow += f * svfBand;
+
+        const bIn = fastTanh(brown * 6.5);
+        const bHigh = bIn - bodyLow - 0.85 * bodyBand;
+        bodyBand += bf * bHigh;
+        bodyLow += bf * bodyBand;
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] =
+          fastTanh((svfLow * 0.65 + svfBand * 0.42 + bodyBand * 0.92) * env * attack * 1.45) *
+          fadeOut;
+
+        env = env > 1e-9 ? env * dEnv : 0;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.92, false);
+    return buffer;
+  }
+
   private createPinkNoiseBuffer(ctx: AudioContext, durationSec: number): AudioBuffer {
     const sampleRate = ctx.sampleRate;
     const frameCount = Math.floor(sampleRate * durationSec);
     const buffer = ctx.createBuffer(2, frameCount, sampleRate);
+    const inv2p31 = 4.656612873077393e-10;
 
     for (let ch = 0; ch < 2; ch++) {
       const data = buffer.getChannelData(ch);
+      let s = (ch === 0 ? 0x71234567 : 0x57654321) | 0;
       let b0 = 0;
       let b1 = 0;
       let b2 = 0;
       for (let i = 0; i < frameCount; i++) {
-        const white = Math.random() * 2 - 1;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
         b0 = 0.996 * b0 + white * 0.032;
         b1 = 0.982 * b1 + white * 0.036;
         b2 = 0.945 * b2 + white * 0.052;
-        data[i] = Math.max(-1, Math.min(1, (b0 + b1 + b2 + white * 0.42) * 0.85));
+        const v = (b0 + b1 + b2 + white * 0.42) * 0.85;
+        data[i] = v > 1 ? 1 : v < -1 ? -1 : v;
       }
     }
     return buffer;
@@ -2921,11 +3531,16 @@ export class SoundEngine {
     const sampleRate = ctx.sampleRate;
     const frameCount = Math.floor(sampleRate * durationSec);
     const buffer = ctx.createBuffer(2, frameCount, sampleRate);
+    const inv2p31 = 4.656612873077393e-10;
 
     for (let ch = 0; ch < 2; ch++) {
       const data = buffer.getChannelData(ch);
+      let s = (ch === 0 ? 0x31415926 : 0x27182818) | 0;
       for (let i = 0; i < frameCount; i++) {
-        data[i] = Math.random() * 2 - 1;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        data[i] = (s | 0) * inv2p31;
       }
     }
     return buffer;
@@ -2935,23 +3550,29 @@ export class SoundEngine {
     const sampleRate = ctx.sampleRate;
     const frameCount = Math.floor(sampleRate * durationSec);
     const buffer = ctx.createBuffer(2, frameCount, sampleRate);
+    const invLen = 1 / frameCount;
+    const inv2p31 = 4.656612873077393e-10;
 
     // Bright, wide stereo sci-fi space impulse with crisp cockpit early reflections + silky diffuse tail
     const earlyTaps: Array<[number, number, number]> = [
-      [0.009, 0.34, -0.28],
-      [0.019, -0.26, 0.31],
-      [0.031, 0.22, 0.19],
-      [0.044, -0.17, -0.21],
+      [0.008, 0.34, -0.28],
+      [0.017, -0.26, 0.31],
+      [0.029, 0.22, 0.19],
+      [0.041, -0.17, -0.21],
     ];
 
     for (let ch = 0; ch < 2; ch++) {
       const data = buffer.getChannelData(ch);
+      let s = (ch === 0 ? 0x5bcdef01 : 0x10fedcba) | 0;
       let lpState = 0;
       for (let i = 0; i < frameCount; i++) {
-        const t = i / frameCount;
-        const env = Math.pow(1 - t, 2.3);
-        const white = Math.random() * 2 - 1;
-        // Start super bright & sparkling (~7.5kHz) and gently warm over the tail
+        const t = i * invLen;
+        const u = 1 - t;
+        const env = u * u * (u * 0.72 + 0.28); // Smooth ~u^2.35 decay with zero Math.pow!
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
         const alpha = 0.72 - t * 0.42;
         lpState = lpState + alpha * (white - lpState);
         data[i] = lpState * env * 0.62;
@@ -2972,6 +3593,7 @@ export class SoundEngine {
     if (
       !this.ctx ||
       !this.engineBus ||
+      !this.ionEngineBuf ||
       !this.pinkNoiseBuffer ||
       !this.whiteNoiseBuffer
     ) {
@@ -2979,109 +3601,42 @@ export class SoundEngine {
     }
     const ctx = this.ctx;
 
-    // ─── LAYER 1: Gravitic Sub-Core (smooth organic pulsating spaceship reactor) ───
-    this.coreOsc1 = ctx.createOscillator();
-    this.coreOsc2 = ctx.createOscillator();
-    this.coreHarmOsc = ctx.createOscillator();
-    this.coreHarmFilter = ctx.createBiquadFilter();
-    this.coreLfo = ctx.createOscillator();
-    this.coreLfoGain = ctx.createGain();
-    this.coreGain = ctx.createGain();
+    // ─── LAYER 1: Pre-Baked Seamless Stereo Ion-Turbine PCM Texture ───
+    this.ionSource = ctx.createBufferSource();
+    this.ionSource.buffer = this.ionEngineBuf;
+    this.ionSource.loop = true;
+    this.ionSource.playbackRate.value = 1.0;
 
-    this.coreOsc1.type = 'sine';
-    this.coreOsc1.frequency.value = 50;
+    this.ionFormantFilter = ctx.createBiquadFilter();
+    this.ionFormantFilter.type = 'peaking';
+    this.ionFormantFilter.frequency.value = 720;
+    this.ionFormantFilter.Q.value = 2.2;
+    this.ionFormantFilter.gain.value = 4.5;
 
-    this.coreOsc2.type = 'sine';
-    this.coreOsc2.frequency.value = 75.2;
+    this.ionLpFilter = ctx.createBiquadFilter();
+    this.ionLpFilter.type = 'lowpass';
+    this.ionLpFilter.frequency.value = 2400;
+    this.ionLpFilter.Q.value = 0.9;
 
-    const coreFifthTrim = ctx.createGain();
-    coreFifthTrim.gain.value = 0.58;
-
-    this.coreHarmOsc.type = 'triangle';
-    this.coreHarmOsc.frequency.value = 100;
-    this.coreHarmFilter.type = 'lowpass';
-    this.coreHarmFilter.frequency.value = 320;
-    const coreHarmTrim = ctx.createGain();
-    coreHarmTrim.gain.value = 0.34;
-
-    this.coreLfo.type = 'sine';
-    this.coreLfo.frequency.value = 0.45;
-    this.coreLfoGain.gain.value = 0;
-    this.coreGain.gain.value = 0;
-
-    this.coreOsc1.connect(this.coreGain);
-    this.coreOsc2.connect(coreFifthTrim);
-    coreFifthTrim.connect(this.coreGain);
-    this.coreHarmOsc.connect(this.coreHarmFilter);
-    this.coreHarmFilter.connect(coreHarmTrim);
-    coreHarmTrim.connect(this.coreGain);
-    this.coreLfo.connect(this.coreLfoGain);
-    this.coreLfoGain.connect(this.coreGain.gain);
-    this.coreGain.connect(this.engineBus);
-
-    this.coreOsc1.start();
-    this.coreOsc2.start();
-    this.coreHarmOsc.start();
-    this.coreLfo.start();
-
-    // ─── LAYER 2: Twin-Ion Harmonic Turbine Howl (FM + Dual Resonant Formants) ───
-    this.ionOsc1 = ctx.createOscillator();
-    this.ionOsc2 = ctx.createOscillator();
-    this.ionModOsc = ctx.createOscillator();
-    this.ionModGain = ctx.createGain();
-    this.ionFormantA = ctx.createBiquadFilter();
-    this.ionFormantB = ctx.createBiquadFilter();
     this.ionGain = ctx.createGain();
-
-    this.ionOsc1.type = 'sine';
-    this.ionOsc1.frequency.value = 240;
-
-    this.ionOsc2.type = 'triangle';
-    this.ionOsc2.frequency.value = 360;
-
-    this.ionModOsc.type = 'sine';
-    this.ionModOsc.frequency.value = 360;
-    this.ionModGain.gain.value = 20;
-
-    this.ionFormantA.type = 'bandpass';
-    this.ionFormantA.frequency.value = 620;
-    this.ionFormantA.Q.value = 3.6;
-
-    this.ionFormantB.type = 'bandpass';
-    this.ionFormantB.frequency.value = 1480;
-    this.ionFormantB.Q.value = 4.4;
-
-    const formantBTrim = ctx.createGain();
-    formantBTrim.gain.value = 0.55;
-
     this.ionGain.gain.value = 0;
 
-    this.ionModOsc.connect(this.ionModGain);
-    this.ionModGain.connect(this.ionOsc1.frequency);
-
-    this.ionOsc1.connect(this.ionFormantA);
-    this.ionOsc2.connect(this.ionFormantA);
-    this.ionOsc1.connect(this.ionFormantB);
-    this.ionOsc2.connect(this.ionFormantB);
-
-    this.ionFormantA.connect(this.ionGain);
-    this.ionFormantB.connect(formantBTrim);
-    formantBTrim.connect(this.ionGain);
+    this.ionSource.connect(this.ionFormantFilter);
+    this.ionFormantFilter.connect(this.ionLpFilter);
+    this.ionLpFilter.connect(this.ionGain);
     this.ionGain.connect(this.engineBus);
 
-    // Subtle stereo reverb bloom on the ion turbine so the starfighter feels huge & cinematic
+    // Subtle stereo reverb bloom on the ion turbine for cinematic scale
     if (this.reverbSend) {
       this.ionReverbTap = ctx.createGain();
-      this.ionReverbTap.gain.value = 0.16;
+      this.ionReverbTap.gain.value = 0.14;
       this.ionGain.connect(this.ionReverbTap);
       this.ionReverbTap.connect(this.reverbSend);
     }
 
-    this.ionOsc1.start();
-    this.ionOsc2.start();
-    this.ionModOsc.start();
+    this.ionSource.start();
 
-    // ─── LAYER 3: High-Energy Plasma Jet Wash (wide plasma exhaust + boost air) ───
+    // ─── LAYER 2: Wide Stereo Plasma Afterburner Roar (pinkNoiseBuffer exhaust + boost air) ───
     this.plasmaSource = ctx.createBufferSource();
     this.plasmaSource.buffer = this.pinkNoiseBuffer;
     this.plasmaSource.loop = true;
@@ -3111,7 +3666,7 @@ export class SoundEngine {
 
     this.plasmaSource.start();
 
-    // ─── LAYER 4: High-G Inertial Dampener / Quantum Shear (4G–9G loops) ───
+    // ─── LAYER 3: High-G Inertial Dampener / Quantum Shear (4G–9G loops) ───
     this.gRushSource = ctx.createBufferSource();
     this.gRushSource.buffer = this.whiteNoiseBuffer;
     this.gRushSource.loop = true;

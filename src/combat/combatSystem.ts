@@ -5637,15 +5637,15 @@ export class CombatSystem {
             } else if (p.kind === 'limpet') {
               this.stickLimpetToEnemy(enemy, player);
             } else if (p.kind === 'missile') {
-              // VISCERAL MACROSS MISSILE DETONATION JUICE!
-              this.vfx.spawnExplosion(impactPoint, 2.35, 0xff8c2b);
-              this.vfx.spawnImpactSparks(impactPoint, 0xffe082, 20);
+              // VISCERAL LETHAL WARHEAD DETONATION JUICE!
+              this.vfx.spawnExplosion(impactPoint, 2.55, 0xff8c2b);
+              this.vfx.spawnImpactSparks(impactPoint, 0xffe082, 24);
               this.audio.playMissileImpact();
               this.onHaptic?.('missileImpact');
-              this.onCameraShake(0.36);
+              this.onCameraShake(enemy.isAceDuel ? 0.52 : 0.44);
               if (this.missileHitstopCooldown <= 0) {
                 player.hitstopTimer = Math.max(player.hitstopTimer, 0.035);
-                this.missileHitstopCooldown = 0.22;
+                this.missileHitstopCooldown = 0.24;
               }
               this.recentMissileHitCount += 1;
               this.recentMissileHitTimer = 0.85;
@@ -5777,10 +5777,10 @@ export class CombatSystem {
       } else if (p.kind === 'enemy_missile') {
         // Planetary Canyon Terrain Kill: smash chasing hunter missiles into basalt sea-stacks & rock arches!
         if (terrainPushout && terrainPushout(p.position, 4.5, this.tmpTerrainPush)) {
-          this.vfx.spawnExplosion(p.position, 2.2, 0xff5a1f);
-          this.vfx.spawnImpactSparks(p.position, 0xffb84d, 18);
-          this.audio.playExplosion(1.6);
-          this.onCameraShake(0.38);
+          this.vfx.spawnExplosion(p.position, 2.45, 0xff5a1f);
+          this.vfx.spawnImpactSparks(p.position, 0xffb84d, 22);
+          this.audio.playExplosion(1.65);
+          this.onCameraShake(0.42);
           if (!p.spoofed) {
             mission.score += 150;
             this.triggerCallout(player, 'MISSILE SMASHED INTO ROCK!', 'emerald', 1.45);
@@ -5788,8 +5788,9 @@ export class CombatSystem {
           }
           hit = true;
         } else if (mission.arena === 'planetary' && p.position.y < 14) {
-          this.vfx.spawnExplosion(p.position, 1.85, 0xff6b2b);
-          this.audio.playExplosion(1.3);
+          this.vfx.spawnExplosion(p.position, 2.15, 0xff6b2b);
+          this.audio.playExplosion(1.35);
+          this.onCameraShake(0.32);
           hit = true;
         } else if (
           !p.spoofed &&
@@ -5803,9 +5804,14 @@ export class CombatSystem {
             this.tmpHitPos,
           );
           const impactPoint = this.tmpHitPos.clone();
-          this.vfx.spawnExplosion(impactPoint, 1.95, 0xff3b28);
-          this.vfx.spawnImpactSparks(impactPoint, 0xff9a44, 18);
+          this.vfx.spawnExplosion(impactPoint, 2.55, 0xff3b28);
+          this.vfx.spawnImpactSparks(impactPoint, 0xff9a44, 24);
           this.audio.playMissileImpact();
+          this.onCameraShake(0.50);
+          if (this.missileHitstopCooldown <= 0) {
+            player.hitstopTimer = Math.max(player.hitstopTimer, 0.035);
+            this.missileHitstopCooldown = 0.26;
+          }
           this.applyPlayerDamage(p.damage, impactPoint, player, mission, 'missile');
           hit = true;
         }
@@ -6557,20 +6563,20 @@ export class CombatSystem {
     }
 
     if (enemy.isAceDuel) {
-      this.vfx.spawnExplosion(enemy.position, 2.75, 0xff7828);
-      this.vfx.spawnExplosion(enemy.position, 1.75, 0x3ef2ff);
-      this.vfx.spawnImpactSparks(enemy.position, 0xffd27a, 28);
+      this.vfx.spawnExplosion(enemy.position, 3.1, 0xff7828);
+      this.vfx.spawnExplosion(enemy.position, 1.9, 0x3ef2ff);
+      this.vfx.spawnImpactSparks(enemy.position, 0xffd27a, 32);
       this.audio.playExplosion(1.95);
-      this.onCameraShake(0.88);
+      this.onCameraShake(0.92);
       player.hitstopTimer = Math.max(player.hitstopTimer, 0.055);
     } else {
-      this.vfx.spawnExplosion(enemy.position, hadLimpet ? 2.15 : 1.75, 0xff6b2b);
-      this.vfx.spawnImpactSparks(enemy.position, 0xffb84d, 20);
+      this.vfx.spawnExplosion(enemy.position, hadLimpet ? 2.35 : 1.95, 0xff6b2b);
+      this.vfx.spawnImpactSparks(enemy.position, 0xffb84d, 22);
       if (hadLimpet) {
-        this.vfx.spawnExplosion(enemy.position, 1.35, 0x38f2ff);
+        this.vfx.spawnExplosion(enemy.position, 1.45, 0x38f2ff);
       }
       this.audio.playExplosion(1.45);
-      this.onCameraShake(0.68);
+      this.onCameraShake(0.72);
     }
 
     mission.kills += 1;
