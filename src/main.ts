@@ -26,7 +26,7 @@ import { PWAManager } from './pwa/pwaManager';
 
 const TUNING_STORAGE_KEY = 'wing_valkyrie_settings_v1';
 const LEGACY_TUNING_KEY = 'wing_valkyrie_tuning_v4';
-const AIM_ASSIST_MIGRATED_KEY = 'wing_valkyrie_aim_tightened_v2';
+const AIM_ASSIST_MIGRATED_KEY = 'wing_valkyrie_aim_balanced_v3';
 
 const ORBITAL_CRUISER_POS = new THREE.Vector3(0, -35, -460);
 const PLANETARY_CRUISER_POS = new THREE.Vector3(0, 260, -520);
@@ -34,17 +34,14 @@ const PLANETARY_CRUISER_POS = new THREE.Vector3(0, 260, -520);
 function migrateTightenedAimAssist(tuning: FlightTuning): boolean {
   const preset = tuning.preset ?? 'starfox';
   const targetDefault = FLIGHT_PRESETS[preset]?.aimAssistDeg ?? FLIGHT_PRESETS.starfox.aimAssistDeg;
-  const oldPresetDefaults: Record<string, number> = {
-    starfox: 8.0,
-    rogue: 6.5,
-    ace: 5.0,
-    heavy: 9.5,
+  const prevDefaults: Record<string, number[]> = {
+    starfox: [8.0, 3.4],
+    rogue: [6.5, 2.6],
+    ace: [5.0, 1.8],
+    heavy: [9.5, 4.5],
   };
-  const oldDefault = oldPresetDefaults[preset] ?? 8.0;
-  if (
-    Math.abs(tuning.aimAssistDeg - oldDefault) < 0.05 ||
-    tuning.aimAssistDeg >= 7.5
-  ) {
+  const candidates = prevDefaults[preset] ?? [8.0, 3.4];
+  if (candidates.some((oldVal) => Math.abs(tuning.aimAssistDeg - oldVal) < 0.05)) {
     tuning.aimAssistDeg = targetDefault;
     return true;
   }

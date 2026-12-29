@@ -242,7 +242,7 @@ const DEFLECT_QUIPS = [
   'Textbook evasion! Shields topped and weapons supercharged.',
 ];
 
-const PLAYER_LASER_SPEED = 460;
+const PLAYER_LASER_SPEED = 560;
 const ENEMY_LASER_SPEED = 215;
 const ENEMY_TORPEDO_SPEED = 195;
 const ENEMY_MISSILE_SPEED = 162;
@@ -3678,7 +3678,7 @@ export class CombatSystem {
 
     if (aimAssistDeg <= 0.05) return out;
 
-    const maxAssistDist = 620;
+    const maxAssistDist = 820;
     let bestAngleDeg = aimAssistDeg;
     let bestLeadDist = 380;
     let found = false;
@@ -3692,10 +3692,12 @@ export class CombatSystem {
       const dist = this.tmpVecA.length();
       if (dist > maxAssistDist || dist < 3) continue;
 
-      // Coarse forward hemisphere pre-filter before computing lead intercept
-      if (this.tmpVecA.dot(forward) / dist < 0.72) continue;
+      // Coarse forward hemisphere pre-filter + direct angle to the ship itself
+      const dotShip = THREE.MathUtils.clamp(this.tmpVecA.dot(forward) / dist, -1, 1);
+      if (dotShip < 0.72) continue;
+      const angleToShipDeg = THREE.MathUtils.radToDeg(Math.acos(dotShip));
 
-      // Measure angular error directly against the enemy's lead intercept pip!
+      // Compute lead intercept point so bolts meet a moving enemy where it will be
       this.computeInterceptPoint(
         origin,
         e.position,
@@ -3705,13 +3707,17 @@ export class CombatSystem {
       );
       this.tmpVecC.subVectors(this.tmpVecB, origin);
       const leadDist = this.tmpVecC.length();
-      if (leadDist < 1 || leadDist > maxAssistDist + 140) continue;
+      if (leadDist < 1 || leadDist > maxAssistDist + 160) continue;
       this.tmpVecC.multiplyScalar(1 / leadDist);
 
       const dotLead = THREE.MathUtils.clamp(forward.dot(this.tmpVecC), -1, 1);
       const angleToLeadDeg = THREE.MathUtils.radToDeg(Math.acos(dotLead));
-      if (angleToLeadDeg <= bestAngleDeg) {
-        bestAngleDeg = angleToLeadDeg;
+
+      // Count proximity to EITHER the lead pip OR the enemy ship itself so aiming straight
+      // at a fast crossing bandit on a touch thumbstick still smoothly leads your shots!
+      const effectiveAngleDeg = Math.min(angleToLeadDeg, angleToShipDeg);
+      if (effectiveAngleDeg <= bestAngleDeg) {
+        bestAngleDeg = effectiveAngleDeg;
         bestLeadDist = leadDist;
         bestLeadDir.copy(this.tmpVecC);
         found = true;
@@ -3720,19 +3726,20 @@ export class CombatSystem {
 
     if (!found) return out;
 
-    // Smooth skill-rewarding magnetism: strong 0.88 pull inside tight core, quadratic taper to 0 at cone edge
-    const coreDeg = Math.min(1.25, aimAssistDeg * 0.42);
+    // Predictable, skill-rewarding magnetism:
+    // - Inside the 2.5° inner core: clean 98% pull right onto the lead intercept point
+    // - Outer cone (2.5° -> aimAssistDeg): smooth taper to 0 so off-target sprays still miss
+    const coreDeg = Math.min(2.5, aimAssistDeg * 0.48);
     let pull: number;
     if (bestAngleDeg <= coreDeg) {
-      pull = 0.88;
+      pull = 0.98;
     } else {
       const edgeT = THREE.MathUtils.clamp(
         (bestAngleDeg - coreDeg) / Math.max(0.001, aimAssistDeg - coreDeg),
         0,
         1,
       );
-      const inv = 1 - edgeT;
-      pull = 0.88 * inv * inv;
+      pull = 0.98 * Math.pow(1 - edgeT, 1.35);
     }
 
     const blendedDir = this.tmpVecA.copy(forward).lerp(bestLeadDir, pull).normalize();
