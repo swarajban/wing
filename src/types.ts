@@ -140,6 +140,8 @@ export interface PlayerState {
   hitstopTimer: number;
   hitConfirmTimer: number;
   killConfirmTimer: number;
+  lastHitKind: 'shield' | 'hull' | 'kill';
+  lastHitEnemyId: string | null;
   threatIncoming: boolean;          // true when deflectable threat is in window
   enemyLockProgress: number;        // 0..1 RWR warning while an enemy Ace is locking onto you
   incomingMissileDist: number;      // meters to closest chasing enemy missile (-1 if none)

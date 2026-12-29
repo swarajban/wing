@@ -2731,97 +2731,97 @@ export class VFXSystem {
       ? (tempRoll < 0.45 ? 0x8cf4ff : tempRoll < 0.78 ? color : 0xb596ff)
       : (tempRoll < 0.5 ? 0xfff0c4 : 0xffca72);
 
-    // 1. Randomized-angle HDR anamorphic glint + tight volumetric flash pop
-    const flareScale = 0.82 + Math.random() * 0.44;
+    // 1. Randomized-angle HDR anamorphic glint + punchy volumetric flash pop (readable at 250-450m!)
+    const flareScale = 1.0 + Math.random() * 0.45;
     this.activateAnamorphicFlare(
       pos,
       flareColor,
-      2.0 * flareScale,
-      (7.5 + Math.random() * 4.2) * flareScale,
-      (0.55 + Math.random() * 0.32) * flareScale,
-      (1.7 + Math.random() * 1.1) * flareScale,
-      0.12 + Math.random() * 0.05,
-      2.65 + Math.random() * 0.3,
+      3.2 * flareScale,
+      (12.0 + Math.random() * 5.2) * flareScale,
+      (0.85 + Math.random() * 0.42) * flareScale,
+      (2.8 + Math.random() * 1.4) * flareScale,
+      0.16 + Math.random() * 0.06,
+      3.15 + Math.random() * 0.35,
       (Math.random() - 0.5) * 1.15,
     );
     this.activateFlash(
       pos,
       isShieldHit ? 0xc8ffff : 0xfff4d6,
-      0.45 + Math.random() * 0.25,
-      2.4 + Math.random() * 1.2,
-      0.09 + Math.random() * 0.04,
-      2.75,
+      0.95 + Math.random() * 0.38,
+      5.2 + Math.random() * 1.8,
+      0.13 + Math.random() * 0.05,
+      3.25,
     );
 
-    // 2. Tilted mini plasma-spatter shock-ring with randomized sharpness & scale
+    // 2. Tilted plasma-spatter / molten shock-ring scaled to pop clearly on enemy fuselage
     this.activateShockwave(
       pos,
-      isShieldHit ? this.jitterColorHex(color, (Math.random() - 0.5) * 0.25, 0.05) : (Math.random() < 0.5 ? 0xffb84d : 0xff8232),
-      0.42 + Math.random() * 0.3,
-      3.0 + Math.random() * 2.1,
-      0.17 + Math.random() * 0.09,
-      0.86,
+      isShieldHit ? this.jitterColorHex(color, (Math.random() - 0.5) * 0.25, 0.05) : (Math.random() < 0.5 ? 0xffb84d : 0xff6e28),
+      0.85 + Math.random() * 0.45,
+      6.4 + Math.random() * 2.8,
+      0.22 + Math.random() * 0.10,
+      0.95,
       0.35 + Math.random() * 0.6,
     );
 
-    // 3. Biased ricochet cone spray of 6-10 HDR velocity-stretched sparks with varied geometry & color temp
-    const sparkCount = 6 + Math.floor(Math.random() * 5); // 6-10 sparks
+    // 3. Biased ricochet cone spray of 9-14 bright velocity-stretched sparks
+    const sparkCount = 9 + Math.floor(Math.random() * 6); // 9-14 sparks
     const coneBias = 0.22 + Math.random() * 0.42;
 
     if (isShieldHit) {
-      // Unique seeded mini electric cyan/violet hex ripple
+      // Unique seeded electric cyan/violet hex ripple
       this.activateShieldRipple(
         pos,
         this.tmpNormal,
         color,
         tempRoll < 0.5 ? 0xa8ffff : 0xc0a0ff,
-        0.55 + Math.random() * 0.22,
-        3.2 + Math.random() * 1.2,
-        0.19 + Math.random() * 0.08,
-        1.18,
+        0.90 + Math.random() * 0.32,
+        5.8 + Math.random() * 1.8,
+        0.24 + Math.random() * 0.09,
+        1.32,
         5.4 + Math.random() * 2.0,
         0.0,
       );
 
       for (let i = 0; i < sparkCount; i++) {
         this.hemisphereVector(this.tmpNormal, this.tmpTangentA, this.tmpTangentB, coneBias * 0.7, this.tmpDir);
-        const speed = 24 + Math.random() * 58;
+        const speed = 32 + Math.random() * 68;
         const r = Math.random();
-        const col = r < 0.24 ? 0xffffff
-          : r < 0.52 ? 0x9cf8ff
-          : r < 0.74 ? 0x8b72ff
+        const col = r < 0.28 ? 0xffffff
+          : r < 0.58 ? 0x9cf8ff
+          : r < 0.78 ? 0x8b72ff
           : this.jitterColorHex(color, (Math.random() - 0.5) * 0.18, 0.06);
         this.activateSpark(
           pos,
           this.tmpDir.x * speed,
           this.tmpDir.y * speed,
           this.tmpDir.z * speed,
-          1.15 + Math.random() * 2.6,
-          0.08 + Math.random() * 0.13,
-          0.15 + Math.random() * 0.22,
-          2.0 + Math.random() * 1.3,
+          1.75 + Math.random() * 3.1,
+          0.11 + Math.random() * 0.15,
+          0.19 + Math.random() * 0.24,
+          2.2 + Math.random() * 1.3,
           col,
         );
       }
     } else {
-      // Hull hit: ricochet fan of blue-violet <-> cyan-white <-> molten-gold sparks
+      // Hull hit: violent ricochet fan of white-hot <-> molten-gold <-> fiery-orange sparks
       for (let i = 0; i < sparkCount; i++) {
         this.hemisphereVector(this.tmpNormal, this.tmpTangentA, this.tmpTangentB, coneBias, this.tmpDir);
-        const speed = 22 + Math.random() * 62;
+        const speed = 30 + Math.random() * 72;
         const r = Math.random();
-        const col = r < 0.26 ? 0xfff6d8
-          : r < 0.62 ? 0xffb43b
-          : r < 0.82 ? 0xff7b28
-          : (r < 0.92 ? 0xaef6ff : color);
+        const col = r < 0.30 ? 0xfff8de
+          : r < 0.66 ? 0xffb83b
+          : r < 0.88 ? 0xff6e20
+          : (r < 0.95 ? 0xaef6ff : color);
         this.activateSpark(
           pos,
           this.tmpDir.x * speed,
           this.tmpDir.y * speed,
           this.tmpDir.z * speed,
-          1.2 + Math.random() * 2.8,
-          0.09 + Math.random() * 0.13,
-          0.18 + Math.random() * 0.26,
-          1.6 + Math.random() * 1.2,
+          1.85 + Math.random() * 3.4,
+          0.12 + Math.random() * 0.15,
+          0.22 + Math.random() * 0.28,
+          1.8 + Math.random() * 1.2,
           col,
         );
       }

@@ -1414,6 +1414,7 @@ export class TacticalHUD {
       const enemy = enemies[i];
       if (!enemy.alive) continue;
       const isLockTarget = player.lockTargetId === enemy.id;
+      const enemyHitFlash = player.lastHitEnemyId === enemy.id ? player.hitConfirmTimer : 0;
       this.drawEnemyMarker(
         ctx,
         enemy,
@@ -1425,6 +1426,8 @@ export class TacticalHUD {
         camera,
         w,
         h,
+        enemyHitFlash,
+        player.lastHitKind,
       );
     }
 
@@ -1767,6 +1770,8 @@ export class TacticalHUD {
     camera: THREE.PerspectiveCamera,
     w: number,
     h: number,
+    hitFlash = 0,
+    hitKind: 'shield' | 'hull' | 'kill' = 'hull',
   ): void {
     const p = this.projectToScreen(enemy.position, camera, w, h);
     const distM = Math.round(enemy.distanceToPlayer);
@@ -1801,6 +1806,42 @@ export class TacticalHUD {
     const r = clamp(24 - enemy.distanceToPlayer * 0.012, 13, 22);
 
     ctx.save();
+
+    // =========================================================================
+    // 0. DIRECT ON-TARGET IMPACT BURST (makes every laser hit readable at 450m!)
+    // =========================================================================
+    if (hitFlash > 0.04) {
+      const hf = clamp(hitFlash, 0, 1);
+      const isShield = hitKind === 'shield';
+      const burstCol = isShield ? COLOR_CYAN_HYPER : hitKind === 'kill' ? COLOR_CRIMSON : '#ff982e';
+      const ringR = r + 3 + (1 - hf) * 14;
+      ctx.save();
+      ctx.strokeStyle = burstCol;
+      ctx.shadowColor = isShield ? COLOR_CYAN : '#ff5018';
+      ctx.shadowBlur = 12;
+      ctx.globalAlpha = hf * 0.92;
+      ctx.lineWidth = isShield ? 2.4 : 2.8;
+      ctx.beginPath();
+      ctx.arc(x, y, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // 4 crisp diagonal impact spark ticks radiating from the enemy diamond
+      const tIn = r * 0.65;
+      const tOut = r + 7 + (1 - hf) * 9;
+      ctx.strokeStyle = isShield ? '#e4fdff' : '#fff2d0';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(x - tOut, y - tOut);
+      ctx.lineTo(x - tIn, y - tIn);
+      ctx.moveTo(x + tOut, y - tOut);
+      ctx.lineTo(x + tIn, y - tIn);
+      ctx.moveTo(x + tOut, y + tOut);
+      ctx.lineTo(x + tIn, y + tIn);
+      ctx.moveTo(x - tOut, y + tOut);
+      ctx.lineTo(x - tIn, y + tIn);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // =========================================================================
     // 1. GUIDE / CONVERGENCE LINES FROM CENTER RETICLE TO LOCKED/TRACKING BANDIT
@@ -3413,31 +3454,61 @@ export class TacticalHUD {
       ctx.fillText('TARGET DESTROYED', 0, topCursorY + 2);
     }
 
-    // Hit / Shield-Shatter / Kill confirmation X-ticks
+    // Bold, color-coded Hit / Shield-Shatter / Kill confirmation X-ticks
     if (hasHit || hasKill || hasShieldShatter) {
       const shatterAlpha = hasShieldShatter
         ? clamp(this.crosshairShieldShatterTimer / 0.55, 0, 1)
         : 0;
+      const hitAlpha = clamp(player.hitConfirmTimer, 0, 1);
       const alpha = clamp(
-        Math.max(player.hitConfirmTimer, player.killConfirmTimer, shatterAlpha),
+        Math.max(hitAlpha, player.killConfirmTimer, shatterAlpha),
         0,
         1,
       );
-      const inner = hasKill ? 7 : hasShieldShatter ? 7 : 6;
+      const isShieldHit = !hasKill && !hasShieldShatter && player.lastHitKind === 'shield';
+      const isHullHit = !hasKill && !hasShieldShatter && player.lastHitKind === 'hull';
+      const kick = Math.sin(Math.min(1, 1 - hitAlpha) * Math.PI); // crisp outward punch-and-settle
+
+      const inner = hasKill ? 7.5 : hasShieldShatter ? 7.5 : 7.5;
       const outer = hasKill
-        ? 15 + (1 - alpha) * 6
+        ? 20 + (1 - alpha) * 8
         : hasShieldShatter
-          ? 16 + (1 - shatterAlpha) * 8
-          : 12 + (1 - alpha) * 3;
-      ctx.strokeStyle = hasKill
+          ? 19 + (1 - shatterAlpha) * 9
+          : isHullHit
+            ? 17 + kick * 6.5
+            : 15.5 + kick * 5;
+
+      const mainColor = hasKill
         ? COLOR_CRIMSON
-        : hasShieldShatter
+        : hasShieldShatter || isShieldHit
           ? COLOR_CYAN_HYPER
-          : COLOR_ICE;
+          : '#ff8c24';
+      const glowColor = hasKill
+        ? COLOR_CRIMSON
+        : hasShieldShatter || isShieldHit
+          ? COLOR_CYAN
+          : '#ff5218';
+
+      // Crisp inner impact flash ring (cyan on shield hit, hot amber on bare hull hit!)
+      if (hitAlpha > 0.15 && !hasShieldShatter) {
+        ctx.save();
+        ctx.strokeStyle = mainColor;
+        ctx.globalAlpha = hitAlpha * (isHullHit ? 0.65 : 0.52);
+        ctx.lineWidth = isHullHit ? 2.1 : 1.6;
+        ctx.shadowColor = glowColor;
+        ctx.shadowBlur = 10;
+        ctx.beginPath();
+        ctx.arc(0, 0, 10 + (1 - hitAlpha) * (isHullHit ? 14 : 11), 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.strokeStyle = mainColor;
       ctx.globalAlpha = alpha;
-      ctx.lineWidth = hasKill ? 2.4 : hasShieldShatter ? 2.6 : 1.7;
-      ctx.shadowColor = hasKill ? COLOR_CRIMSON : COLOR_CYAN;
-      ctx.shadowBlur = hasKill ? 10 : hasShieldShatter ? 14 : 5;
+      ctx.lineWidth = hasKill ? 3.5 : hasShieldShatter ? 3.2 : isHullHit ? 3.2 : 2.7;
+      ctx.lineCap = 'round';
+      ctx.shadowColor = glowColor;
+      ctx.shadowBlur = hasKill ? 14 : hasShieldShatter ? 16 : isHullHit ? 12 : 9;
       ctx.beginPath();
       ctx.moveTo(-outer, -outer);
       ctx.lineTo(-inner, -inner);
@@ -3448,6 +3519,26 @@ export class TacticalHUD {
       ctx.moveTo(-outer, outer);
       ctx.lineTo(-inner, inner);
       ctx.stroke();
+
+      // White-hot inner core stroke on bare hull hits & kills so it pops against bright skies/stars!
+      if (isHullHit || hasKill) {
+        ctx.strokeStyle = '#fff5d8';
+        ctx.globalAlpha = alpha * 0.88;
+        ctx.lineWidth = 1.3;
+        ctx.shadowBlur = 0;
+        ctx.beginPath();
+        ctx.moveTo(-(outer - 1.5), -(outer - 1.5));
+        ctx.lineTo(-inner, -inner);
+        ctx.moveTo(outer - 1.5, -(outer - 1.5));
+        ctx.lineTo(inner, -inner);
+        ctx.moveTo(outer - 1.5, outer - 1.5);
+        ctx.lineTo(inner, inner);
+        ctx.moveTo(-(outer - 1.5), outer - 1.5);
+        ctx.lineTo(-inner, inner);
+        ctx.stroke();
+      }
+
+      ctx.lineCap = 'butt';
       ctx.globalAlpha = 1;
       ctx.shadowBlur = 0;
     }

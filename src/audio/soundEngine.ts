@@ -55,6 +55,25 @@ export class SoundEngine {
   private playerShieldHitBufs: AudioBuffer[] = [];
   private playerShieldBreakBuf: AudioBuffer | null = null;
   private playerHullHitBufs: AudioBuffer[] = [];
+  private enemyShieldHitBufs: AudioBuffer[] = [];
+  private enemyShieldBreakFlareBuf: AudioBuffer | null = null;
+  private hitConfirmHullBufs: AudioBuffer[] = [];
+  private hitConfirmKillBuf: AudioBuffer | null = null;
+  private shieldRechargeBuf: AudioBuffer | null = null;
+  private maneuverRollBuf: AudioBuffer | null = null;
+  private maneuverLoopBuf: AudioBuffer | null = null;
+  private threatWarningBuf: AudioBuffer | null = null;
+  private parryCueBuf: AudioBuffer | null = null;
+  private perfectParryBuf: AudioBuffer | null = null;
+  private ventJamBuf: AudioBuffer | null = null;
+  private ventSuccessBuf: AudioBuffer | null = null;
+  private pickupBuf: AudioBuffer | null = null;
+  private bombDropBuf: AudioBuffer | null = null;
+  private empBlastBuf: AudioBuffer | null = null;
+  private limpetStickBuf: AudioBuffer | null = null;
+  private limpetTickBuf: AudioBuffer | null = null;
+  private gridEnterBuf: AudioBuffer | null = null;
+  private gridExitBuf: AudioBuffer | null = null;
   private lockApproachBuf: AudioBuffer | null = null;
   private lockAcquiredBuf: AudioBuffer | null = null;
   private paintLockBuf: AudioBuffer | null = null;
@@ -259,10 +278,35 @@ export class SoundEngine {
           this.bakePlayerHullHitBuffer(ctx, 0.42, 0x82b4f193, 1.0),
           this.bakePlayerHullHitBuffer(ctx, 0.42, 0x47d3c62b, 0.94),
         ];
-        this.lockApproachBuf = this.bakeLockApproachBuffer(ctx, 0.145, 0x41a7e29b);
-        this.lockAcquiredBuf = this.bakeLockAcquiredBuffer(ctx, 0.68, 0x89c4f13d);
-        this.paintLockBuf = this.bakePaintLockBuffer(ctx, 0.27, 0x5d2e84a1);
-        this.paintFullChordBuf = this.bakePaintFullChordBuffer(ctx, 0.62, 0xb3904c77);
+        this.enemyShieldHitBufs = [
+          this.bakeEnemyShieldHitBuffer(ctx, 0.18, 0x19d4a653, 1.0),
+          this.bakeEnemyShieldHitBuffer(ctx, 0.18, 0x6c2f918b, 1.05),
+        ];
+        this.enemyShieldBreakFlareBuf = this.bakeEnemyShieldBreakFlareBuffer(ctx, 0.52, 0x4a7b2e19);
+        this.hitConfirmHullBufs = [
+          this.bakeHitConfirmHullBuffer(ctx, 0.115, 0x73e19b25, 1.0),
+          this.bakeHitConfirmHullBuffer(ctx, 0.115, 0x2b84c571, 1.06),
+        ];
+        this.hitConfirmKillBuf = this.bakeHitConfirmKillBuffer(ctx, 0.42, 0x91f3a40d);
+        this.shieldRechargeBuf = this.bakeShieldRechargeBuffer(ctx, 0.68, 0x3e62b981);
+        this.maneuverRollBuf = this.bakeManeuverWhooshBuffer(ctx, 0.46, false, 0x57a91c43);
+        this.maneuverLoopBuf = this.bakeManeuverWhooshBuffer(ctx, 0.88, true, 0x84d27e1b);
+        this.threatWarningBuf = this.bakeThreatWarningBuffer(ctx, 0.30, 0x29c5f037);
+        this.parryCueBuf = this.bakeParryCueBuffer(ctx, 0.26, 0x61b8d429);
+        this.perfectParryBuf = this.bakePerfectParryBuffer(ctx, 0.68, 0xa274e913);
+        this.ventJamBuf = this.bakeVentJamBuffer(ctx, 0.28, 0x4f19c875);
+        this.ventSuccessBuf = this.bakeVentSuccessBuffer(ctx, 0.44, 0x7a35b109);
+        this.pickupBuf = this.bakePickupBuffer(ctx, 0.42, 0x39e4a21f);
+        this.bombDropBuf = this.bakeBombDropBuffer(ctx, 0.38, 0x8c21d647);
+        this.empBlastBuf = this.bakeEmpBlastBuffer(ctx, 0.62, 0x52f8a931);
+        this.limpetStickBuf = this.bakeLimpetStickBuffer(ctx, 0.42, 0x6b47e12d);
+        this.limpetTickBuf = this.bakeLimpetTickBuffer(ctx, 0.08, 0x1d93f5a7);
+        this.gridEnterBuf = this.bakeGridTimeBuffer(ctx, 0.78, true, 0x46c2b815);
+        this.gridExitBuf = this.bakeGridTimeBuffer(ctx, 0.32, false, 0x94a7d32b);
+        this.lockApproachBuf = this.bakeLockApproachBuffer(ctx, 0.068, 0x41a7e29b);
+        this.lockAcquiredBuf = this.bakeLockAcquiredBuffer(ctx, 0.36, 0x89c4f13d);
+        this.paintLockBuf = this.bakePaintLockBuffer(ctx, 0.15, 0x5d2e84a1);
+        this.paintFullChordBuf = this.bakePaintFullChordBuffer(ctx, 0.45, 0xb3904c77);
         this.ionEngineBuf = this.bakeIonEngineLoopBuffer(ctx, 2.0, 0x1144aa88);
         this.afterburnerIgniteBuf = this.bakeAfterburnerIgnitionBuffer(ctx, 0.65, 0x66cc3399);
 
@@ -733,81 +777,25 @@ export class SoundEngine {
 
   public playBombDrop(): void {
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || !this.bombDropBuf) return;
     const { ctx, now } = ready;
 
-    // 1. Heavy Steel Ordnance Bay Clamp Release + Physical Low-End Gravitic Thump
-    if (this.explosionBufs.length > 0) {
-      const thump = ctx.createBufferSource();
-      thump.buffer = this.explosionBufs[1] ?? this.explosionBufs[0];
-      thump.playbackRate.value = 0.72;
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.setValueAtTime(420, now);
-      lp.frequency.exponentialRampToValueAtTime(110, now + 0.34);
-      const tGain = ctx.createGain();
-      tGain.gain.setValueAtTime(0.001, now);
-      tGain.gain.linearRampToValueAtTime(0.46, now + 0.01);
-      tGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.38);
-      thump.connect(lp);
-      lp.connect(tGain);
-      this.routeToMix(tGain, 0.24, 0);
-      thump.start(now, 0.012);
-      thump.stop(now + 0.42);
-    }
-
-    // 2. Resonant FM Plasma Warhead Arming Resonance
-    const car = ctx.createOscillator();
-    const mod = ctx.createOscillator();
-    const modG = ctx.createGain();
-    const harmGain = ctx.createGain();
-    car.type = 'sine';
-    car.frequency.setValueAtTime(580, now);
-    car.frequency.exponentialRampToValueAtTime(140, now + 0.32);
-    mod.type = 'sine';
-    mod.frequency.setValueAtTime(870, now);
-    mod.frequency.exponentialRampToValueAtTime(210, now + 0.32);
-    modG.gain.setValueAtTime(320, now);
-    modG.gain.exponentialRampToValueAtTime(40, now + 0.3);
-    harmGain.gain.setValueAtTime(0.001, now);
-    harmGain.gain.linearRampToValueAtTime(0.16, now + 0.008);
-    harmGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.34);
-
-    mod.connect(modG);
-    modG.connect(car.frequency);
-    car.connect(harmGain);
-    this.routeToMix(harmGain, 0.32, 0);
-    car.start(now);
-    mod.start(now);
-    car.stop(now + 0.36);
-    mod.stop(now + 0.36);
-
-    // 3. Pressurized Pneumatic Bay Air Vent
-    if (this.whiteNoiseBuffer) {
-      const air = ctx.createBufferSource();
-      air.buffer = this.whiteNoiseBuffer;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(3200, now);
-      bp.frequency.exponentialRampToValueAtTime(1100, now + 0.16);
-      bp.Q.value = 1.6;
-      const aGain = ctx.createGain();
-      aGain.gain.setValueAtTime(0.15, now);
-      aGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.18);
-      air.connect(bp);
-      bp.connect(aGain);
-      this.routeToMix(aGain, 0.24, 0);
-      air.start(now, Math.random() * 0.4);
-      air.stop(now + 0.2);
-    }
+    const src = ctx.createBufferSource();
+    src.buffer = this.bombDropBuf;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.72, now);
+    src.connect(gain);
+    this.routeToMix(gain, 0.26, 0);
+    src.start(now);
+    src.stop(now + 0.42);
   }
 
   /**
-   * Epic Fighter-Jet Tactical Seeker Lock Audio (Top Gun Sidewinder IR Growl x Star Wars/Halo Targeting Computer):
-   * - Approaching lock (`locked = false`): tactile avionics solenoid tick + warm FM seeker-head growl
-   *   whose pitch, filter openness, and urgency tighten sharply as `progress` climbs 0 -> 1.
-   * - Full lock acquired (`locked = true`): heavy mechanical weapons-clasp THUNK-CLACK + iconic two-beat
-   *   solid IR seeker growl & heroic stereo harmonic confirmation chord that feels HUGE on iPhone speakers.
+   * Low-Fatigue Modern Stealth-Fighter Optical Lock Audio:
+   * - Approaching lock (`locked = false`): silky, muted camera-shutter / optical-detent micro-tick
+   *   that gently warms and lifts in pitch as lock closes (ZERO harsh buzz or grating siren whine!).
+   * - Full lock acquired (`locked = true`): reassuring warm magnetic latch thump + velvety G4/D5
+   *   glass-cockpit confirmation interval that stays crisp and pleasant even heard 100x per session.
    */
   public playLockBeep(locked: boolean, progress = 0.5): void {
     const ready = this.ensureReady();
@@ -820,41 +808,39 @@ export class SoundEngine {
 
       const src = ctx.createBufferSource();
       src.buffer = this.lockApproachBuf;
-      // Smoothly tightens upward across a heroic fifth+ as the targeting brackets clamp in
-      src.playbackRate.setValueAtTime(0.80 + p * 0.64, now);
+      // Subtle, smooth optical focus lift (clean fourth, never shrill)
+      src.playbackRate.setValueAtTime(0.88 + p * 0.30, now);
 
-      // Resonant cockpit optics filter opens from warm low growl -> razor-sharp seeker focus!
       const filter = ctx.createBiquadFilter();
       filter.type = 'lowpass';
-      filter.frequency.setValueAtTime(1350 + p * 4600, now);
-      filter.Q.setValueAtTime(1.4 + p * 2.2, now);
+      filter.frequency.setValueAtTime(950 + p * 1350, now);
+      filter.Q.setValueAtTime(0.75, now);
 
       const gain = ctx.createGain();
-      gain.gain.setValueAtTime(0.36 + p * 0.22, now);
+      gain.gain.setValueAtTime(0.26 + p * 0.14, now);
 
       src.connect(filter);
       filter.connect(gain);
-      this.routeToMix(gain, 0.20 + p * 0.10, 0);
+      this.routeToMix(gain, 0.14 + p * 0.08, 0);
 
       src.start(now);
-      src.stop(now + 0.17);
+      src.stop(now + 0.09);
       return;
     }
 
-    // FULL TARGET LOCK ACQUIRED — Cinema-grade mechanical clasp + solid IR seeker + heroic harmonic bloom!
     if (!this.lockAcquiredBuf) return;
     const src = ctx.createBufferSource();
     src.buffer = this.lockAcquiredBuf;
     src.playbackRate.setValueAtTime(1.0, now);
 
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.76, now);
+    gain.gain.setValueAtTime(0.66, now);
 
     src.connect(gain);
-    this.routeToMix(gain, 0.34, 0);
+    this.routeToMix(gain, 0.26, 0);
 
     src.start(now);
-    src.stop(now + 0.72);
+    src.stop(now + 0.40);
   }
 
   /**
@@ -999,7 +985,7 @@ export class SoundEngine {
    */
   public playEnemyShieldHit(shieldRatio: number): void {
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || this.enemyShieldHitBufs.length === 0) return;
     const { ctx, now } = ready;
 
     if (now - this.lastEnemyShieldHitAt < 0.045) return;
@@ -1007,76 +993,27 @@ export class SoundEngine {
 
     const clamped = Math.max(0, Math.min(1, shieldRatio));
     const strain = 1 - clamped; // 0 at full shield -> 1 right before crack
-    const baseFreq = 1100 + strain * 1050; // 1100Hz -> 2150Hz
 
-    // 1. Taut Crystalline Energy-Barrier Impact Ping (FM glass-barrier shimmer)
-    const partials: Array<[number, number, number, number]> = [
-      [baseFreq, 0.145 + strain * 0.035, 0.095, -0.18],
-      [baseFreq * 1.498, 0.095 + strain * 0.03, 0.08, 0.18],
-      [baseFreq * 2.0, 0.065 + strain * 0.025, 0.065, 0],
-    ];
-    if (strain > 0.65) {
-      // Extra taut high-tension stress glint right before the shield cracks!
-      partials.push([baseFreq * 2.5, 0.055 * ((strain - 0.65) / 0.35), 0.075, 0]);
-    }
+    const buf = this.enemyShieldHitBufs[this.playerHitCycle++ % this.enemyShieldHitBufs.length];
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    // Pitch tightens clearly (0.90 -> 1.38) as enemy shield weakens toward shattering!
+    src.playbackRate.setValueAtTime(0.90 + strain * 0.48 + (Math.random() - 0.5) * 0.04, now);
 
-    for (const [freq, peak, dur, pan] of partials) {
-      const car = ctx.createOscillator();
-      const mod = ctx.createOscillator();
-      const modG = ctx.createGain();
-      const g = ctx.createGain();
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.68 + strain * 0.14, now);
 
-      car.type = 'sine';
-      car.frequency.setValueAtTime(freq * 1.045, now);
-      car.frequency.exponentialRampToValueAtTime(freq, now + 0.018);
-
-      mod.type = 'sine';
-      mod.frequency.value = freq * 2.414;
-      modG.gain.setValueAtTime(Math.min(2200, freq * (0.42 + strain * 0.25)), now);
-      modG.gain.exponentialRampToValueAtTime(4.0, now + 0.028);
-
-      g.gain.setValueAtTime(0.001, now);
-      g.gain.linearRampToValueAtTime(peak, now + 0.0025);
-      g.gain.exponentialRampToValueAtTime(0.0008, now + dur);
-
-      mod.connect(modG);
-      modG.connect(car.frequency);
-      car.connect(g);
-      this.routeToMix(g, 0.3, pan);
-
-      car.start(now);
-      mod.start(now);
-      car.stop(now + dur + 0.015);
-      mod.stop(now + dur + 0.015);
-    }
-
-    // 2. Brief Plasma Barrier Deflection Sizzle
-    if (this.whiteNoiseBuffer) {
-      const sizzle = ctx.createBufferSource();
-      sizzle.buffer = this.whiteNoiseBuffer;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(3600 + strain * 2400, now);
-      bp.frequency.exponentialRampToValueAtTime(1700 + strain * 900, now + 0.06);
-      bp.Q.value = 2.0;
-
-      const sGain = ctx.createGain();
-      sGain.gain.setValueAtTime(0.001, now);
-      sGain.gain.linearRampToValueAtTime(0.15 + strain * 0.06, now + 0.0025);
-      sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.068);
-
-      sizzle.connect(bp);
-      bp.connect(sGain);
-      this.routeToMix(sGain, 0.24, 0);
-      sizzle.start(now, Math.random() * 0.4);
-      sizzle.stop(now + 0.08);
-    }
+    const pan = (Math.random() - 0.5) * 0.24;
+    src.connect(gain);
+    this.routeToMix(gain, 0.24, pan);
+    src.start(now);
+    src.stop(now + 0.22);
   }
 
   /**
    * MASSIVE DOPAMINE ENEMY SHIELD SHATTER:
    * 28ms engine micro-duck + pre-baked 0.95s Physical Glass-Plasma Shatter PCM Burst
-   * + triumphant crisp glass-cockpit "SHIELD CRACKED" E5 + B5 + E6 harmonic flare into reverb!
+   * + warm studio PCM "SHIELD CRACKED" harmonic flare!
    */
   public playEnemyShieldBreak(): void {
     const ready = this.ensureReady();
@@ -1086,17 +1023,13 @@ export class SoundEngine {
     if (now - this.lastEnemyShieldBreakAt < 0.05) return;
     this.lastEnemyShieldBreakAt = now;
 
-    // Brief 28ms engine micro-duck so the shield shatter cuts unmistakably through combat
     this.duckEngine(0.22, 0.035, 0.28);
 
-    // 1. Pre-baked Physical Glass-Plasma Shatter PCM Burst (0.95s stereo):
-    // Capacitor pop + 130-340Hz chest-thump + 2.2-8.8kHz crystal splinter cascade + dying generator whine
     if (this.shieldShatterBuf) {
       const shatter = ctx.createBufferSource();
       shatter.buffer = this.shieldShatterBuf;
       shatter.playbackRate.value = 0.97 + Math.random() * 0.06;
 
-      // Subtle low-mid peaking punch so the chest-thump slams cleanly on iPhone speakers
       const punch = ctx.createBiquadFilter();
       punch.type = 'peaking';
       punch.frequency.value = 215;
@@ -1104,7 +1037,7 @@ export class SoundEngine {
       punch.gain.value = 3.5;
 
       const sGain = ctx.createGain();
-      sGain.gain.setValueAtTime(0.8, now);
+      sGain.gain.setValueAtTime(0.82, now);
 
       shatter.connect(punch);
       punch.connect(sGain);
@@ -1112,46 +1045,15 @@ export class SoundEngine {
       shatter.start(now);
     }
 
-    // 2. Triumphant Crisp Glass-Cockpit "SHIELD CRACKED" Harmonic Flare (E5 + B5 + E6 shimmer into reverb!)
-    const flareStart = now + 0.012;
-    const flareNotes: Array<[number, number, number, number, number]> = [
-      [0.0, 659.25, 0.2, 0.52, -0.36], // E5
-      [0.012, 987.77, 0.19, 0.48, 0.36], // B5
-      [0.022, 1318.51, 0.21, 0.54, 0.0], // E6
-      [0.03, 1975.53, 0.11, 0.42, -0.22], // B6 crystalline shimmer
-      [0.036, 2637.02, 0.085, 0.38, 0.22], // E7 diamond air sparkle
-    ];
-
-    for (const [offset, freq, peak, dur, pan] of flareNotes) {
-      const start = flareStart + offset;
-      const car = ctx.createOscillator();
-      const mod = ctx.createOscillator();
-      const modG = ctx.createGain();
-      const g = ctx.createGain();
-
-      car.type = 'sine';
-      car.frequency.setValueAtTime(freq * 1.015, start);
-      car.frequency.exponentialRampToValueAtTime(freq, start + 0.022);
-
-      // Brief crystalline glass-cockpit FM glint on attack
-      mod.type = 'sine';
-      mod.frequency.value = freq * 2.0;
-      modG.gain.setValueAtTime(Math.min(1400, freq * 0.38), start);
-      modG.gain.exponentialRampToValueAtTime(1.5, start + 0.038);
-
-      g.gain.setValueAtTime(0.001, start);
-      g.gain.linearRampToValueAtTime(peak, start + 0.004);
-      g.gain.exponentialRampToValueAtTime(0.0008, start + dur);
-
-      mod.connect(modG);
-      modG.connect(car.frequency);
-      car.connect(g);
-      this.routeToMix(g, 0.54, pan);
-
-      car.start(start);
-      mod.start(start);
-      car.stop(start + dur + 0.03);
-      mod.stop(start + dur + 0.03);
+    if (this.enemyShieldBreakFlareBuf) {
+      const flare = ctx.createBufferSource();
+      flare.buffer = this.enemyShieldBreakFlareBuf;
+      const fGain = ctx.createGain();
+      fGain.gain.setValueAtTime(0.62, now + 0.012);
+      flare.connect(fGain);
+      this.routeToMix(fGain, 0.44, 0);
+      flare.start(now + 0.012);
+      flare.stop(now + 0.56);
     }
   }
 
@@ -1188,112 +1090,79 @@ export class SoundEngine {
 
   public playShieldRecharge(): void {
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || !this.shieldRechargeBuf) return;
     const { ctx, now } = ready;
 
-    // Angelic Halo / Star-Citizen Crystalline Ascending Harmonic Bloom
-    const partials: Array<[number, number, number, number]> = [
-      [329.63, 659.25, 0.11, -0.3],
-      [493.88, 987.77, 0.09, 0.3],
-      [659.25, 1318.51, 0.08, -0.15],
-      [1318.51, 2637.02, 0.055, 0.15],
-    ];
+    const src = ctx.createBufferSource();
+    src.buffer = this.shieldRechargeBuf;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.56, now);
 
-    for (const [startFreq, endFreq, peak, pan] of partials) {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = startFreq > 600 ? 'sine' : 'triangle';
-      osc.frequency.setValueAtTime(startFreq, now);
-      osc.frequency.exponentialRampToValueAtTime(endFreq, now + 0.56);
-
-      gain.gain.setValueAtTime(0.001, now);
-      gain.gain.linearRampToValueAtTime(peak, now + 0.14);
-      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.66);
-
-      osc.connect(gain);
-      this.routeToMix(gain, 0.44, pan);
-      osc.start(now);
-      osc.stop(now + 0.7);
-    }
-
-    // Airy plasma shield-energize swell
-    if (this.whiteNoiseBuffer) {
-      const swell = ctx.createBufferSource();
-      swell.buffer = this.whiteNoiseBuffer;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(1600, now);
-      bp.frequency.exponentialRampToValueAtTime(5400, now + 0.48);
-      bp.Q.value = 2.4;
-      const sGain = ctx.createGain();
-      sGain.gain.setValueAtTime(0.001, now);
-      sGain.gain.linearRampToValueAtTime(0.075, now + 0.24);
-      sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.56);
-      swell.connect(bp);
-      bp.connect(sGain);
-      this.routeToMix(sGain, 0.4, 0);
-      swell.start(now, Math.random() * 0.3);
-      swell.stop(now + 0.6);
-    }
+    src.connect(gain);
+    this.routeToMix(gain, 0.36, 0);
+    src.start(now);
+    src.stop(now + 0.72);
   }
 
-  public playHitConfirm(kill: boolean): void {
+  /**
+   * Unmistakable, super-satisfying Hit Marker & Kill Confirmation (Pre-baked 48kHz PCM):
+   * - Hull hit: crisp tactile armor-crunch THWACK-TICK that cuts right over your own lasers!
+   * - Shield hit: lighter glassy confirm layer reinforcing playEnemyShieldHit without mud.
+   * - Kill confirm: deep authoritative lock-punch + warm stereo victory double-resonance.
+   */
+  public playHitConfirm(kill: boolean, hitKind: 'shield' | 'hull' = 'hull'): void {
     const ready = this.ensureReady();
     if (!ready) return;
     const { ctx, now } = ready;
 
-    if (!kill && now - this.lastHitConfirmAt < 0.04) return;
+    if (!kill && now - this.lastHitConfirmAt < 0.042) return;
     this.lastHitConfirmAt = now;
 
-    if (!kill) {
-      // Ultra-crisp glassy tactical hit tick
-      const tick = ctx.createOscillator();
-      const glint = ctx.createOscillator();
+    if (kill) {
+      if (!this.hitConfirmKillBuf) return;
+      const src = ctx.createBufferSource();
+      src.buffer = this.hitConfirmKillBuf;
+      src.playbackRate.setValueAtTime(0.98 + Math.random() * 0.05, now);
+
       const gain = ctx.createGain();
-      const glintG = ctx.createGain();
+      gain.gain.setValueAtTime(0.80, now);
 
-      tick.type = 'sine';
-      tick.frequency.setValueAtTime(2480, now);
-      tick.frequency.exponentialRampToValueAtTime(1480, now + 0.032);
-      gain.gain.setValueAtTime(0.125, now);
-      gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.04);
-
-      glint.type = 'sine';
-      glint.frequency.setValueAtTime(4960, now);
-      glintG.gain.setValueAtTime(0.055, now);
-      glintG.gain.exponentialRampToValueAtTime(0.0008, now + 0.018);
-
-      tick.connect(gain);
-      glint.connect(glintG);
-      this.routeToMix(gain, 0.16, 0);
-      this.routeToMix(glintG, 0.18, 0);
-      tick.start(now);
-      glint.start(now);
-      tick.stop(now + 0.045);
-      glint.stop(now + 0.024);
+      src.connect(gain);
+      this.routeToMix(gain, 0.36, 0);
+      src.start(now);
+      src.stop(now + 0.45);
       return;
     }
 
-    // Electrifying Glass-Cockpit Kill-Confirm Harmonic Chime (D6 -> A6 + D7 shimmer)
-    const notes: Array<[number, number, number, number]> = [
-      [0, 1174.66, 0.16, -0.2],
-      [0.058, 1760.0, 0.18, 0.2],
-      [0.068, 2349.32, 0.1, 0],
-    ];
-    for (const [offset, freq, peak, pan] of notes) {
-      const start = now + offset;
-      const osc = ctx.createOscillator();
+    if (this.hitConfirmHullBufs.length === 0) return;
+    const buf = this.hitConfirmHullBufs[this.playerHitCycle++ % this.hitConfirmHullBufs.length];
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+
+    if (hitKind === 'shield') {
+      // Crisp bright plasma-glint accent reinforcing playEnemyShieldHit
+      src.playbackRate.setValueAtTime(1.32 + Math.random() * 0.08, now);
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.setValueAtTime(1450, now);
       const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, start);
-      gain.gain.setValueAtTime(0.001, start);
-      gain.gain.linearRampToValueAtTime(peak, start + 0.004);
-      gain.gain.exponentialRampToValueAtTime(0.0008, start + 0.22);
-      osc.connect(gain);
-      this.routeToMix(gain, 0.36, pan);
-      osc.start(start);
-      osc.stop(start + 0.25);
+      gain.gain.setValueAtTime(0.36, now);
+      src.connect(hp);
+      hp.connect(gain);
+      this.routeToMix(gain, 0.14, 0);
+      src.start(now);
+      src.stop(now + 0.12);
+      return;
     }
+
+    // Bare hull hit: punchy, unmistakable meaty armor-crunch hitmarker!
+    src.playbackRate.setValueAtTime(0.95 + Math.random() * 0.11, now);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.76, now);
+    src.connect(gain);
+    this.routeToMix(gain, 0.16, 0);
+    src.start(now);
+    src.stop(now + 0.14);
   }
 
   public playManeuverWhoosh(kind: 'loop' | 'roll'): void {
@@ -1304,121 +1173,35 @@ export class SoundEngine {
     if (now - this.lastManeuverAt < 0.18) return;
     this.lastManeuverAt = now;
 
-    const dur = kind === 'loop' ? 0.85 : 0.44;
-    const mid = dur * 0.4;
+    const buf = kind === 'loop' ? this.maneuverLoopBuf : this.maneuverRollBuf;
+    if (!buf) return;
 
-    // 1. Wide Plasma Vector-Thruster Sweep
-    if (this.pinkNoiseBuffer) {
-      const noise = ctx.createBufferSource();
-      noise.buffer = this.pinkNoiseBuffer;
-      const filter = ctx.createBiquadFilter();
-      filter.type = 'bandpass';
-      filter.Q.value = kind === 'loop' ? 1.8 : 2.4;
-      filter.frequency.setValueAtTime(kind === 'loop' ? 380 : 540, now);
-      filter.frequency.exponentialRampToValueAtTime(
-        kind === 'loop' ? 2900 : 3400,
-        now + mid,
-      );
-      filter.frequency.exponentialRampToValueAtTime(340, now + dur);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.playbackRate.setValueAtTime(0.96 + Math.random() * 0.08, now);
 
-      const gain = ctx.createGain();
-      gain.gain.setValueAtTime(0.001, now);
-      gain.gain.linearRampToValueAtTime(kind === 'loop' ? 0.26 : 0.22, now + mid * 0.72);
-      gain.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(kind === 'loop' ? 0.68 : 0.62, now);
 
-      noise.connect(filter);
-      filter.connect(gain);
-      this.routeToMix(gain, 0.32, 0);
-      noise.start(now, Math.random() * 0.5);
-      noise.stop(now + dur + 0.05);
-    }
-
-    // 2. Crisp High-Air Shear Accent
-    if (this.whiteNoiseBuffer) {
-      const air = ctx.createBufferSource();
-      air.buffer = this.whiteNoiseBuffer;
-      const hp = ctx.createBiquadFilter();
-      hp.type = 'highpass';
-      hp.frequency.setValueAtTime(2800, now);
-      const aGain = ctx.createGain();
-      aGain.gain.setValueAtTime(0.001, now);
-      aGain.gain.linearRampToValueAtTime(0.11, now + mid * 0.8);
-      aGain.gain.exponentialRampToValueAtTime(0.0008, now + dur * 0.9);
-      air.connect(hp);
-      hp.connect(aGain);
-      this.routeToMix(aGain, 0.28, 0);
-      air.start(now, Math.random() * 0.3);
-      air.stop(now + dur);
-    }
-
-    // 3. Sleek Ion-Turbine Doppler Harmonic Swell
-    const sweep1 = ctx.createOscillator();
-    const sweep2 = ctx.createOscillator();
-    const sweepGain = ctx.createGain();
-    sweep1.type = 'sine';
-    sweep1.frequency.setValueAtTime(kind === 'loop' ? 210 : 290, now);
-    sweep1.frequency.exponentialRampToValueAtTime(kind === 'loop' ? 560 : 690, now + mid);
-    sweep1.frequency.exponentialRampToValueAtTime(175, now + dur);
-
-    sweep2.type = 'sine';
-    sweep2.frequency.setValueAtTime(kind === 'loop' ? 315 : 435, now);
-    sweep2.frequency.exponentialRampToValueAtTime(kind === 'loop' ? 840 : 1035, now + mid);
-    sweep2.frequency.exponentialRampToValueAtTime(262, now + dur);
-
-    sweepGain.gain.setValueAtTime(0.001, now);
-    sweepGain.gain.linearRampToValueAtTime(0.095, now + mid * 0.78);
-    sweepGain.gain.exponentialRampToValueAtTime(0.0008, now + dur);
-
-    sweep1.connect(sweepGain);
-    sweep2.connect(sweepGain);
-    this.routeToMix(sweepGain, 0.34, 0);
-    sweep1.start(now);
-    sweep2.start(now);
-    sweep1.stop(now + dur + 0.04);
-    sweep2.stop(now + dur + 0.04);
+    src.connect(gain);
+    this.routeToMix(gain, 0.30, 0);
+    src.start(now);
+    src.stop(now + (kind === 'loop' ? 0.92 : 0.50));
   }
 
   public playPickup(): void {
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || !this.pickupBuf) return;
     const { ctx, now } = ready;
 
-    // Sparkling Holographic Nanite-Restore Arpeggio (C5 - E5 - G5 - B5 - C6 - G6)
-    const notes: Array<[number, number]> = [
-      [523.25, -0.45],
-      [659.25, -0.22],
-      [783.99, 0.0],
-      [987.77, 0.22],
-      [1046.5, 0.45],
-      [1567.98, 0.0],
-    ];
-    for (let i = 0; i < notes.length; i++) {
-      const [freq, pan] = notes[i];
-      const start = now + i * 0.048;
-      const osc = ctx.createOscillator();
-      const over = ctx.createOscillator();
-      const overMix = ctx.createGain();
-      const gain = ctx.createGain();
-
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, start);
-      over.type = 'sine';
-      over.frequency.setValueAtTime(freq * 2.0, start);
-      overMix.gain.value = 0.22;
-
-      gain.gain.setValueAtTime(0.001, start);
-      gain.gain.linearRampToValueAtTime(0.135, start + 0.006);
-      gain.gain.exponentialRampToValueAtTime(0.0008, start + 0.34);
-
-      osc.connect(gain);
-      over.connect(overMix);
-      overMix.connect(gain);
-      this.routeToMix(gain, 0.44, pan);
-      osc.start(start);
-      over.start(start);
-      osc.stop(start + 0.38);
-      over.stop(start + 0.38);
-    }
+    const src = ctx.createBufferSource();
+    src.buffer = this.pickupBuf;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.68, now);
+    src.connect(gain);
+    this.routeToMix(gain, 0.34, 0);
+    src.start(now);
+    src.stop(now + 0.45);
   }
 
   public playActiveVent(success: boolean): void {
@@ -1426,113 +1209,20 @@ export class SoundEngine {
     if (!ready) return;
     const { ctx, now } = ready;
 
-    if (!success) {
-      // Pressurized thermal stall hiss + deep resonant reactor jam throb
-      if (this.pinkNoiseBuffer) {
-        const hiss = ctx.createBufferSource();
-        hiss.buffer = this.pinkNoiseBuffer;
-        const bp = ctx.createBiquadFilter();
-        bp.type = 'bandpass';
-        bp.frequency.setValueAtTime(1600, now);
-        bp.frequency.exponentialRampToValueAtTime(420, now + 0.22);
-        bp.Q.value = 1.4;
-        const hGain = ctx.createGain();
-        hGain.gain.setValueAtTime(0.16, now);
-        hGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.24);
-        hiss.connect(bp);
-        bp.connect(hGain);
-        this.routeToMix(hGain, 0.22, 0);
-        hiss.start(now, Math.random() * 0.4);
-        hiss.stop(now + 0.26);
-      }
+    const buf = success ? this.ventSuccessBuf : this.ventJamBuf;
+    if (!buf) return;
 
-      const freqs = [128, 136];
-      for (const f of freqs) {
-        const car = ctx.createOscillator();
-        const mod = ctx.createOscillator();
-        const modG = ctx.createGain();
-        const bGain = ctx.createGain();
-        car.type = 'triangle';
-        car.frequency.setValueAtTime(f, now);
-        car.frequency.exponentialRampToValueAtTime(f * 0.82, now + 0.24);
-        mod.type = 'sine';
-        mod.frequency.value = f * 2.5;
-        modG.gain.value = 55;
-        bGain.gain.setValueAtTime(0.001, now);
-        bGain.gain.linearRampToValueAtTime(0.13, now + 0.01);
-        bGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.26);
-        mod.connect(modG);
-        modG.connect(car.frequency);
-        car.connect(bGain);
-        this.routeToMix(bGain, 0.2, 0);
-        car.start(now);
-        mod.start(now);
-        car.stop(now + 0.28);
-        mod.stop(now + 0.28);
-      }
-      return;
-    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.playbackRate.setValueAtTime(0.97 + Math.random() * 0.06, now);
 
-    // SUCCESSFUL ACTIVE VENT! Heavy Cryo-Valve Clank + High-Pressure Nitrogen Blast + Electric-Cyan Surge
-    if (this.explosionBufs.length > 0) {
-      const clank = ctx.createBufferSource();
-      clank.buffer = this.explosionBufs[0];
-      clank.playbackRate.value = 1.5;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.value = 620;
-      bp.Q.value = 1.4;
-      const cGain = ctx.createGain();
-      cGain.gain.setValueAtTime(0.32, now);
-      cGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.08);
-      clank.connect(bp);
-      bp.connect(cGain);
-      this.routeToMix(cGain, 0.16, 0);
-      clank.start(now, 0.002);
-      clank.stop(now + 0.09);
-    }
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(success ? 0.72 : 0.68, now);
 
-    // High-pressure cryo-nitrogen vent blast (crisp 2.4kHz -> 7.6kHz!)
-    if (this.whiteNoiseBuffer) {
-      const vent = ctx.createBufferSource();
-      vent.buffer = this.whiteNoiseBuffer;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(2400, now);
-      bp.frequency.exponentialRampToValueAtTime(7200, now + 0.16);
-      bp.Q.value = 1.8;
-      const nGain = ctx.createGain();
-      nGain.gain.setValueAtTime(0.26, now);
-      nGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.22);
-      vent.connect(bp);
-      bp.connect(nGain);
-      this.routeToMix(nGain, 0.34, 0);
-      vent.start(now, Math.random() * 0.3);
-      vent.stop(now + 0.24);
-    }
-
-    // Ascending Electric-Cyan Capacitor Power-Surge
-    const surgeStart = now + 0.045;
-    const surge1 = ctx.createOscillator();
-    const surge2 = ctx.createOscillator();
-    const surgeGain = ctx.createGain();
-    surge1.type = 'sine';
-    surge1.frequency.setValueAtTime(330, surgeStart);
-    surge1.frequency.exponentialRampToValueAtTime(1760, surgeStart + 0.34);
-    surge2.type = 'triangle';
-    surge2.frequency.setValueAtTime(495, surgeStart);
-    surge2.frequency.exponentialRampToValueAtTime(2640, surgeStart + 0.34);
-
-    surgeGain.gain.setValueAtTime(0.001, surgeStart);
-    surgeGain.gain.linearRampToValueAtTime(0.18, surgeStart + 0.06);
-    surgeGain.gain.exponentialRampToValueAtTime(0.0008, surgeStart + 0.42);
-    surge1.connect(surgeGain);
-    surge2.connect(surgeGain);
-    this.routeToMix(surgeGain, 0.4, 0);
-    surge1.start(surgeStart);
-    surge2.start(surgeStart);
-    surge1.stop(surgeStart + 0.46);
-    surge2.stop(surgeStart + 0.46);
+    src.connect(gain);
+    this.routeToMix(gain, success ? 0.30 : 0.18, 0);
+    src.start(now);
+    src.stop(now + (success ? 0.48 : 0.32));
   }
 
   public playPaintLock(count: number): void {
@@ -1642,97 +1332,29 @@ export class SoundEngine {
     const { ctx, now } = ready;
 
     if (enter) {
-      // IMAX Hans Zimmer / Dune Time-Dilation Drop!
       this.duckEngine(0.2, 0.12, 0.45);
-
-      // Physical slowed-down seismic blast rumble underneath the brass drop
-      if (this.explosionBufs.length > 1) {
-        const drop = ctx.createBufferSource();
-        drop.buffer = this.explosionBufs[1];
-        drop.playbackRate.setValueAtTime(0.85, now);
-        drop.playbackRate.exponentialRampToValueAtTime(0.36, now + 0.78);
-        const lp = ctx.createBiquadFilter();
-        lp.type = 'lowpass';
-        lp.frequency.setValueAtTime(680, now);
-        lp.frequency.exponentialRampToValueAtTime(140, now + 0.8);
-        const dGain = ctx.createGain();
-        dGain.gain.setValueAtTime(0.001, now);
-        dGain.gain.linearRampToValueAtTime(0.56, now + 0.025);
-        dGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.88);
-        drop.connect(lp);
-        lp.connect(dGain);
-        this.routeToMix(dGain, 0.32, 0);
-        drop.start(now, 0.015);
-        drop.stop(now + 0.92);
-      }
-
-      // Wide Stereo Detuned Cinematic Brass-Synth Formant Sweep
-      const detunes: Array<[number, number]> = [
-        [96, -0.5],
-        [99.5, 0.5],
-      ];
-      for (const [f, pan] of detunes) {
-        const pad = ctx.createOscillator();
-        const lp = ctx.createBiquadFilter();
+      if (this.gridEnterBuf) {
+        const src = ctx.createBufferSource();
+        src.buffer = this.gridEnterBuf;
         const gain = ctx.createGain();
-        pad.type = 'sawtooth';
-        pad.frequency.setValueAtTime(f * 1.5, now);
-        pad.frequency.exponentialRampToValueAtTime(f * 0.62, now + 0.72);
-        lp.type = 'lowpass';
-        lp.frequency.setValueAtTime(2800, now);
-        lp.frequency.exponentialRampToValueAtTime(240, now + 0.75);
-        lp.Q.value = 3.0;
-        gain.gain.setValueAtTime(0.001, now);
-        gain.gain.linearRampToValueAtTime(0.15, now + 0.045);
-        gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.82);
-        pad.connect(lp);
-        lp.connect(gain);
-        this.routeToMix(gain, 0.48, pan);
-        pad.start(now);
-        pad.stop(now + 0.86);
+        gain.gain.setValueAtTime(0.80, now);
+        src.connect(gain);
+        this.routeToMix(gain, 0.42, 0);
+        src.start(now);
+        src.stop(now + 0.82);
       }
-
-      // Crystalline Cognitive Phase-Lock Down-Sweep
-      const crystal = ctx.createOscillator();
-      const cGain = ctx.createGain();
-      crystal.type = 'sine';
-      crystal.frequency.setValueAtTime(3400, now);
-      crystal.frequency.exponentialRampToValueAtTime(480, now + 0.52);
-      cGain.gain.setValueAtTime(0.12, now);
-      cGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.56);
-      crystal.connect(cGain);
-      this.routeToMix(cGain, 0.5, 0);
-      crystal.start(now);
-      crystal.stop(now + 0.6);
       return;
     }
 
-    // Razor-Sharp Ascending Time-Snap on Grid-Time Exit
-    const snap = ctx.createOscillator();
-    const snapGain = ctx.createGain();
-    snap.type = 'sine';
-    snap.frequency.setValueAtTime(185, now);
-    snap.frequency.exponentialRampToValueAtTime(1760, now + 0.21);
-    snapGain.gain.setValueAtTime(0.001, now);
-    snapGain.gain.linearRampToValueAtTime(0.22, now + 0.035);
-    snapGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.25);
-    snap.connect(snapGain);
-    this.routeToMix(snapGain, 0.36, 0);
-    snap.start(now);
-    snap.stop(now + 0.27);
-
-    const chimeNotes = [1760, 2637];
-    for (let i = 0; i < chimeNotes.length; i++) {
-      const ch = ctx.createOscillator();
-      const chG = ctx.createGain();
-      ch.type = 'sine';
-      ch.frequency.setValueAtTime(chimeNotes[i], now + 0.15);
-      chG.gain.setValueAtTime(0.12 - i * 0.03, now + 0.15);
-      chG.gain.exponentialRampToValueAtTime(0.0008, now + 0.32);
-      ch.connect(chG);
-      this.routeToMix(chG, 0.4, i === 0 ? -0.25 : 0.25);
-      ch.start(now + 0.15);
-      ch.stop(now + 0.35);
+    if (this.gridExitBuf) {
+      const src = ctx.createBufferSource();
+      src.buffer = this.gridExitBuf;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.68, now);
+      src.connect(gain);
+      this.routeToMix(gain, 0.34, 0);
+      src.start(now);
+      src.stop(now + 0.36);
     }
   }
 
@@ -1743,210 +1365,85 @@ export class SoundEngine {
 
     this.duckEngine(0.22, 0.035, 0.22);
 
-    // 1. Physical Plasma Reactor EMP Shockwave PCM Punch
+    if (this.empBlastBuf) {
+      const src = ctx.createBufferSource();
+      src.buffer = this.empBlastBuf;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.84, now);
+      src.connect(gain);
+      this.routeToMix(gain, 0.40, 0);
+      src.start(now);
+      src.stop(now + 0.66);
+    }
+
     if (this.explosionBufs.length > 2) {
       const shock = ctx.createBufferSource();
       shock.buffer = this.explosionBufs[2];
       shock.playbackRate.value = 1.08;
       const lp = ctx.createBiquadFilter();
       lp.type = 'lowpass';
-      lp.frequency.setValueAtTime(3200, now);
-      lp.frequency.exponentialRampToValueAtTime(280, now + 0.48);
+      lp.frequency.setValueAtTime(2400, now);
+      lp.frequency.exponentialRampToValueAtTime(240, now + 0.44);
       const sGain = ctx.createGain();
-      sGain.gain.setValueAtTime(0.62, now);
-      sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.55);
+      sGain.gain.setValueAtTime(0.50, now);
+      sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.50);
       shock.connect(lp);
       lp.connect(sGain);
-      this.routeToMix(sGain, 0.38, 0);
+      this.routeToMix(sGain, 0.34, 0);
       shock.start(now);
-      shock.stop(now + 0.58);
-    }
-
-    // 2. High-Voltage FM Electromagnetic Rail-Crack
-    const rail = ctx.createOscillator();
-    const railMod = ctx.createOscillator();
-    const railModG = ctx.createGain();
-    const railGain = ctx.createGain();
-    rail.type = 'sine';
-    rail.frequency.setValueAtTime(3200, now);
-    rail.frequency.exponentialRampToValueAtTime(72, now + 0.26);
-    railMod.type = 'sine';
-    railMod.frequency.setValueAtTime(980, now);
-    railMod.frequency.exponentialRampToValueAtTime(110, now + 0.24);
-    railModG.gain.setValueAtTime(2800, now);
-    railModG.gain.exponentialRampToValueAtTime(120, now + 0.24);
-    railGain.gain.setValueAtTime(0.001, now);
-    railGain.gain.linearRampToValueAtTime(0.26, now + 0.005);
-    railGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.3);
-
-    railMod.connect(railModG);
-    railModG.connect(rail.frequency);
-    rail.connect(railGain);
-    this.routeToMix(railGain, 0.4, 0);
-    rail.start(now);
-    railMod.start(now);
-    rail.stop(now + 0.33);
-    railMod.stop(now + 0.33);
-
-    // 3. Cascading Stereo High-Voltage Tesla Arcs (3.2kHz–9kHz)
-    if (this.whiteNoiseBuffer) {
-      const arcs: Array<[number, number, number]> = [
-        [0, 3400, -0.55],
-        [0.048, 5100, 0.55],
-        [0.115, 6600, -0.3],
-      ];
-      for (let i = 0; i < arcs.length; i++) {
-        const [offset, freq, pan] = arcs[i];
-        const start = now + offset;
-        const noise = ctx.createBufferSource();
-        noise.buffer = this.whiteNoiseBuffer;
-        const arcBp = ctx.createBiquadFilter();
-        arcBp.type = 'bandpass';
-        arcBp.frequency.setValueAtTime(freq, start);
-        arcBp.Q.value = 2.8;
-        const aGain = ctx.createGain();
-        aGain.gain.setValueAtTime(0.28 - i * 0.045, start);
-        aGain.gain.exponentialRampToValueAtTime(0.0008, start + 0.11);
-        noise.connect(arcBp);
-        arcBp.connect(aGain);
-        this.routeToMix(aGain, 0.42, pan);
-        noise.start(start, Math.random() * 0.4);
-        noise.stop(start + 0.13);
-      }
+      shock.stop(now + 0.54);
     }
   }
 
   public playLimpetStick(): void {
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || !this.limpetStickBuf) return;
     const { ctx, now } = ready;
 
-    // 1. Heavy Magnetic Hull Clamp Clank (physical impact slice + metallic partials)
-    if (this.explosionBufs.length > 0) {
-      const clamp = ctx.createBufferSource();
-      clamp.buffer = this.explosionBufs[0];
-      clamp.playbackRate.value = 1.45;
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.value = 520;
-      const cGain = ctx.createGain();
-      cGain.gain.setValueAtTime(0.34, now);
-      cGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.09);
-      clamp.connect(lp);
-      lp.connect(cGain);
-      this.routeToMix(cGain, 0.18, 0);
-      clamp.start(now, 0.002);
-      clamp.stop(now + 0.1);
-    }
-
-    const clangFreqs = [740, 1390, 2140];
-    for (let i = 0; i < clangFreqs.length; i++) {
-      const f = clangFreqs[i];
-      const clang = ctx.createOscillator();
-      const cGain = ctx.createGain();
-      clang.type = 'sine';
-      clang.frequency.setValueAtTime(f, now);
-      clang.frequency.exponentialRampToValueAtTime(f * 0.89, now + 0.11);
-      cGain.gain.setValueAtTime(0.14 - i * 0.03, now);
-      cGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.13);
-      clang.connect(cGain);
-      this.routeToMix(cGain, 0.28, (i - 1) * 0.25);
-      clang.start(now);
-      clang.stop(now + 0.14);
-    }
-
-    // 2. Sleek Rising Holographic Arming Countdown Sonar Sequence
-    const beeps: Array<[number, number]> = [
-      [0.105, 1046.5],
-      [0.23, 1396.91],
-      [0.35, 1760.0],
-    ];
-    for (const [offset, freq] of beeps) {
-      const start = now + offset;
-      const beep = ctx.createOscillator();
-      const bGain = ctx.createGain();
-      beep.type = 'sine';
-      beep.frequency.setValueAtTime(freq, start);
-      bGain.gain.setValueAtTime(0.001, start);
-      bGain.gain.linearRampToValueAtTime(0.14, start + 0.004);
-      bGain.gain.exponentialRampToValueAtTime(0.0008, start + 0.085);
-      beep.connect(bGain);
-      this.routeToMix(bGain, 0.28, 0);
-      beep.start(start);
-      beep.stop(start + 0.095);
-    }
+    const src = ctx.createBufferSource();
+    src.buffer = this.limpetStickBuf;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.72, now);
+    src.connect(gain);
+    this.routeToMix(gain, 0.28, 0);
+    src.start(now);
+    src.stop(now + 0.45);
   }
 
   public playLimpetTick(urgency: number): void {
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || !this.limpetTickBuf) return;
     const { ctx, now } = ready;
 
     const u = Math.max(0, Math.min(1, urgency));
-    const freq = 1175 + u * 1240;
-    const osc = ctx.createOscillator();
-    const over = ctx.createOscillator();
-    const overMix = ctx.createGain();
+    const src = ctx.createBufferSource();
+    src.buffer = this.limpetTickBuf;
+    src.playbackRate.setValueAtTime(0.92 + u * 0.48, now);
+
     const gain = ctx.createGain();
-
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(freq, now);
-    over.type = 'sine';
-    over.frequency.setValueAtTime(freq * 2.0, now);
-    overMix.gain.value = 0.22;
-
-    gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.095 + u * 0.06, now + 0.004);
-    gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.068);
-
-    osc.connect(gain);
-    over.connect(overMix);
-    overMix.connect(gain);
-    this.routeToMix(gain, 0.24, 0);
-    osc.start(now);
-    over.start(now);
-    osc.stop(now + 0.075);
-    over.stop(now + 0.075);
+    gain.gain.setValueAtTime(0.38 + u * 0.22, now);
+    src.connect(gain);
+    this.routeToMix(gain, 0.20, 0);
+    src.start(now);
+    src.stop(now + 0.10);
   }
 
   public playThreatWarning(): void {
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || !this.threatWarningBuf) return;
     const { ctx, now } = ready;
 
     if (now - this.lastThreatWarningAt < 0.95) return;
     this.lastThreatWarningAt = now;
 
-    // Sleek High-Contrast Glass-Cockpit Incoming Threat Double-Chime
-    for (let i = 0; i < 2; i++) {
-      const start = now + i * 0.092;
-      const osc = ctx.createOscillator();
-      const over = ctx.createOscillator();
-      const overMix = ctx.createGain();
-      const gain = ctx.createGain();
-
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(1396.91, start);
-      osc.frequency.exponentialRampToValueAtTime(1864.66, start + 0.052);
-
-      over.type = 'triangle';
-      over.frequency.setValueAtTime(2093.0, start);
-      over.frequency.exponentialRampToValueAtTime(2793.83, start + 0.052);
-      overMix.gain.value = 0.26;
-
-      gain.gain.setValueAtTime(0.001, start);
-      gain.gain.linearRampToValueAtTime(0.13, start + 0.004);
-      gain.gain.exponentialRampToValueAtTime(0.0008, start + 0.078);
-
-      osc.connect(gain);
-      over.connect(overMix);
-      overMix.connect(gain);
-      this.routeToMix(gain, 0.26, 0);
-      osc.start(start);
-      over.start(start);
-      osc.stop(start + 0.088);
-      over.stop(start + 0.088);
-    }
+    const src = ctx.createBufferSource();
+    src.buffer = this.threatWarningBuf;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.58, now);
+    src.connect(gain);
+    this.routeToMix(gain, 0.22, 0);
+    src.start(now);
+    src.stop(now + 0.34);
   }
 
   public playDriftWhoosh(): void {
@@ -2273,311 +1770,92 @@ export class SoundEngine {
    */
   public playParryCue(): void {
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || !this.parryCueBuf) return;
     const { ctx, now } = ready;
 
     if (now - this.lastParryCueAt < 0.09) return;
     this.lastParryCueAt = now;
 
-    // Subtle engine dip so the crystalline SHING sparkles unmistakably
-    this.duckEngine(0.42, 0.045, 0.16);
+    this.duckEngine(0.55, 0.03, 0.14);
 
-    // 1. 12ms Silver Metallic Blade Glint Transient
-    if (this.whiteNoiseBuffer) {
-      const glintNoise = ctx.createBufferSource();
-      glintNoise.buffer = this.whiteNoiseBuffer;
-      const hp = ctx.createBiquadFilter();
-      hp.type = 'highpass';
-      hp.frequency.setValueAtTime(6200, now);
-      const gGain = ctx.createGain();
-      gGain.gain.setValueAtTime(0.001, now);
-      gGain.gain.linearRampToValueAtTime(0.24, now + 0.002);
-      gGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.036);
-      glintNoise.connect(hp);
-      hp.connect(gGain);
-      this.routeToMix(gGain, 0.46, 0);
-      glintNoise.start(now, Math.random() * 0.3);
-      glintNoise.stop(now + 0.045);
-    }
+    const src = ctx.createBufferSource();
+    src.buffer = this.parryCueBuf;
+    src.playbackRate.setValueAtTime(0.98 + Math.random() * 0.04, now);
 
-    // 2. Angelic Crystalline Bell Triad: D6 + A6 + D7 + F#7 with crisp metallic FM attack
-    const partials: Array<[number, number, number, number]> = [
-      [1174.66, 0.19, 0.42, -0.35], // D6
-      [1760.0, 0.17, 0.39, 0.35], // A6
-      [2349.32, 0.145, 0.36, -0.18], // D7
-      [2959.96, 0.105, 0.32, 0.18], // F#7
-    ];
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.62, now);
 
-    for (const [freq, peak, dur, pan] of partials) {
-      const car = ctx.createOscillator();
-      const mod = ctx.createOscillator();
-      const modG = ctx.createGain();
-      const g = ctx.createGain();
-
-      car.type = 'sine';
-      car.frequency.setValueAtTime(freq * 1.018, now);
-      car.frequency.exponentialRampToValueAtTime(freq, now + 0.018);
-
-      mod.type = 'sine';
-      mod.frequency.value = freq * 2.756; // classic crystalline bell/blade inharmonic shimmer ratio
-      modG.gain.setValueAtTime(freq * 0.42, now);
-      modG.gain.exponentialRampToValueAtTime(1.0, now + 0.048);
-
-      g.gain.setValueAtTime(0.001, now);
-      g.gain.linearRampToValueAtTime(peak, now + 0.003);
-      g.gain.exponentialRampToValueAtTime(0.0008, now + dur);
-
-      mod.connect(modG);
-      modG.connect(car.frequency);
-      car.connect(g);
-      this.routeToMix(g, 0.52, pan);
-
-      car.start(now);
-      mod.start(now);
-      car.stop(now + dur + 0.03);
-      mod.stop(now + dur + 0.03);
-    }
+    src.connect(gain);
+    this.routeToMix(gain, 0.34, 0);
+    src.start(now);
+    src.stop(now + 0.28);
   }
 
   /**
-   * PURE DOPAMINE Expedition 33 Perfect Parry:
-   * 34ms vacuum-duck breath -> Blinding Metallic-Crystalline Blade Clang + Physical Explosion Shockwave Punch
-   * -> Ascending Blazing Hyper-Plasma Overcharge Surge!
+   * Visceral Perfect Dodge / Power Surge (Pre-baked 48kHz PCM):
+   * Brief engine breath -> kinetic shock-deflect punch + resonant titanium ring + warm overcharge swell.
    */
   public playPerfectParry(): void {
     const ready = this.ensureReady();
     if (!ready) return;
     const { ctx, now } = ready;
 
-    // Step 0 (0ms -> 34ms): Dramatic vacuum bass-duck breath into the parry clang!
-    this.duckEngine(0.1, 0.075, 0.42);
-    const hitAt = now + 0.034;
+    this.duckEngine(0.14, 0.055, 0.36);
 
-    if (this.whiteNoiseBuffer) {
-      const breath = ctx.createBufferSource();
-      breath.buffer = this.whiteNoiseBuffer;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(1100, now);
-      bp.frequency.exponentialRampToValueAtTime(5200, hitAt);
-      bp.Q.value = 1.9;
-      const bGain = ctx.createGain();
-      bGain.gain.setValueAtTime(0.001, now);
-      bGain.gain.linearRampToValueAtTime(0.22, hitAt - 0.002);
-      bGain.gain.exponentialRampToValueAtTime(0.0008, hitAt + 0.008);
-      breath.connect(bp);
-      bp.connect(bGain);
-      this.routeToMix(bGain, 0.35, 0);
-      breath.start(now, Math.random() * 0.3);
-      breath.stop(hitAt + 0.015);
+    if (this.perfectParryBuf) {
+      const src = ctx.createBufferSource();
+      src.buffer = this.perfectParryBuf;
+      src.playbackRate.setValueAtTime(0.99 + Math.random() * 0.03, now);
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.84, now);
+
+      src.connect(gain);
+      this.routeToMix(gain, 0.42, 0);
+      src.start(now);
+      src.stop(now + 0.72);
     }
 
-    // Step 1 (hitAt): HUGE Metallic-Crystalline Expedition 33 Parry Chord (D5 + A5 + D6 + F#6 + A6 + D7)
-    const chord: Array<[number, number, number, number]> = [
-      [587.33, 0.24, 0.78, -0.4], // D5
-      [880.0, 0.2, 0.74, 0.4], // A5
-      [1174.66, 0.22, 0.72, -0.25], // D6
-      [1479.98, 0.18, 0.68, 0.25], // F#6
-      [1760.0, 0.16, 0.64, -0.55], // A6
-      [2349.32, 0.14, 0.58, 0.55], // D7
-    ];
-
-    for (const [freq, peak, dur, pan] of chord) {
-      const car = ctx.createOscillator();
-      const mod = ctx.createOscillator();
-      const modG = ctx.createGain();
-      const g = ctx.createGain();
-
-      car.type = 'sine';
-      car.frequency.setValueAtTime(freq * 1.03, hitAt);
-      car.frequency.exponentialRampToValueAtTime(freq, hitAt + 0.025);
-
-      mod.type = 'sine';
-      mod.frequency.value = freq * 2.414;
-      modG.gain.setValueAtTime(Math.min(1800, freq * 0.85), hitAt);
-      modG.gain.exponentialRampToValueAtTime(2.0, hitAt + 0.075);
-
-      g.gain.setValueAtTime(0.001, hitAt);
-      g.gain.linearRampToValueAtTime(peak, hitAt + 0.004);
-      g.gain.exponentialRampToValueAtTime(0.0008, hitAt + dur);
-
-      mod.connect(modG);
-      modG.connect(car.frequency);
-      car.connect(g);
-      this.routeToMix(g, 0.54, pan);
-
-      car.start(hitAt);
-      mod.start(hitAt);
-      car.stop(hitAt + dur + 0.04);
-      mod.stop(hitAt + dur + 0.04);
-    }
-
-    // Step 2 (hitAt): Physical Explosion Shockwave Punch (PCM Warhead + Reactor Slam — massive on iPhone!)
     if (this.explosionBufs.length > 0) {
       const shock = ctx.createBufferSource();
       shock.buffer = this.explosionBufs[0];
-      shock.playbackRate.value = 0.92;
+      shock.playbackRate.value = 0.94;
       const lp = ctx.createBiquadFilter();
       lp.type = 'lowpass';
-      lp.frequency.setValueAtTime(2600, hitAt);
-      lp.frequency.exponentialRampToValueAtTime(260, hitAt + 0.62);
+      lp.frequency.setValueAtTime(1800, now + 0.02);
+      lp.frequency.exponentialRampToValueAtTime(220, now + 0.42);
       const sGain = ctx.createGain();
-      sGain.gain.setValueAtTime(0.68, hitAt);
-      sGain.gain.exponentialRampToValueAtTime(0.0008, hitAt + 0.72);
+      sGain.gain.setValueAtTime(0.46, now + 0.02);
+      sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.46);
       shock.connect(lp);
       lp.connect(sGain);
-      this.routeToMix(sGain, 0.34, 0);
-      shock.start(hitAt);
-      shock.stop(hitAt + 0.76);
+      this.routeToMix(sGain, 0.28, 0);
+      shock.start(now + 0.02);
+      shock.stop(now + 0.48);
     }
-
-    // Blinding Electric Spark Explosion on Parry Impact
-    if (this.whiteNoiseBuffer) {
-      const sparks = ctx.createBufferSource();
-      sparks.buffer = this.whiteNoiseBuffer;
-      const hp = ctx.createBiquadFilter();
-      hp.type = 'highpass';
-      hp.frequency.setValueAtTime(3600, hitAt);
-      const spGain = ctx.createGain();
-      spGain.gain.setValueAtTime(0.36, hitAt);
-      spGain.gain.exponentialRampToValueAtTime(0.0008, hitAt + 0.26);
-      sparks.connect(hp);
-      hp.connect(spGain);
-      this.routeToMix(spGain, 0.48, 0);
-      sparks.start(hitAt, Math.random() * 0.3);
-      sparks.stop(hitAt + 0.3);
-    }
-
-    // Step 3 (hitAt + 0.045s): Ascending Blazing Hyper-Plasma Overcharge Surge
-    const surgeAt = hitAt + 0.045;
-    const surge1 = ctx.createOscillator();
-    const surge2 = ctx.createOscillator();
-    const surgeBp = ctx.createBiquadFilter();
-    const surgeGain = ctx.createGain();
-
-    surge1.type = 'sawtooth';
-    surge1.frequency.setValueAtTime(293.66, surgeAt); // D4 -> D6
-    surge1.frequency.exponentialRampToValueAtTime(1174.66, surgeAt + 0.56);
-
-    surge2.type = 'sine';
-    surge2.frequency.setValueAtTime(440.0, surgeAt); // A4 -> A6
-    surge2.frequency.exponentialRampToValueAtTime(1760.0, surgeAt + 0.56);
-
-    surgeBp.type = 'bandpass';
-    surgeBp.frequency.setValueAtTime(680, surgeAt);
-    surgeBp.frequency.exponentialRampToValueAtTime(4200, surgeAt + 0.56);
-    surgeBp.Q.value = 1.6;
-
-    surgeGain.gain.setValueAtTime(0.001, surgeAt);
-    surgeGain.gain.linearRampToValueAtTime(0.24, surgeAt + 0.14);
-    surgeGain.gain.exponentialRampToValueAtTime(0.0008, surgeAt + 0.68);
-
-    surge1.connect(surgeBp);
-    surge2.connect(surgeBp);
-    surgeBp.connect(surgeGain);
-    this.routeToMix(surgeGain, 0.52, 0);
-
-    surge1.start(surgeAt);
-    surge2.start(surgeAt);
-    surge1.stop(surgeAt + 0.72);
-    surge2.stop(surgeAt + 0.72);
   }
 
   /**
-   * Good Evade: Snappy countermeasure flare pop + screaming supersonic Doppler missile flyby
-   * + bright cyan lock-break confirmation chime (A5 -> E6 -> A6)!
+   * Good Evade: Flare pop + supersonic Doppler missile flyby + warm PCM confirmation pulse.
    */
   public playGoodEvade(): void {
+    this.playFlarePop();
+    this.playMissileFlyby();
     const ready = this.ensureReady();
-    if (!ready) return;
+    if (!ready || !this.parryCueBuf) return;
     const { ctx, now } = ready;
 
-    // 1. Snappy Physical Magnesium Flare Burst
-    if (this.explosionBufs.length > 0) {
-      const snap = ctx.createBufferSource();
-      snap.buffer = this.explosionBufs[0];
-      snap.playbackRate.value = 1.75;
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.value = 620;
-      bp.Q.value = 1.1;
-      const sGain = ctx.createGain();
-      sGain.gain.setValueAtTime(0.32, now);
-      sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.055);
-      snap.connect(bp);
-      bp.connect(sGain);
-      this.routeToMix(sGain, 0.2, 0);
-      snap.start(now, 0.001);
-      snap.stop(now + 0.065);
-    }
+    const src = ctx.createBufferSource();
+    src.buffer = this.parryCueBuf;
+    src.playbackRate.setValueAtTime(1.12, now + 0.04);
 
-    if (this.whiteNoiseBuffer) {
-      const flare = ctx.createBufferSource();
-      flare.buffer = this.whiteNoiseBuffer;
-      const hp = ctx.createBiquadFilter();
-      hp.type = 'highpass';
-      hp.frequency.setValueAtTime(4400, now);
-      const fGain = ctx.createGain();
-      fGain.gain.setValueAtTime(0.22, now);
-      fGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.19);
-      flare.connect(hp);
-      hp.connect(fGain);
-      this.routeToMix(fGain, 0.34, 0);
-      flare.start(now, Math.random() * 0.3);
-      flare.stop(now + 0.22);
-    }
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.42, now + 0.04);
 
-    // 2. Screaming Supersonic Stereo Doppler Missile Flyby (Physical Rocket PCM Swept!)
-    const dir = Math.random() < 0.5 ? -1 : 1;
-    const panner = this.createPanner(ctx);
-    if (panner) {
-      panner.pan.setValueAtTime(dir * 0.78, now + 0.015);
-      panner.pan.linearRampToValueAtTime(-dir * 0.78, now + 0.32);
-      this.routeToMix(panner, 0.34, 0);
-    }
-    const flyTarget: AudioNode = panner ?? this.dryBus ?? ready.dest;
-
-    if (this.missileLaunchBufs.length > 0) {
-      const flyby = ctx.createBufferSource();
-      flyby.buffer = this.missileLaunchBufs[0];
-      flyby.playbackRate.setValueAtTime(1.58, now + 0.015);
-      flyby.playbackRate.exponentialRampToValueAtTime(0.62, now + 0.32);
-      const bp = ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(3600, now + 0.015);
-      bp.frequency.exponentialRampToValueAtTime(460, now + 0.32);
-      bp.Q.value = 1.25;
-      const fbGain = ctx.createGain();
-      fbGain.gain.setValueAtTime(0.001, now + 0.015);
-      fbGain.gain.linearRampToValueAtTime(0.56, now + 0.055);
-      fbGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.34);
-      flyby.connect(bp);
-      bp.connect(fbGain);
-      fbGain.connect(flyTarget);
-      flyby.start(now + 0.015, 0.09);
-      flyby.stop(now + 0.36);
-    }
-
-    // 3. Sleek Bright Cyan Lock-Break Confirmation Chime (A5 -> E6 -> A6)
-    const chimes: Array<[number, number, number, number]> = [
-      [0.03, 880.0, 0.15, -0.25], // A5
-      [0.095, 1318.51, 0.17, 0.25], // E6
-      [0.125, 1760.0, 0.11, 0], // A6 sparkle
-    ];
-    for (const [offset, freq, peak, pan] of chimes) {
-      const start = now + offset;
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, start);
-      g.gain.setValueAtTime(0.001, start);
-      g.gain.linearRampToValueAtTime(peak, start + 0.005);
-      g.gain.exponentialRampToValueAtTime(0.0008, start + 0.26);
-      osc.connect(g);
-      this.routeToMix(g, 0.42, pan);
-      osc.start(start);
-      osc.stop(start + 0.29);
-    }
+    src.connect(gain);
+    this.routeToMix(gain, 0.32, 0);
+    src.start(now + 0.04);
+    src.stop(now + 0.30);
   }
 
   /**
@@ -4220,10 +3498,9 @@ export class SoundEngine {
   }
 
   /**
-   * 48kHz Stereo Physical PCM: Tactical Seeker-Head Tracking Pulse (Approaching Lock).
-   * - 0–14ms: Crisp mechanical cockpit relay/aperture detent (metallic damped modes + 190Hz chassis tap)
-   * - 4–125ms: Authentic Sidewinder IR-seeker warm FM growl (soft-saturated harmonics + 48Hz gyro warble
-   *   + slight upward optical-focus pitch tighten + subtle stereo width)
+   * 48kHz Stereo Physical PCM: Low-Fatigue Modern Stealth-Fighter Optical Detent (Approaching Lock).
+   * Silky, warm, ultra-short camera-shutter / tactile optical focus pulse:
+   * ZERO FM buzz, ZERO 48Hz AM warble, ZERO harsh high-frequency screech!
    */
   private bakeLockApproachBuffer(
     ctx: AudioContext,
@@ -4236,16 +3513,17 @@ export class SoundEngine {
     const invSr = 1 / sr;
     const twoPi = Math.PI * 2;
     const inv2p31 = 4.656612873077393e-10;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.014));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
 
     for (let ch = 0; ch < 2; ch++) {
       const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
       let s = ((seed ^ (ch === 0 ? 0x3b71a4d5 : 0xd5a4713b)) | 0) || 1;
-      const stereoDetune = ch === 0 ? -1.8 : 1.8;
-
-      let carrierPhase = 0;
-      let fifthPhase = 0;
-      let clickLp = 0;
-      let peak = 0;
+      let lpNoise = 0;
+      let thudPhase = ch * 0.2;
+      let prismPhase = ch * 0.45;
 
       for (let i = 0; i < frameCount; i++) {
         const t = i * invSr;
@@ -4253,70 +3531,32 @@ export class SoundEngine {
         s = (s ^ (s >>> 17)) | 0;
         s = (s ^ (s << 5)) | 0;
         const white = s * inv2p31;
+        lpNoise += 0.18 * (white - lpNoise);
 
-        // 1. Crisp mechanical avionics shutter/solenoid tick (0..18ms)
-        let click = 0;
-        if (t < 0.022) {
-          const cEnv = Math.exp(-t / 0.0038) * Math.min(1, t / 0.0005);
-          clickLp += 0.42 * (white - clickLp);
-          const hpNoise = white - clickLp;
-          const metalSnap =
-            fastSin(twoPi * 2680 * t) * 0.55 +
-            fastSin(twoPi * 4420 * t) * 0.45 +
-            hpNoise * 0.65;
-          const bodyTap = fastSin(twoPi * (215 - t * 2400) * t) * Math.exp(-t / 0.009);
-          click = metalSnap * cEnv * 0.52 + bodyTap * 0.34;
-        }
+        // 1) Soft muted tactile wooden/titanium aperture pulse (240Hz -> 148Hz, 12ms decay)
+        const fThud = 148 + 92 * Math.exp(-t / 0.008);
+        thudPhase += twoPi * fThud * invSr;
+        const thudEnv = Math.min(1, t / 0.0018) * Math.exp(-t / 0.014);
+        const thud = (fastSin(thudPhase) * 0.78 + lpNoise * 0.28) * thudEnv;
 
-        // 2. Warm Sidewinder-style IR seeker growl + phase-locked optical focus (2..130ms)
-        const envAtt = Math.min(1, t / 0.0045);
-        const envDec = Math.exp(-Math.max(0, t - 0.012) / 0.036);
-        const env = envAtt * envDec;
+        // 2) Silky low-fatigue glass-prism focus ping (510Hz warm fundamental, zero buzz)
+        prismPhase += twoPi * (510 + stereoSign * 1.4) * invSr;
+        const prismEnv = Math.min(1, t / 0.003) * Math.exp(-t / 0.022);
+        const prism = (fastSin(prismPhase) * 0.68 + fastSin(prismPhase * 1.5) * 0.16) * prismEnv;
 
-        // Gentle upward micro-focus tighten (495Hz -> 535Hz) with 48Hz seeker gyroscopic purr
-        const baseFreq = 495 + 42 * (1 - Math.exp(-t / 0.024)) + stereoDetune;
-        const gyroMod = 1.0 + 0.24 * fastSin(twoPi * 48 * t + ch * 0.45);
-        const fmMod = fastSin(twoPi * baseFreq * 2.0 * t) * (0.48 * Math.exp(-t / 0.042));
-
-        carrierPhase += twoPi * baseFreq * invSr;
-        fifthPhase += twoPi * (baseFreq * 1.4983) * invSr;
-
-        const seekerCore =
-          fastSin(carrierPhase + fmMod) * 0.72 +
-          fastSin(carrierPhase * 2.0) * 0.34 +
-          fastSin(fifthPhase) * 0.28 +
-          fastSin(carrierPhase * 3.0) * 0.14;
-
-        // Soft analog cockpit saturation so it has real military hardware texture, never a flat sine!
-        const seeker = fastTanh(seekerCore * 1.45) * gyroMod * env * 0.58;
-
-        // Subtle warm lower-mid body (247Hz) so ticks read cleanly on iPhone speakers
-        const lowBody = fastSin(carrierPhase * 0.5) * Math.exp(-t / 0.028) * envAtt * 0.22;
-
-        // Smooth end fade
-        const tailFade = i > frameCount - 240 ? (frameCount - i) / 240 : 1;
-        const sample = (click + seeker + lowBody) * tailFade;
-        data[i] = sample;
-        const a = sample < 0 ? -sample : sample;
-        if (a > peak) peak = a;
-      }
-
-      const norm = peak > 1e-4 ? 0.90 / peak : 1;
-      for (let i = 0; i < frameCount; i++) {
-        data[i] *= norm;
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((thud * 0.72 + prism * 0.62) * 1.08) * fadeOut;
       }
     }
 
+    this.finalizeStereoBuffer(buffer, 0.84, false);
     return buffer;
   }
 
   /**
-   * 48kHz Stereo Physical PCM: EPIC TARGET LOCK ACQUIRED ("FOX-2 READY").
-   * - 0–55ms: Heavy pneumatic/magnetic weapons-bay clamp THUNK-CLACK (chest-thump 175->72Hz + 240Hz
-   *   iPhone punch harmonic + dual titanium shutter clicks)
-   * - 24–118ms: Urgent armed prep-lock pulse (warm FM seeker chord)
-   * - 110–620ms: Heroic solid IR seeker lock-on + wide stereo aerospace power-chord (D5/A5/D6/E6)
-   *   anchored by a deep 146.8Hz/220Hz sub-lock confirmation thrum & airy cockpit shimmer!
+   * 48kHz Stereo Physical PCM: Smooth Magnetic Optics Lock Acquired.
+   * Reassuring warm sub-latch thump (130Hz -> 76Hz) + velvety mellow G4 -> D5 glass-cockpit
+   * confirmation interval (ZERO shrill 1760Hz screeches, ZERO harsh gyro buzz — classy & calm!).
    */
   private bakeLockAcquiredBuffer(
     ctx: AudioContext,
@@ -4328,142 +3568,60 @@ export class SoundEngine {
     const buffer = ctx.createBuffer(2, frameCount, sr);
     const invSr = 1 / sr;
     const twoPi = Math.PI * 2;
-    const inv2p31 = 4.656612873077393e-10;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.05));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
 
     for (let ch = 0; ch < 2; ch++) {
       const data = buffer.getChannelData(ch);
-      let s = ((seed ^ (ch === 0 ? 0x6f19c2a7 : 0xa7c2196f)) | 0) || 1;
       const stereoSign = ch === 0 ? -1 : 1;
+      const pOff = ((seed & 0xff) / 255) * 0.25 + ch * 0.4;
 
-      let thumpPhase = 0;
-      let subPhase = 0;
-      let p1Phase = 0;
-      let p2PhaseA = 0;
-      let p2PhaseB = 0;
-      let p2PhaseC = 0;
-      let p2PhaseD = 0;
-      let noiseLp = 0;
-      let peak = 0;
+      let latchPhase = pOff;
+      let pG4 = pOff;
+      let pD5 = pOff;
 
       for (let i = 0; i < frameCount; i++) {
         const t = i * invSr;
-        s = (s ^ (s << 13)) | 0;
-        s = (s ^ (s >>> 17)) | 0;
-        s = (s ^ (s << 5)) | 0;
-        const white = s * inv2p31;
-        noiseLp += 0.36 * (white - noiseLp);
-        const hpNoise = white - noiseLp;
 
-        // 1. Heavy Mechanical Weapons-Clamp THUNK-CLACK (0..85ms)
-        let clamp = 0;
-        if (t < 0.11) {
-          // Deep pneumatic lock thump (175Hz -> 72Hz) + warm 240Hz speaker-punch overtone
-          const thumpFreq = 72 + 108 * Math.exp(-t / 0.016);
-          thumpPhase += twoPi * thumpFreq * invSr;
-          const thumpEnv = Math.min(1, t / 0.0025) * Math.exp(-t / 0.036);
-          const thump =
-            (fastSin(thumpPhase) * 0.78 + fastSin(thumpPhase * 2.0) * 0.42) * thumpEnv;
+        // 1) Tactile soft magnetic optics latch thump (0..55ms)
+        const fLatch = 76 + 56 * Math.exp(-t / 0.015);
+        latchPhase += twoPi * fLatch * invSr;
+        const latch =
+          (fastSin(latchPhase) * 0.74 + fastSin(latchPhase * 2.0) * 0.30) *
+          Math.min(1, t / 0.003) *
+          Math.exp(-t / 0.032) *
+          0.68;
 
-          // Razor-sharp dual titanium caliper click at t=0ms and t=24ms
-          const snap1 = Math.exp(-t / 0.0045) * Math.min(1, t / 0.0004);
-          const t2 = t - 0.024;
-          const snap2 = t2 > 0 ? Math.exp(-t2 / 0.0055) * Math.min(1, t2 / 0.0005) : 0;
-          const metal =
-            (fastSin(twoPi * 3120 * t) * 0.5 +
-              fastSin(twoPi * 5240 * t) * 0.4 +
-              hpNoise * 0.85) *
-            (snap1 * 0.58 + snap2 * 0.46);
+        // 2) Note 1: Velvety warm G4 (392Hz, starts at 0ms)
+        pG4 += twoPi * (392.0 + stereoSign * 1.1) * invSr;
+        const e1 = Math.min(1, t / 0.006) * Math.exp(-t / 0.095);
+        const note1 = (fastSin(pG4) * 0.76 + fastSin(pG4 * 2.0) * 0.14) * e1 * 0.54;
 
-          clamp = fastTanh(thump * 1.65) * 0.68 + metal * 0.48;
+        // 3) Note 2: Smooth open-fifth resolution D5 (587.33Hz, starts at 58ms)
+        let note2 = 0;
+        if (t >= 0.058) {
+          const lt = t - 0.058;
+          pD5 += twoPi * (587.33 - stereoSign * 1.5) * invSr;
+          const e2 = Math.min(1, lt / 0.008) * Math.exp(-lt / 0.135);
+          note2 =
+            (fastSin(pD5) * 0.72 + fastSin(pD5 * 0.5) * 0.24 + fastSin(pD5 * 2.0) * 0.10) *
+            e2 *
+            0.66;
         }
 
-        // 2. Beat 1: Tight Armed Prep-Lock Pulse (18..122ms)
-        let beat1 = 0;
-        if (t >= 0.018 && t < 0.145) {
-          const lt = t - 0.018;
-          const env = Math.min(1, lt / 0.004) * Math.exp(-Math.max(0, lt - 0.016) / 0.036);
-          const f = 587.33 + stereoSign * 1.4; // D5
-          p1Phase += twoPi * f * invSr;
-          const gyro = 1.0 + 0.22 * fastSin(twoPi * 38 * lt);
-          const raw =
-            fastSin(p1Phase + 0.35 * fastSin(p1Phase * 2.0)) * 0.65 +
-            fastSin(p1Phase * 1.4983) * 0.45 +
-            fastSin(p1Phase * 2.0) * 0.26;
-          beat1 = fastTanh(raw * 1.35) * gyro * env * 0.46;
-        }
-
-        // 3. Beat 2: HEROIC SOLID LOCK-ON + Deep Tactical Sub-Thrum + Wide Stereo Harmonic Bloom (102..660ms)
-        let beat2 = 0;
-        if (t >= 0.102) {
-          const lt = t - 0.102;
-          const att = Math.min(1, lt / 0.006);
-          // Second crisp lock-in transient right as the solid tone catches!
-          const catchSnap =
-            lt < 0.022
-              ? (fastSin(twoPi * 3860 * lt) * 0.5 + hpNoise * 0.7) *
-                Math.exp(-lt / 0.0045) *
-                0.38
-              : 0;
-
-          // Deep authority sub-thrum (D3 = 146.83Hz + A3 = 220Hz) so it feels MASSIVE!
-          const subEnv = att * Math.exp(-Math.max(0, lt - 0.025) / 0.165);
-          subPhase += twoPi * 146.83 * invSr;
-          const sub =
-            (fastSin(subPhase) * 0.62 +
-              fastSin(subPhase * 1.5) * 0.52 +
-              fastSin(subPhase * 2.0) * 0.36) *
-            subEnv *
-            0.52;
-
-          // Solid Sidewinder IR Seeker + Heroic Aerospace Chord (D5, A5, D6, E6)
-          // Slight upward snap into pitch-lock over first 18ms -> rock-solid resonant sustain!
-          const lockGlide = 1.0 - 0.022 * Math.exp(-lt / 0.009);
-          const gyroSolid = 1.0 + 0.15 * fastSin(twoPi * 32 * lt + ch * 0.6);
-
-          p2PhaseA += twoPi * (587.33 * lockGlide + stereoSign * 1.6) * invSr; // D5
-          p2PhaseB += twoPi * (880.0 * lockGlide - stereoSign * 2.1) * invSr; // A5
-          p2PhaseC += twoPi * (1174.66 * lockGlide + stereoSign * 2.8) * invSr; // D6
-          p2PhaseD += twoPi * (1318.51 * lockGlide - stereoSign * 1.9) * invSr; // E6 radiant 9th
-
-          const coreEnv = att * Math.exp(-Math.max(0, lt - 0.075) / 0.155);
-          const airEnv = Math.min(1, lt / 0.025) * Math.exp(-Math.max(0, lt - 0.06) / 0.22);
-
-          const fmGrowl = 0.34 * Math.exp(-lt / 0.14) * fastSin(p2PhaseB);
-          const seekerChord =
-            fastSin(p2PhaseA + fmGrowl) * 0.52 +
-            fastSin(p2PhaseB) * 0.56 +
-            fastSin(p2PhaseC) * 0.44 +
-            fastSin(p2PhaseD) * 0.24;
-
-          const shimmerAir =
-            (fastSin(p2PhaseC * 2.0) * 0.22 + fastSin(p2PhaseB * 3.0) * 0.14) * airEnv;
-
-          beat2 =
-            catchSnap +
-            sub +
-            fastTanh(seekerChord * 1.38) * gyroSolid * coreEnv * 0.62 +
-            shimmerAir * 0.34;
-        }
-
-        const tailFade = i > frameCount - 720 ? (frameCount - i) / 720 : 1;
-        const sample = fastTanh((clamp + beat1 + beat2) * 1.15) * tailFade;
-        data[i] = sample;
-        const a = sample < 0 ? -sample : sample;
-        if (a > peak) peak = a;
-      }
-
-      const norm = peak > 1e-4 ? 0.94 / peak : 1;
-      for (let i = 0; i < frameCount; i++) {
-        data[i] *= norm;
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((latch + note1 + note2) * 1.12) * fadeOut;
       }
     }
 
+    this.finalizeStereoBuffer(buffer, 0.88, false);
     return buffer;
   }
 
   /**
-   * 48kHz Stereo Physical PCM: Hold-MSL Multi-Lock Paint Clamp (Armored Core x Macross).
-   * Tactile titanium caliper snap + punchy 180Hz micro-thump + warm FM seeker chime.
+   * 48kHz Stereo Physical PCM: Hold-MSL Multi-Lock Paint Optical Latch.
+   * Matches the warm, low-fatigue stealth-optics lock style (no harsh FM screech).
    */
   private bakePaintLockBuffer(
     ctx: AudioContext,
@@ -4475,83 +3633,39 @@ export class SoundEngine {
     const buffer = ctx.createBuffer(2, frameCount, sr);
     const invSr = 1 / sr;
     const twoPi = Math.PI * 2;
-    const inv2p31 = 4.656612873077393e-10;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.025));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
 
     for (let ch = 0; ch < 2; ch++) {
       const data = buffer.getChannelData(ch);
-      let s = ((seed ^ (ch === 0 ? 0x24e79c11 : 0x119ce724)) | 0) || 1;
-      const stereoDetune = ch === 0 ? -2.0 : 2.0;
-
-      let thumpPhase = 0;
-      let tonePhase = 0;
-      let fifthPhase = 0;
-      let noiseLp = 0;
-      let peak = 0;
+      const stereoSign = ch === 0 ? -1 : 1;
+      const pOff = ((seed & 0xff) / 255) * 0.2 + ch * 0.35;
+      let thumpPhase = pOff;
+      let tonePhase = pOff;
 
       for (let i = 0; i < frameCount; i++) {
         const t = i * invSr;
-        s = (s ^ (s << 13)) | 0;
-        s = (s ^ (s >>> 17)) | 0;
-        s = (s ^ (s << 5)) | 0;
-        const white = s * inv2p31;
-        noiseLp += 0.38 * (white - noiseLp);
-        const hpNoise = white - noiseLp;
+        thumpPhase += twoPi * (92 + 78 * Math.exp(-t / 0.011)) * invSr;
+        const thump =
+          fastSin(thumpPhase) * Math.min(1, t / 0.002) * Math.exp(-t / 0.020) * 0.52;
 
-        // 1. Crisp metallic targeting caliper SNAP + punchy 185Hz lock thump
-        let snap = 0;
-        if (t < 0.045) {
-          const clickEnv = Math.min(1, t / 0.0004) * Math.exp(-t / 0.0042);
-          const thumpFreq = 98 + 95 * Math.exp(-t / 0.010);
-          thumpPhase += twoPi * thumpFreq * invSr;
-          const thumpEnv = Math.min(1, t / 0.002) * Math.exp(-t / 0.018);
-          snap =
-            (fastSin(twoPi * 2950 * t) * 0.5 + fastSin(twoPi * 4850 * t) * 0.4 + hpNoise * 0.8) *
-              clickEnv *
-              0.48 +
-            (fastSin(thumpPhase) * 0.72 + fastSin(thumpPhase * 2.0) * 0.42) * thumpEnv * 0.50;
-        }
-
-        // 2. Warm FM Seeker Lock Chime (659.25Hz E5 base, pitched across ascending heroic ladder!)
-        const att = Math.min(1, t / 0.004);
-        const dec = Math.exp(-Math.max(0, t - 0.018) / 0.068);
-        const glide = 1.0 - 0.03 * Math.exp(-t / 0.008);
-        const f = 659.25 * glide + stereoDetune;
-        tonePhase += twoPi * f * invSr;
-        fifthPhase += twoPi * (f * 1.4983) * invSr;
-
-        const fm = 0.36 * Math.exp(-t / 0.05) * fastSin(tonePhase * 2.0);
-        const gyro = 1.0 + 0.14 * fastSin(twoPi * 42 * t);
+        tonePhase += twoPi * (493.88 + stereoSign * 1.2) * invSr; // B4 warm mid-register
+        const env = Math.min(1, t / 0.004) * Math.exp(-t / 0.052);
         const chime =
-          fastTanh(
-            (fastSin(tonePhase + fm) * 0.68 +
-              fastSin(fifthPhase) * 0.44 +
-              fastSin(tonePhase * 2.0) * 0.25) *
-              1.32,
-          ) *
-          gyro *
-          att *
-          dec *
-          0.62;
+          (fastSin(tonePhase) * 0.72 + fastSin(tonePhase * 1.498) * 0.24) * env * 0.66;
 
-        const tailFade = i > frameCount - 360 ? (frameCount - i) / 360 : 1;
-        const sample = (snap + chime) * tailFade;
-        data[i] = sample;
-        const a = sample < 0 ? -sample : sample;
-        if (a > peak) peak = a;
-      }
-
-      const norm = peak > 1e-4 ? 0.92 / peak : 1;
-      for (let i = 0; i < frameCount; i++) {
-        data[i] *= norm;
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((thump + chime) * 1.12) * fadeOut;
       }
     }
 
+    this.finalizeStereoBuffer(buffer, 0.86, false);
     return buffer;
   }
 
   /**
-   * 48kHz Stereo Physical PCM: Squad-Lock / Full-Salvo Weapons-Hot Harmonic Bloom.
-   * Layered when painting 4+ bandits so releasing a Macross swarm feels electric!
+   * 48kHz Stereo Physical PCM: Warm Multi-Lock Full-Salvo Harmonic Swell.
    */
   private bakePaintFullChordBuffer(
     ctx: AudioContext,
@@ -4563,55 +3677,37 @@ export class SoundEngine {
     const buffer = ctx.createBuffer(2, frameCount, sr);
     const invSr = 1 / sr;
     const twoPi = Math.PI * 2;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.05));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
 
     for (let ch = 0; ch < 2; ch++) {
       const data = buffer.getChannelData(ch);
       const stereoSign = ch === 0 ? -1 : 1;
-      // Use seed slightly to decorrelate stereo phase start
-      const phaseOffset = ((seed & 0xff) / 255) * 0.4 + ch * 0.85;
-
-      let pSub = phaseOffset;
-      let pA = phaseOffset;
-      let pB = phaseOffset;
-      let pC = phaseOffset;
-      let peak = 0;
+      const pOff = ((seed & 0xff) / 255) * 0.3 + ch * 0.55;
+      let pSub = pOff;
+      let pA = pOff;
+      let pB = pOff;
 
       for (let i = 0; i < frameCount; i++) {
         const t = i * invSr;
-        const att = Math.min(1, t / 0.018);
-        const dec = Math.exp(-Math.max(0, t - 0.045) / 0.19);
-        const subDec = Math.exp(-Math.max(0, t - 0.02) / 0.14);
+        const att = Math.min(1, t / 0.016);
+        const dec = Math.exp(-Math.max(0, t - 0.035) / 0.145);
 
-        pSub += twoPi * 146.83 * invSr; // D3 authority thrum
-        pA += twoPi * (880.0 + stereoSign * 2.4) * invSr; // A5
-        pB += twoPi * (1174.66 - stereoSign * 3.1) * invSr; // D6
-        pC += twoPi * (1479.98 + stereoSign * 2.7) * invSr; // F#6
+        pSub += twoPi * 196.0 * invSr; // G3
+        pA += twoPi * (392.0 + stereoSign * 1.5) * invSr; // G4
+        pB += twoPi * (587.33 - stereoSign * 1.8) * invSr; // D5
 
-        const shimmer = 1.0 + 0.16 * fastSin(twoPi * 26 * t + ch * 0.7);
-        const sub = (fastSin(pSub) * 0.6 + fastSin(pSub * 2.0) * 0.4) * att * subDec * 0.46;
+        const sub = fastSin(pSub) * att * Math.exp(-t / 0.12) * 0.42;
         const chord =
-          fastTanh(
-            (fastSin(pA) * 0.52 + fastSin(pB) * 0.56 + fastSin(pC) * 0.44 + fastSin(pB * 2.0) * 0.20) *
-              1.3,
-          ) *
-          shimmer *
-          att *
-          dec *
-          0.62;
+          (fastSin(pA) * 0.56 + fastSin(pB) * 0.54 + fastSin(pB * 1.5) * 0.18) * att * dec * 0.62;
 
-        const tailFade = i > frameCount - 720 ? (frameCount - i) / 720 : 1;
-        const sample = (sub + chord) * tailFade;
-        data[i] = sample;
-        const a = sample < 0 ? -sample : sample;
-        if (a > peak) peak = a;
-      }
-
-      const norm = peak > 1e-4 ? 0.90 / peak : 1;
-      for (let i = 0; i < frameCount; i++) {
-        data[i] *= norm;
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((sub + chord) * 1.12) * fadeOut;
       }
     }
 
+    this.finalizeStereoBuffer(buffer, 0.86, false);
     return buffer;
   }
 
@@ -5095,6 +4191,1155 @@ export class SoundEngine {
     }
 
     this.finalizeStereoBuffer(buffer, 0.96, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Enemy Energy-Shield Impact (when YOUR lasers hit an enemy shield).
+   * Crisp plasma-barrier crack + tight glassy dielectric slap + electric deflection sizzle
+   * (pitched up dynamically as enemy shield approaches shatter — unmistakable vs bare hull hits!).
+   */
+  private bakeEnemyShieldHitBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+    pitchScale: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 1 / 2147483648;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.025));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    const dCrack = Math.exp(-invSr / 0.008);
+    const dSizzle = Math.exp(-invSr / 0.036);
+    const dBody = Math.exp(-invSr / 0.022);
+
+    const modes: ReadonlyArray<[number, number, number]> = [
+      [1180, 0.044, 0.62],
+      [1768, 0.036, 0.48],
+      [2840, 0.024, 0.36],
+      [4320, 0.015, 0.24],
+    ];
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
+      let s = ((seed ^ (ch === 0 ? 0x13579bdf : 0x2468ace0)) >>> 0) || 1;
+
+      const mC = new Float64Array(4);
+      const mS = new Float64Array(4);
+      const mDec = new Float64Array(4);
+      const mR = new Float64Array(4);
+      const mI = new Float64Array(4);
+      for (let k = 0; k < 4; k++) {
+        const [fBase, tau, amp] = modes[k];
+        const w = twoPi * fBase * pitchScale * (1 + stereoSign * (0.011 + k * 0.004)) * invSr;
+        mC[k] = Math.cos(w);
+        mS[k] = Math.sin(w);
+        mDec[k] = Math.exp(-invSr / tau);
+        mR[k] = amp;
+        mI[k] = 0;
+      }
+
+      let prevWhite = 0;
+      let hp = 0;
+      let arcState = 0;
+      let arcLp = 0;
+      let bodyPhase = ch * 0.35;
+      let crackEnv = 1;
+      let sizzleEnv = 1;
+      let bodyEnv = 1;
+
+      for (let i = 0; i < frameCount; i++) {
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+        const uRand = (s >>> 0) * (0.5 * inv2p31);
+
+        hp = 0.76 * (hp + white - prevWhite);
+        prevWhite = white;
+
+        // 1) Crisp plasma barrier slap + 290Hz mobile-speaker punch
+        bodyPhase += twoPi * (290 * pitchScale) * invSr;
+        const body = (fastSin(bodyPhase) * 0.65 + fastSin(bodyPhase * 2.0) * 0.35) * bodyEnv * 0.45;
+        const crack = fastTanh(hp * 4.2) * crackEnv * 0.62;
+
+        // 2) 4 damped dielectric crystal lattice modes (reads as energy shield splash, never raw beep!)
+        let ring = 0;
+        for (let k = 0; k < 4; k++) {
+          const nr = (mR[k] * mC[k] - mI[k] * mS[k]) * mDec[k];
+          mI[k] = (mR[k] * mS[k] + mI[k] * mC[k]) * mDec[k];
+          mR[k] = nr;
+          ring += nr;
+        }
+        ring = fastTanh(ring * 1.65) * 0.85;
+
+        // 3) Electrostatic deflection sizzle spikes
+        if (uRand > 1 - 0.014 * sizzleEnv) {
+          arcState += (white > 0 ? 1 : -1) * 0.72;
+        }
+        arcState *= 0.81;
+        arcLp += 0.34 * (arcState - arcLp);
+        const sizzle = ((arcState - arcLp * 0.6) + hp * 0.48) * sizzleEnv * 0.56;
+
+        crackEnv *= dCrack;
+        sizzleEnv *= dSizzle;
+        bodyEnv *= dBody;
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((body + crack + ring + sizzle) * 1.32) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.94, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Warm Triumphant Enemy Shield-Shatter Confirmation Accent.
+   * Layered smoothly over shieldShatterBuf with warm stereo richness (zero harsh raw FM oscillators).
+   */
+  private bakeEnemyShieldBreakFlareBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.06));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
+      const pOff = ((seed & 0xff) / 255) * 0.3 + ch * 0.6;
+      let pA = pOff;
+      let pB = pOff;
+      let pC = pOff;
+      let pSub = pOff;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        const att = Math.min(1, t / 0.008);
+        const dec = Math.exp(-Math.max(0, t - 0.025) / 0.145);
+        const glide = 1 + 0.012 * Math.exp(-t / 0.014);
+
+        pSub += twoPi * 164.81 * invSr; // E3
+        pA += twoPi * (493.88 * glide + stereoSign * 1.8) * invSr; // B4
+        pB += twoPi * (659.25 * glide - stereoSign * 2.2) * invSr; // E5
+        pC += twoPi * (987.77 * glide + stereoSign * 2.5) * invSr; // B5
+
+        const sub = (fastSin(pSub) * 0.65 + fastSin(pSub * 2.0) * 0.35) * att * Math.exp(-t / 0.11) * 0.48;
+        const chord =
+          fastTanh((fastSin(pA) * 0.56 + fastSin(pB) * 0.62 + fastSin(pC) * 0.42) * 1.25) *
+          att *
+          dec *
+          0.66;
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((sub + chord) * 1.18) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.90, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Tactical Armor-Crunch Hit Marker (Bare Hull Hit!).
+   * Super-addictive CoD / Halo / Apex-style tactile THWACK-TICK:
+   * - 0–16ms: Dry ballistic kevlar/titanium snap + punchy 265Hz chest thud
+   * - 2–75ms: Crisp damped metallic shear click so EVERY single laser hit on bare armor feels meaty!
+   */
+  private bakeHitConfirmHullBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+    pitchScale: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 1 / 2147483648;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.016));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    const dSnap = Math.exp(-invSr / 0.0045);
+    const dThumpF = Math.exp(-invSr / 0.0085);
+    const dThump = Math.exp(-invSr / 0.018);
+
+    const modes: ReadonlyArray<[number, number, number]> = [
+      [1540, 0.016, 0.64],
+      [2680, 0.011, 0.52],
+      [4180, 0.007, 0.34],
+    ];
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
+      let s = ((seed ^ (ch === 0 ? 0x5f3759df : 0x9e3779b9)) >>> 0) || 1;
+
+      const mC = new Float64Array(3);
+      const mS = new Float64Array(3);
+      const mDec = new Float64Array(3);
+      const mR = new Float64Array(3);
+      const mI = new Float64Array(3);
+      for (let k = 0; k < 3; k++) {
+        const [fBase, tau, amp] = modes[k];
+        const w = twoPi * fBase * pitchScale * (1 + stereoSign * 0.012) * invSr;
+        mC[k] = Math.cos(w);
+        mS[k] = Math.sin(w);
+        mDec[k] = Math.exp(-invSr / tau);
+        mR[k] = amp;
+        mI[k] = 0;
+      }
+
+      let prevWhite = 0;
+      let hp = 0;
+      let snapEnv = 1;
+      let thumpFExp = 1;
+      let thumpEnv = 1;
+      let thumpPhase = ch * 0.15;
+
+      for (let i = 0; i < frameCount; i++) {
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+        hp = 0.72 * (hp + white - prevWhite);
+        prevWhite = white;
+
+        const att = i < 16 ? i / 16 : 1;
+        // 1) Punchy dry armor-thud (330Hz -> 125Hz)
+        const fThump = (125 + 205 * thumpFExp) * pitchScale;
+        thumpPhase += twoPi * fThump * invSr;
+        const thud =
+          fastTanh((fastSin(thumpPhase) * 0.75 + fastSin(thumpPhase * 2.0) * 0.45) * 2.2) *
+          thumpEnv *
+          att;
+
+        // 2) Crisp dry metallic-kevlar hitmarker snap
+        const drySnap = fastTanh((hp * 1.4 + white * 0.6) * 4.5) * snapEnv;
+
+        // 3) Tight damped titanium bite modes
+        let bite = 0;
+        for (let k = 0; k < 3; k++) {
+          const nr = (mR[k] * mC[k] - mI[k] * mS[k]) * mDec[k];
+          mI[k] = (mR[k] * mS[k] + mI[k] * mC[k]) * mDec[k];
+          mR[k] = nr;
+          bite += nr;
+        }
+        bite = fastTanh(bite * 1.8);
+
+        snapEnv *= dSnap;
+        thumpFExp *= dThumpF;
+        thumpEnv *= dThump;
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((thud * 0.96 + drySnap * 0.88 + bite * 0.74) * 1.28) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.96, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Rewarding Tactical Kill Confirmation.
+   * Deep heavy lock-punch + dual titanium bolt-snap + warm stereo victory fifth (D5 -> A5).
+   */
+  private bakeHitConfirmKillBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 1 / 2147483648;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.045));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
+      let s = ((seed ^ (ch === 0 ? 0x3c6ef372 : 0xa54ff53a)) >>> 0) || 1;
+      let prevWhite = 0;
+      let hp = 0;
+      let subPhase = ch * 0.2;
+      let p1 = ch * 0.4;
+      let p2 = ch * 0.7;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+        hp = 0.78 * (hp + white - prevWhite);
+        prevWhite = white;
+
+        // Heavy double-punch tactile kill snap (0ms & 55ms)
+        const fSub = 78 + 130 * Math.exp(-t / 0.018);
+        subPhase += twoPi * fSub * invSr;
+        const sub =
+          fastTanh((fastSin(subPhase) * 0.75 + fastSin(subPhase * 2.0) * 0.42) * 2.1) *
+          Math.min(1, t / 0.002) *
+          Math.exp(-t / 0.055);
+        const snap1 = fastTanh(hp * 4.0) * Math.exp(-t / 0.0055) * 0.65;
+
+        // Warm velvet two-beat victory interval: D5 (0ms) -> A5 (55ms)
+        p1 += twoPi * (587.33 + stereoSign * 1.4) * invSr;
+        const e1 = Math.min(1, t / 0.004) * Math.exp(-t / 0.085);
+        const note1 = (fastSin(p1) * 0.72 + fastSin(p1 * 2.0) * 0.22) * e1 * 0.52;
+
+        let note2 = 0;
+        if (t >= 0.055) {
+          const lt = t - 0.055;
+          p2 += twoPi * (880.0 - stereoSign * 1.8) * invSr;
+          const e2 = Math.min(1, lt / 0.005) * Math.exp(-lt / 0.145);
+          const snap2 = fastTanh(hp * 3.2) * Math.exp(-lt / 0.005) * 0.42;
+          note2 =
+            snap2 +
+            fastTanh((fastSin(p2) * 0.68 + fastSin(p2 * 0.5) * 0.32 + fastSin(p2 * 1.5) * 0.18) * 1.25) *
+              e2 *
+              0.68;
+        }
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((sub * 0.85 + snap1 + note1 + note2) * 1.2) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.94, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Halo-Style Deflector Shield Capacitor Recharge Swell.
+   * Warm magnetic coil charge climbing smoothly (180Hz -> 440Hz) + silky ionized airflow shimmer.
+   */
+  private bakeShieldRechargeBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 1 / 2147483648;
+    const maxSvfFc = sr * 0.22;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
+      let s = ((seed ^ (ch === 0 ? 0x1a2b3c4d : 0x4d3c2b1a)) >>> 0) || 1;
+      let pA = ch * 0.4;
+      let pB = ch * 0.8;
+      let pC = ch * 1.2;
+      let svfLow = 0;
+      let svfBand = 0;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        const u = t / durationSec;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+
+        // Smooth S-curve magnetic coil pitch climb (196Hz G3 -> 392Hz G4 + fifth & octave warmth)
+        const curve = u * u * (3 - 2 * u);
+        const fBase = (196 + 196 * curve) * (1 + stereoSign * 0.006);
+        pA += twoPi * fBase * invSr;
+        pB += twoPi * (fBase * 1.4983) * invSr;
+        pC += twoPi * (fBase * 2.0) * invSr;
+
+        const env = Math.sin(Math.PI * Math.min(1, u)) * (0.35 + 0.65 * Math.min(1, t / 0.14));
+        const hum =
+          fastTanh(
+            (fastSin(pA) * 0.58 + fastSin(pB) * 0.36 + fastSin(pC) * 0.24) * 1.28,
+          ) * env;
+
+        // Velvety rising ionized air shimmer
+        const fc = Math.min(maxSvfFc, 900 + 2600 * curve);
+        const f = 2 * Math.sin(Math.PI * fc * invSr);
+        const svfH = white - svfLow - 0.55 * svfBand;
+        svfBand += f * svfH;
+        svfLow += f * svfBand;
+        const air = svfBand * env * 0.42;
+
+        data[i] = fastTanh((hum * 0.86 + air) * 1.18);
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.88, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Vector-Thruster RCS Burst & Supersonic Airframe Whoosh.
+   * Used for DODGE rolls (`isLoop = false`) and ↻ 180° Immelmann reversals (`isLoop = true`).
+   */
+  private bakeManeuverWhooshBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    isLoop: boolean,
+    seed: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 1 / 2147483648;
+    const maxSvfFc = sr * 0.22;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
+      let s = ((seed ^ (ch === 0 ? 0x61c88647 : 0x2b992dd5)) >>> 0) || 1;
+      let brown = 0;
+      let svfLow = 0;
+      let svfBand = 0;
+      let jetLow = 0;
+      let jetBand = 0;
+      let turbPhase = ch * 0.5;
+      let rcsPhase = ch * 0.2;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        const u = t / durationSec;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+        brown = 0.985 * brown + white * 0.145;
+
+        // Asymmetric aerodynamic bell peaking around 36% of maneuver duration
+        const peakPos = isLoop ? 0.42 : 0.34;
+        const shape =
+          u < peakPos
+            ? Math.sin((u / peakPos) * (Math.PI * 0.5))
+            : Math.cos(((u - peakPos) / (1 - peakPos)) * (Math.PI * 0.5));
+        const env = shape * shape;
+
+        // Initial RCS directional thruster pop (0..45ms)
+        rcsPhase += twoPi * (90 + 115 * Math.exp(-t / 0.018)) * invSr;
+        const rcsPop =
+          t < 0.09
+            ? fastTanh((fastSin(rcsPhase) * 0.65 + brown * 3.0) * 2.1) *
+              Math.min(1, t / 0.004) *
+              Math.exp(-t / 0.028) *
+              0.72
+            : 0;
+
+        // Sweeping stereo vector-jet wash (pan subtly L->R during roll)
+        const stereoSweep = isLoop ? 1.0 : 0.78 + 0.22 * stereoSign * Math.cos(Math.PI * u);
+        const fcAir = Math.min(maxSvfFc, (isLoop ? 320 : 420) + (isLoop ? 2100 : 2500) * env);
+        const fAir = 2 * Math.sin(Math.PI * fcAir * invSr);
+        const airH = white * 0.85 + brown * 1.2 - svfLow - 0.58 * svfBand;
+        svfBand += fAir * airH;
+        svfLow += fAir * svfBand;
+
+        // Deep airframe G-load chest rumble (115Hz..260Hz)
+        const fcJet = Math.min(maxSvfFc, 120 + 165 * env);
+        const fJet = 2 * Math.sin(Math.PI * fcJet * invSr);
+        const jetH = brown * 3.8 - jetLow - 0.65 * jetBand;
+        jetBand += fJet * jetH;
+        jetLow += fJet * jetBand;
+
+        // Warm ion-turbine Doppler harmonic swell
+        const fTurb = (isLoop ? 145 : 185) + (isLoop ? 245 : 295) * env + stereoSign * 3.2;
+        turbPhase += twoPi * fTurb * invSr;
+        const turb =
+          fastTanh((fastSin(turbPhase) * 0.62 + fastSin(turbPhase * 1.5) * 0.34) * 1.4) *
+          env *
+          0.38;
+
+        const sum = rcsPop + (svfBand * 0.82 + jetBand * 0.76 + turb) * stereoSweep;
+        data[i] = fastTanh(sum * 1.28);
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.92, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Modern F-35 / Top Gun Tactical Incoming Missile RWR Warning.
+   * Clean, authoritative two-pulse amber cockpit warning (crisp relay click + warm mid-register
+   * avionics tone — urgent without cheap toy-beeper square/triangle screech).
+   */
+  private bakeThreatWarningBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 1 / 2147483648;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.024));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
+      let s = ((seed ^ (ch === 0 ? 0x29a1c3e5 : 0x5e3c1a92)) >>> 0) || 1;
+      let pA = ch * 0.3;
+      let pB = ch * 0.6;
+      let prevWhite = 0;
+      let hp = 0;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+        hp = 0.78 * (hp + white - prevWhite);
+        prevWhite = white;
+
+        let out = 0;
+        for (let pulse = 0; pulse < 2; pulse++) {
+          const lt = t - pulse * 0.115;
+          if (lt >= 0 && lt < 0.092) {
+            const att = Math.min(1, lt / 0.003);
+            const dec = Math.exp(-Math.max(0, lt - 0.032) / 0.022);
+            const relay = hp * Math.exp(-lt / 0.0035) * 0.35;
+            const f = (pulse === 0 ? 523.25 : 659.25) + stereoSign * 1.2;
+            pA += twoPi * f * invSr;
+            pB += twoPi * (f * 1.498) * invSr;
+            const tone =
+              fastTanh((fastSin(pA) * 0.68 + fastSin(pB) * 0.34 + fastSin(pA * 0.5) * 0.28) * 1.35) *
+              att *
+              dec;
+            out += relay + tone * 0.78;
+          }
+        }
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh(out * 1.15) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.88, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Sleek Low-Fatigue Optical Dodge-Gate Cue.
+   * Clean damped crystal-titanium ping + subtle pressurized air snap (replaces shrill bell triad).
+   */
+  private bakeParryCueBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 1 / 2147483648;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.03));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
+      let s = ((seed ^ (ch === 0 ? 0x4b71a293 : 0x93a2714b)) >>> 0) || 1;
+      let prevWhite = 0;
+      let hp = 0;
+      let pA = ch * 0.35;
+      let pB = ch * 0.7;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+        hp = 0.82 * (hp + white - prevWhite);
+        prevWhite = white;
+
+        const att = Math.min(1, t / 0.0025);
+        const dec = Math.exp(-t / 0.072);
+        const airSnap = hp * Math.exp(-t / 0.008) * 0.36;
+
+        const glide = 1 + 0.015 * Math.exp(-t / 0.012);
+        pA += twoPi * (783.99 * glide + stereoSign * 1.6) * invSr; // G5
+        pB += twoPi * (1174.66 * glide - stereoSign * 2.1) * invSr; // D6
+        const body = (fastSin(pA) * 0.62 + fastSin(pB) * 0.42 + fastSin(pA * 0.5) * 0.25) * att * dec;
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((airSnap + body * 0.85) * 1.18) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.88, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: PERFECT! Dodge Kinetic Deflect & Power Overcharge Surge.
+   * Brief 22ms vacuum intake -> heavy kinetic bass punch + titanium shock-ring + warm power swell.
+   */
+  private bakePerfectParryBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 1 / 2147483648;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.06));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
+      let s = ((seed ^ (ch === 0 ? 0x71d3e5a1 : 0x1ae5d371)) >>> 0) || 1;
+      let prevWhite = 0;
+      let hp = 0;
+      let brown = 0;
+      let subPhase = ch * 0.2;
+      let pA = ch * 0.4;
+      let pB = ch * 0.8;
+      let pC = ch * 1.2;
+      let surgePhase = ch * 0.5;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+        brown = 0.986 * brown + white * 0.14;
+        hp = 0.80 * (hp + white - prevWhite);
+        prevWhite = white;
+
+        if (t < 0.022) {
+          // Vacuum breath inhale before the impact drop
+          const inh = (t / 0.022) * (t / 0.022);
+          data[i] = hp * inh * 0.28;
+          continue;
+        }
+
+        const lt = t - 0.022;
+        const att = Math.min(1, lt / 0.003);
+
+        // 1) Massive kinetic punch (160Hz -> 55Hz + 240Hz speaker punch)
+        const fSub = 55 + 105 * Math.exp(-lt / 0.024);
+        subPhase += twoPi * fSub * invSr;
+        const punch =
+          fastTanh((fastSin(subPhase) * 0.74 + fastSin(subPhase * 2.0) * 0.44 + brown * 2.2) * 2.4) *
+          att *
+          Math.exp(-lt / 0.085);
+
+        // 2) Crisp titanium harmonic ring (D5 + A5 + D6, warm & wide, zero screech)
+        pA += twoPi * (587.33 + stereoSign * 1.8) * invSr;
+        pB += twoPi * (880.0 - stereoSign * 2.4) * invSr;
+        pC += twoPi * (1174.66 + stereoSign * 2.8) * invSr;
+        const ringEnv = att * Math.exp(-lt / 0.21);
+        const ring =
+          fastTanh((fastSin(pA) * 0.56 + fastSin(pB) * 0.52 + fastSin(pC) * 0.36) * 1.32) *
+          ringEnv *
+          0.74;
+
+        // 3) Ascending warm overcharge turbine surge (220Hz -> 587Hz)
+        const su = Math.min(1, lt / 0.46);
+        const fSurge = 220 + 367 * su * su + stereoSign * 2.0;
+        surgePhase += twoPi * fSurge * invSr;
+        const surgeEnv = Math.min(1, lt / 0.06) * Math.exp(-Math.max(0, lt - 0.14) / 0.22);
+        const surge =
+          fastTanh((fastSin(surgePhase) * 0.62 + fastSin(surgePhase * 1.5) * 0.34) * 1.4) *
+          surgeEnv *
+          0.44;
+        const spark = hp * Math.exp(-lt / 0.065) * 0.36;
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((punch * 0.96 + ring + surge + spark) * 1.24) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.95, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Mechanical Breech-Jam / EARLY Dodge Clunk.
+   * Visceral Gears-of-War-style metallic dead-clunk + pressurized thermal stall hiss.
+   */
+  private bakeVentJamBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 1 / 2147483648;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.03));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
+      let s = ((seed ^ (ch === 0 ? 0x31415926 : 0x27182818)) >>> 0) || 1;
+      let brown = 0;
+      let prevWhite = 0;
+      let hp = 0;
+      let pA = ch * 0.2;
+      let pB = ch * 0.5;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+        brown = 0.985 * brown + white * 0.145;
+        hp = 0.78 * (hp + white - prevWhite);
+        prevWhite = white;
+
+        const att = Math.min(1, t / 0.002);
+        // Dull, heavy mechanical lock-jam clunk (160Hz -> 92Hz + detuned 128Hz metallic rattle)
+        const fA = 92 + 68 * Math.exp(-t / 0.018);
+        pA += twoPi * fA * invSr;
+        pB += twoPi * (238 + stereoSign * 11) * invSr;
+        const clunk =
+          fastTanh((fastSin(pA) * 0.72 + fastSin(pB) * 0.42 + brown * 2.4) * 2.2) *
+          att *
+          Math.exp(-t / 0.055);
+        const hiss = (hp * 0.55 + brown * 1.4) * Math.exp(-t / 0.11) * 0.42;
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((clunk * 0.92 + hiss) * 1.25) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.92, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Cryo-Valve Snap + Nitrogen Vent + Overcharge Surge.
+   */
+  private bakeVentSuccessBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    seed: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 1 / 2147483648;
+    const maxSvfFc = sr * 0.22;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.04));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
+      let s = ((seed ^ (ch === 0 ? 0x65432198 : 0x89123456)) >>> 0) || 1;
+      let svfLow = 0;
+      let svfBand = 0;
+      let pLatch = ch * 0.2;
+      let pSurge = ch * 0.5;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+
+        // 1) Crisp mechanical valve snap (0..40ms)
+        pLatch += twoPi * (145 + 140 * Math.exp(-t / 0.01)) * invSr;
+        const latch =
+          t < 0.06
+            ? fastTanh((fastSin(pLatch) * 0.72 + white * 0.65) * 2.2) *
+              Math.min(1, t / 0.0015) *
+              Math.exp(-t / 0.016) *
+              0.85
+            : 0;
+
+        // 2) High-pressure nitrogen cryo hiss (1800Hz -> 5600Hz)
+        const fc = Math.min(maxSvfFc, 1800 + 3600 * Math.min(1, t / 0.14));
+        const f = 2 * Math.sin(Math.PI * fc * invSr);
+        const svfH = white - svfLow - 0.52 * svfBand;
+        svfBand += f * svfH;
+        svfLow += f * svfBand;
+        const hiss = svfBand * Math.exp(-t / 0.095) * 0.62;
+
+        // 3) Warm rising capacitor surge (293Hz -> 880Hz)
+        const su = Math.min(1, Math.max(0, t - 0.03) / 0.28);
+        pSurge += twoPi * (293.66 + 586.34 * su * su + stereoSign * 2.0) * invSr;
+        const surgeEnv =
+          t > 0.03 ? Math.min(1, (t - 0.03) / 0.04) * Math.exp(-Math.max(0, t - 0.12) / 0.15) : 0;
+        const surge =
+          fastTanh((fastSin(pSurge) * 0.65 + fastSin(pSurge * 1.5) * 0.35) * 1.3) * surgeEnv * 0.65;
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((latch + hiss + surge) * 1.2) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.92, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Warm Nanite Repair / Pickup Confirmation.
+   */
+  private bakePickupBuffer(ctx: AudioContext, durationSec: number, seed: number): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.045));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    const notes: ReadonlyArray<[number, number]> = [
+      [0.0, 523.25], // C5
+      [0.055, 659.25], // E5
+      [0.11, 783.99], // G5
+      [0.165, 1046.5], // C6
+    ];
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
+      const pOff = ((seed & 0xff) / 255) * 0.2 + ch * 0.5;
+      const phases = new Float64Array(4);
+      for (let k = 0; k < 4; k++) phases[k] = pOff;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        let sum = 0;
+        for (let k = 0; k < notes.length; k++) {
+          const [onset, freq] = notes[k];
+          if (t >= onset) {
+            const lt = t - onset;
+            phases[k] += twoPi * (freq + stereoSign * (1.2 + k * 0.4)) * invSr;
+            const env = Math.min(1, lt / 0.005) * Math.exp(-lt / 0.13);
+            sum += (fastSin(phases[k]) * 0.74 + fastSin(phases[k] * 2.0) * 0.20) * env * 0.42;
+          }
+        }
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh(sum * 1.15) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.88, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Heavy Ordnance Bay Clamp Release & Gravitic Bomb Drop.
+   */
+  private bakeBombDropBuffer(ctx: AudioContext, durationSec: number, seed: number): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 1 / 2147483648;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.04));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      let s = ((seed ^ (ch === 0 ? 0x12345678 : 0x87654321)) >>> 0) || 1;
+      let brown = 0;
+      let prevWhite = 0;
+      let hp = 0;
+      let pSub = ch * 0.2;
+      let pArm = ch * 0.4;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+        brown = 0.986 * brown + white * 0.145;
+        hp = 0.78 * (hp + white - prevWhite);
+        prevWhite = white;
+
+        const att = Math.min(1, t / 0.003);
+        pSub += twoPi * (68 + 115 * Math.exp(-t / 0.032)) * invSr;
+        const thump =
+          fastTanh((fastSin(pSub) * 0.74 + fastSin(pSub * 2.0) * 0.40 + brown * 2.8) * 2.4) *
+          att *
+          Math.exp(-t / 0.095);
+
+        pArm += twoPi * (140 + 320 * Math.exp(-t / 0.085)) * invSr;
+        const arm =
+          fastTanh((fastSin(pArm) * 0.62 + fastSin(pArm * 1.5) * 0.34) * 1.5) *
+          att *
+          Math.exp(-t / 0.12) *
+          0.44;
+        const vent = hp * Math.exp(-t / 0.065) * 0.36;
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((thump * 0.95 + arm + vent) * 1.25) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.92, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: High-Voltage Electromagnetic EMP Pulse & Cascading Tesla Arcs.
+   */
+  private bakeEmpBlastBuffer(ctx: AudioContext, durationSec: number, seed: number): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 1 / 2147483648;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.06));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
+      let s = ((seed ^ (ch === 0 ? 0x456789ab : 0xba987654)) >>> 0) || 1;
+      let brown = 0;
+      let prevWhite = 0;
+      let hp = 0;
+      let arcState = 0;
+      let arcLp = 0;
+      let pPulse = ch * 0.25;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+        const uRand = (s >>> 0) * (0.5 * inv2p31);
+        brown = 0.988 * brown + white * 0.14;
+        hp = 0.80 * (hp + white - prevWhite);
+        prevWhite = white;
+
+        const att = Math.min(1, t / 0.003);
+        const fPulse = (52 + 640 * Math.exp(-t / 0.042)) * (1 + stereoSign * 0.008);
+        pPulse += twoPi * fPulse * invSr;
+        const empWave =
+          fastTanh((fastSin(pPulse) * 0.72 + fastSin(pPulse * 2.0) * 0.42 + brown * 3.0) * 2.6) *
+          att *
+          Math.exp(-t / 0.16);
+
+        const arcEnv = Math.exp(-t / 0.19);
+        if (uRand > 1 - 0.022 * arcEnv) {
+          arcState += (white > 0 ? 1 : -1) * (0.8 + uRand * 0.6);
+        }
+        arcState *= 0.82;
+        arcLp += 0.30 * (arcState - arcLp);
+        const arcs = ((arcState - arcLp * 0.62) + hp * 0.55 * arcEnv) * arcEnv * 0.86;
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((empWave * 0.98 + arcs) * 1.28) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.94, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Sticky Limpet Magnetic Hull Clamp + Arming Sequence.
+   */
+  private bakeLimpetStickBuffer(ctx: AudioContext, durationSec: number, seed: number): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 1 / 2147483648;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.03));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      let s = ((seed ^ (ch === 0 ? 0x11223344 : 0x44332211)) >>> 0) || 1;
+      let prevWhite = 0;
+      let hp = 0;
+      let pClamp = ch * 0.2;
+      let pBeep = ch * 0.3;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+        hp = 0.78 * (hp + white - prevWhite);
+        prevWhite = white;
+
+        // Heavy magnetic steel hull clamp thud (0..85ms)
+        pClamp += twoPi * (115 + 210 * Math.exp(-t / 0.012)) * invSr;
+        const clamp =
+          t < 0.095
+            ? fastTanh((fastSin(pClamp) * 0.72 + hp * 0.85) * 2.3) *
+              Math.min(1, t / 0.0015) *
+              Math.exp(-t / 0.025)
+            : 0;
+
+        // Two crisp arming pulses at 110ms & 230ms
+        let arm = 0;
+        const pulses: ReadonlyArray<[number, number]> = [
+          [0.11, 740],
+          [0.23, 988],
+        ];
+        for (const [onset, freq] of pulses) {
+          const lt = t - onset;
+          if (lt >= 0 && lt < 0.08) {
+            pBeep += twoPi * freq * invSr;
+            arm += fastSin(pBeep) * Math.min(1, lt / 0.003) * Math.exp(-lt / 0.026) * 0.56;
+          }
+        }
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((clamp * 0.92 + arm) * 1.2) * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.90, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Sticky Limpet Precision Countdown Pulse.
+   */
+  private bakeLimpetTickBuffer(ctx: AudioContext, durationSec: number, seed: number): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.012));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const pOff = ((seed & 0xff) / 255) * 0.2 + ch * 0.3;
+      let p = pOff;
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        p += twoPi * 880 * invSr;
+        const env = Math.min(1, t / 0.002) * Math.exp(-t / 0.018);
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = fastTanh((fastSin(p) * 0.72 + fastSin(p * 1.5) * 0.28) * 1.25) * env * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.86, false);
+    return buffer;
+  }
+
+  /**
+   * 48kHz Stereo Physical PCM: Cinematic Slow-Motion Time-Dilation Drop & Re-Sync Snap.
+   */
+  private bakeGridTimeBuffer(
+    ctx: AudioContext,
+    durationSec: number,
+    enter: boolean,
+    seed: number,
+  ): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const frameCount = Math.floor(sr * durationSec);
+    const buffer = ctx.createBuffer(2, frameCount, sr);
+    const invSr = 1 / sr;
+    const twoPi = Math.PI * 2;
+    const inv2p31 = 1 / 2147483648;
+    const fadeOutSamples = Math.max(1, Math.floor(sr * 0.04));
+    const fadeOutStart = frameCount - fadeOutSamples;
+    const invFadeOut = 1 / fadeOutSamples;
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      const stereoSign = ch === 0 ? -1 : 1;
+      let s = ((seed ^ (ch === 0 ? 0x24681357 : 0x75318642)) >>> 0) || 1;
+      let brown = 0;
+      let pSub = ch * 0.2;
+      let pPad = ch * 0.6;
+
+      for (let i = 0; i < frameCount; i++) {
+        const t = i * invSr;
+        const u = t / durationSec;
+        s ^= s << 13;
+        s ^= s >>> 17;
+        s ^= s << 5;
+        const white = (s | 0) * inv2p31;
+        brown = 0.988 * brown + white * 0.14;
+
+        let sample = 0;
+        if (enter) {
+          const fSub = 46 + 115 * Math.exp(-t / 0.16);
+          pSub += twoPi * fSub * invSr;
+          pPad += twoPi * (fSub * 2.0 + stereoSign * 2.5) * invSr;
+          const env = Math.min(1, t / 0.025) * Math.exp(-Math.max(0, t - 0.12) / 0.28);
+          sample =
+            fastTanh((fastSin(pSub) * 0.72 + fastSin(pPad) * 0.44 + brown * 2.2) * 2.2) * env;
+        } else {
+          const fSnap = 160 + 680 * u * u;
+          pSub += twoPi * fSnap * invSr;
+          pPad += twoPi * (fSnap * 1.498 + stereoSign * 2.0) * invSr;
+          const env = Math.min(1, t / 0.02) * Math.exp(-Math.max(0, t - 0.09) / 0.09);
+          sample = fastTanh((fastSin(pSub) * 0.68 + fastSin(pPad) * 0.42) * 1.4) * env;
+        }
+
+        const fadeOut = i > fadeOutStart ? (frameCount - i) * invFadeOut : 1;
+        data[i] = sample * fadeOut;
+      }
+    }
+
+    this.finalizeStereoBuffer(buffer, 0.90, false);
     return buffer;
   }
 

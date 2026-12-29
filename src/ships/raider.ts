@@ -16,6 +16,7 @@ export interface RaiderRig {
   ): void;
   getMuzzleWorldPosition(): THREE.Vector3;
   triggerShieldHit(worldImpactDir?: THREE.Vector3, kind?: ShieldHitKind): void;
+  triggerHullHit(): void;
   triggerMuzzleFlash(): void;
 }
 
@@ -1489,6 +1490,8 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
     roughness: 0.72,
     metalnessMap: assets.maps.metalnessMap,
     metalness: 0.86,
+    emissive: new THREE.Color(0xff7a28),
+    emissiveIntensity: 0,
     envMap,
     envMapIntensity: 1.05,
   });
@@ -1730,6 +1733,12 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
     shieldMesh.visible = true;
   };
 
+  let hullHitFlash = 0;
+  const triggerHullHit = (): void => {
+    hullHitFlash = 1.0;
+    armorMat.emissiveIntensity = 1.55;
+  };
+
   const triggerMuzzleFlash = (): void => {
     const texCount = assets.muzzleFlashTextures.length;
     let texIdx = Math.floor(Math.random() * texCount);
@@ -1779,6 +1788,15 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
     const targetDamage = 1.0 - clampedHull;
     damageUniforms.uDamage.value += (targetDamage - damageUniforms.uDamage.value) * (1 - Math.exp(-12.0 * safeDt));
     damageUniforms.uTime.value = time;
+
+    // 0b. Crisp molten armor impact flash when unshielded hull is struck by player lasers
+    if (hullHitFlash > 0.004) {
+      hullHitFlash = Math.max(0, hullHitFlash - safeDt * 8.5);
+      armorMat.emissiveIntensity = hullHitFlash * 1.55;
+    } else if (armorMat.emissiveIntensity !== 0) {
+      hullHitFlash = 0;
+      armorMat.emissiveIntensity = 0;
+    }
 
     const targetThrottle = THREE.MathUtils.clamp(throttle, 0, 1.6);
     smoothedThrottle += (targetThrottle - smoothedThrottle) * Math.min(1, safeDt * 12.0);
@@ -1884,6 +1902,7 @@ export function createRaider(envMap: THREE.Texture): RaiderRig {
     update,
     getMuzzleWorldPosition,
     triggerShieldHit,
+    triggerHullHit,
     triggerMuzzleFlash,
   };
 }

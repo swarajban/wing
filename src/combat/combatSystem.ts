@@ -1955,6 +1955,8 @@ export class CombatSystem {
     player.hitstopTimer = 0;
     player.hitConfirmTimer = 0;
     player.killConfirmTimer = 0;
+    player.lastHitKind = 'hull';
+    player.lastHitEnemyId = null;
     player.threatIncoming = false;
     player.enemyLockProgress = 0;
     player.incomingMissileDist = -1;
@@ -2113,7 +2115,7 @@ export class CombatSystem {
     player.shieldFlash = Math.max(0, player.shieldFlash - realStep * 2.8);
     player.repairFlash = Math.max(0, player.repairFlash - realStep * 2.1);
     player.perfectDeflectTimer = Math.max(0, player.perfectDeflectTimer - realStep * 1.4);
-    player.hitConfirmTimer = Math.max(0, player.hitConfirmTimer - realStep * 4.5);
+    player.hitConfirmTimer = Math.max(0, player.hitConfirmTimer - realStep * 3.5);
     player.killConfirmTimer = Math.max(0, player.killConfirmTimer - realStep * 2.2);
     player.ventFeedbackTimer = Math.max(0, player.ventFeedbackTimer - realStep);
     if (player.ventFeedbackTimer <= 0) {
@@ -3094,7 +3096,7 @@ export class CombatSystem {
           if (this.lockBeepTimer <= 0) {
             this.audio.playLockBeep(false, player.lockProgress);
             this.onHaptic?.('lockTick');
-            this.lockBeepTimer = 0.19 - player.lockProgress * 0.115;
+            this.lockBeepTimer = 0.26 - player.lockProgress * 0.11;
           }
         }
       } else {
@@ -3104,7 +3106,7 @@ export class CombatSystem {
           this.audio.playLockBeep(false, player.lockProgress);
           this.onHaptic?.('lockTick');
         }
-        this.lockBeepTimer = 0.19 - player.lockProgress * 0.115;
+        this.lockBeepTimer = 0.26 - player.lockProgress * 0.11;
       }
     } else {
       player.lockProgress = Math.max(0, player.lockProgress - dt * 2.4);
@@ -6799,6 +6801,7 @@ export class CombatSystem {
         this.audio.playEnemyShieldHit(enemy.shield / Math.max(1, enemy.maxShield));
       }
     } else {
+      enemy.rig.triggerHullHit();
       this.vfx.spawnLaserImpact(
         impactPos,
         hitKind === 'emp' ? 0x7a5cff : 0xffa638,
@@ -6906,15 +6909,20 @@ export class CombatSystem {
 
       if (fromPlayer) {
         player.hitConfirmTimer = 1.0;
-        this.audio.playHitConfirm(true);
+        player.lastHitKind = 'kill';
+        player.lastHitEnemyId = enemy.id;
+        this.audio.playHitConfirm(true, 'hull');
         this.onHaptic?.('hit');
       }
     } else if (fromPlayer) {
+      const hitShieldOnly = prevShield > 0 && remaining <= 0;
       player.hitConfirmTimer = 1.0;
+      player.lastHitKind = hitShieldOnly ? 'shield' : 'hull';
+      player.lastHitEnemyId = enemy.id;
       if (!player.gridTimeActive) {
         player.mindSync = Math.min(100, player.mindSync + 2.5);
       }
-      this.audio.playHitConfirm(false);
+      this.audio.playHitConfirm(false, hitShieldOnly ? 'shield' : 'hull');
       if (!shieldJustBroke) {
         this.onHaptic?.('hit');
       }

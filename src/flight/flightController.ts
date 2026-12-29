@@ -135,6 +135,8 @@ export function createInitialPlayerState(): PlayerState {
     hitstopTimer: 0,
     hitConfirmTimer: 0,
     killConfirmTimer: 0,
+    lastHitKind: 'hull',
+    lastHitEnemyId: null,
     threatIncoming: false,
     enemyLockProgress: 0,
     incomingMissileDist: -1,
