@@ -4,6 +4,8 @@ export interface OrbitalArena {
   group: THREE.Group;
   sunDirection: THREE.Vector3;
   sunLight: THREE.DirectionalLight;
+  getObstaclePushout(pos: THREE.Vector3, margin: number, outPush: THREE.Vector3): boolean;
+  getLastHitKind(): 'none' | 'planet' | 'asteroid';
   update(
     dt: number,
     playerPos: THREE.Vector3,
@@ -1984,10 +1986,78 @@ export function createOrbitalArena(scene: THREE.Scene): OrbitalArena {
     speedDust.colAttr.needsUpdate = true;
   };
 
+  let lastHitKind: 'none' | 'planet' | 'asteroid' = 'none';
+  const PLANET_ATMOS_SHELL_RADIUS = PLANET_RADIUS + 96; // Outer glowing atmospheric boundary — impossible to clip inside!
+
+  const getObstaclePushout = (
+    pos: THREE.Vector3,
+    margin: number,
+    outPush: THREE.Vector3,
+  ): boolean => {
+    outPush.set(0, 0, 0);
+    let hit = false;
+    lastHitKind = 'none';
+
+    // 1. Solid Planet Upper Atmosphere Floor (curved radial deflection so you skim the glowing atmosphere, never fly inside!)
+    const pdx = pos.x - PLANET_CENTER.x;
+    const pdy = pos.y - PLANET_CENTER.y;
+    const pdz = pos.z - PLANET_CENTER.z;
+    const pMinR = PLANET_ATMOS_SHELL_RADIUS + margin;
+    const pDistSq = pdx * pdx + pdy * pdy + pdz * pdz;
+    if (pDistSq < pMinR * pMinR) {
+      const pDist = Math.sqrt(Math.max(pDistSq, 1e-6));
+      const pen = pMinR - pDist;
+      const inv = 1 / pDist;
+      outPush.x += pdx * inv * pen;
+      outPush.y += pdy * inv * pen;
+      outPush.z += pdz * inv * pen;
+      hit = true;
+      lastHitKind = 'planet';
+    }
+
+    // 2. Solid Collision against all 55 Orbital Asteroids (exact per-instance world bounds!)
+    for (let b = 0; b < asteroidBatches.length; b++) {
+      const { count, positions, scales } = asteroidBatches[b];
+      for (let i = 0; i < count; i++) {
+        const idx = i * 3;
+        const ax = positions[idx];
+        const ay = positions[idx + 1];
+        const az = positions[idx + 2];
+        const sx = scales[idx];
+        const sy = scales[idx + 1];
+        const sz = scales[idx + 2];
+        // Tight rock bounding radius (~0.92 of max half-axis matches displaced cratered mesh cleanly)
+        const rockRadius = Math.max(sx, sy, sz) * 0.92;
+        const minDist = rockRadius + margin;
+
+        const dx = pos.x - ax;
+        const dy = pos.y - ay;
+        const dz = pos.z - az;
+        const distSq = dx * dx + dy * dy + dz * dz;
+        if (distSq < minDist * minDist) {
+          const dist = Math.sqrt(Math.max(distSq, 1e-6));
+          const pen = minDist - dist;
+          const inv = 1 / dist;
+          outPush.x += dx * inv * pen;
+          outPush.y += dy * inv * pen;
+          outPush.z += dz * inv * pen;
+          hit = true;
+          lastHitKind = 'asteroid';
+        }
+      }
+    }
+
+    return hit;
+  };
+
+  const getLastHitKind = (): 'none' | 'planet' | 'asteroid' => lastHitKind;
+
   return {
     group,
     sunDirection,
     sunLight,
+    getObstaclePushout,
+    getLastHitKind,
     update,
   };
 }

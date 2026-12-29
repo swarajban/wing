@@ -749,6 +749,8 @@ function bootstrap(): void {
   let lastTime = performance.now();
   let elapsed = 0;
   let wasBoosting = false;
+  let lastAsteroidHitAt = -10;
+  let lastAtmosHitAt = -10;
   let smoothAberration = 0.00055;
   let smoothVignette = 0.16;
   let smoothGoldPulse = 0;
@@ -857,7 +859,9 @@ function bootstrap(): void {
         }
 
         const terrainPushout =
-          tuning.arena === 'planetary' ? planetaryArena.getCanyonPushout : undefined;
+          tuning.arena === 'planetary'
+            ? planetaryArena.getCanyonPushout
+            : orbitalArena.getObstaclePushout;
 
         const flightResult = flightController.update(
           worldDt,
@@ -869,6 +873,45 @@ function bootstrap(): void {
           terrainPushout
         );
         mission.outOfBoundsWarning = flightResult.outOfBounds;
+
+        if (flightResult.terrainHit && tuning.arena === 'orbital') {
+          const hitKind = orbitalArena.getLastHitKind();
+          if (hitKind === 'asteroid' && elapsed - lastAsteroidHitAt > 0.6) {
+            lastAsteroidHitAt = elapsed;
+            // Solid asteroid bounce: sparks, shake, metallic crunch, and shield/hull scrape!
+            vfx.spawnImpactSparks(player.position, 0xff9a44, 20);
+            audio.playExplosion(0.75);
+            cameraRig.addShake(0.55);
+            haptics.pulse('playerHit');
+            const impactDmg = 24;
+            player.shieldRegenDelay = 3.8;
+            player.shieldRecharging = false;
+            if (player.shield > 0) {
+              const absorbed = Math.min(player.shield, impactDmg);
+              player.shield -= absorbed;
+              player.shieldFlash = 1.0;
+              const rem = impactDmg - absorbed;
+              if (rem > 0) {
+                player.hull = Math.max(1, player.hull - rem);
+                player.damageFlash = 0.85;
+              }
+            } else {
+              player.hull = Math.max(1, player.hull - impactDmg);
+              player.damageFlash = 0.9;
+            }
+            player.calloutText = 'ASTEROID IMPACT!';
+            player.calloutColor = 'crimson';
+            player.calloutTimer = 0.85;
+          } else if (hitKind === 'planet' && elapsed - lastAtmosHitAt > 0.85) {
+            lastAtmosHitAt = elapsed;
+            // Grazing upper planetary atmosphere: glowing orange re-entry sparks + pull-up cue!
+            vfx.spawnImpactSparks(player.position, 0xffaa44, 14);
+            cameraRig.addShake(0.24);
+            player.calloutText = 'ATMOS ENTRY · PULL UP';
+            player.calloutColor = 'amber';
+            player.calloutTimer = 0.9;
+          }
+        }
 
         if (flightResult.maneuverStarted === 'loop') {
           audio.playManeuverWhoosh('loop');

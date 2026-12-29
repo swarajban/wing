@@ -3191,6 +3191,160 @@ export class TacticalHUD {
     }
 
     // =========================================================================
+    // GEARS-STYLE ACTIVE-DODGE BÉZIER TIMING SLIDER (sleek micro-bar under reticle)
+    // Shows wide cyan GOOD zone (0.42..0.84) + narrow white-gold PERFECT notch (0.58..0.70)
+    // and freezes the slider needle right where you tapped DODGE!
+    // =========================================================================
+    const showFrozenDodge =
+      player.parryFeedback !== 'none' && player.parryFeedbackTimer > 0.01;
+    const showLiveDodge =
+      !showFrozenDodge &&
+      (player.incomingMissileZone === 'approach' ||
+        player.incomingMissileZone === 'good' ||
+        player.incomingMissileZone === 'perfect');
+
+    if (showFrozenDodge || showLiveDodge) {
+      const barW = 158;
+      const barH = 10;
+      const barX = -barW * 0.5;
+      const barY = 54;
+
+      const goodMin = 0.42;
+      const goodMax = 0.84;
+      const perfMin = 0.58;
+      const perfMax = 0.70;
+
+      const needlePos = clamp(
+        showFrozenDodge ? player.parryFeedbackPos : player.incomingMissileProgress,
+        0,
+        1,
+      );
+      const fadeAlpha = showFrozenDodge
+        ? clamp(player.parryFeedbackTimer / 0.16, 0, 1)
+        : 1;
+
+      ctx.save();
+      ctx.globalAlpha = fadeAlpha;
+
+      // 1. Dark smoked glass track backdrop
+      ctx.fillStyle = 'rgba(4, 10, 18, 0.86)';
+      ctx.strokeStyle =
+        showFrozenDodge && player.parryFeedback === 'perfect'
+          ? COLOR_GOLD
+          : showFrozenDodge && player.parryFeedback === 'good'
+            ? COLOR_CYAN_HYPER
+            : showFrozenDodge && player.parryFeedback === 'early'
+              ? COLOR_CRIMSON
+              : 'rgba(218, 238, 255, 0.42)';
+      ctx.lineWidth = showFrozenDodge ? 1.8 : 1.15;
+      ctx.beginPath();
+      ctx.roundRect(barX, barY, barW, barH, 3);
+      ctx.fill();
+      ctx.stroke();
+
+      // 2. Wide GOOD zone (42%..84%, crisp translucent cyan-ice band)
+      const gx = barX + goodMin * barW;
+      const gw = (goodMax - goodMin) * barW;
+      ctx.fillStyle =
+        showFrozenDodge && player.parryFeedback === 'good'
+          ? 'rgba(56, 232, 255, 0.62)'
+          : player.incomingMissileZone === 'good'
+            ? 'rgba(56, 232, 255, 0.42)'
+            : 'rgba(56, 232, 255, 0.28)';
+      ctx.fillRect(gx, barY + 1, gw, barH - 2);
+
+      // Subtle hairline edges bounding the GOOD zone
+      ctx.strokeStyle = 'rgba(130, 240, 255, 0.65)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(gx, barY);
+      ctx.lineTo(gx, barY + barH);
+      ctx.moveTo(gx + gw, barY);
+      ctx.lineTo(gx + gw, barY + barH);
+      ctx.stroke();
+
+      // 3. Tiny narrow PERFECT notch (58%..70%, blazing white-gold sweet spot!)
+      const px = barX + perfMin * barW;
+      const pw = (perfMax - perfMin) * barW;
+      const isInPerfect =
+        (showLiveDodge && player.incomingMissileZone === 'perfect') ||
+        (showFrozenDodge && player.parryFeedback === 'perfect');
+      ctx.fillStyle = isInPerfect ? '#fffaf0' : 'rgba(255, 224, 110, 0.92)';
+      ctx.shadowColor = isInPerfect ? '#ffffff' : COLOR_GOLD;
+      ctx.shadowBlur = isInPerfect ? 14 : 6;
+      ctx.fillRect(px, barY + 0.5, pw, barH - 1);
+
+      // Crisp alignment tick brackets above/below the narrow PERFECT notch
+      ctx.strokeStyle = isInPerfect ? '#ffffff' : COLOR_GOLD;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(px, barY - 3);
+      ctx.lineTo(px, barY + 1);
+      ctx.moveTo(px + pw, barY - 3);
+      ctx.lineTo(px + pw, barY + 1);
+      ctx.moveTo(px, barY + barH - 1);
+      ctx.lineTo(px, barY + barH + 3);
+      ctx.moveTo(px + pw, barY + barH - 1);
+      ctx.lineTo(px + pw, barY + barH + 3);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+
+      // 4. Moving (or frozen) vertical Gears-style slider needle
+      const nx = barX + needlePos * barW;
+      const needleColor =
+        showFrozenDodge && player.parryFeedback === 'perfect'
+          ? '#ffffff'
+          : showFrozenDodge && player.parryFeedback === 'good'
+            ? COLOR_CYAN_HYPER
+            : showFrozenDodge && player.parryFeedback === 'early'
+              ? COLOR_CRIMSON
+              : isInPerfect
+                ? '#ffffff'
+                : '#f4fbff';
+
+      // Dark halo behind needle so it stays razor-sharp over bright sky/clouds
+      ctx.fillStyle = 'rgba(4, 8, 16, 0.88)';
+      ctx.fillRect(nx - 2.6, barY - 4.5, 5.2, barH + 9);
+
+      ctx.fillStyle = needleColor;
+      ctx.shadowColor =
+        showFrozenDodge && player.parryFeedback === 'early'
+          ? COLOR_CRIMSON
+          : isInPerfect
+            ? COLOR_GOLD
+            : COLOR_CYAN_HYPER;
+      ctx.shadowBlur = isInPerfect ? 14 : 8;
+      ctx.fillRect(nx - 1.5, barY - 3.5, 3.0, barH + 7);
+      ctx.shadowBlur = 0;
+
+      // Micro-label right underneath the slider ("DODGE" while live, or exact result stamp when frozen!)
+      ctx.font = '800 8.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      let subLabel = 'DODGE';
+      let subColor = 'rgba(218, 238, 255, 0.85)';
+      if (showFrozenDodge) {
+        if (player.parryFeedback === 'perfect') {
+          subLabel = 'PERFECT!';
+          subColor = COLOR_GOLD;
+        } else if (player.parryFeedback === 'good') {
+          subLabel = 'GOOD';
+          subColor = COLOR_CYAN_HYPER;
+        } else {
+          subLabel = 'EARLY';
+          subColor = COLOR_CRIMSON;
+        }
+      } else if (isInPerfect) {
+        subLabel = 'NOW!';
+        subColor = COLOR_GOLD;
+      }
+      ctx.fillStyle = subColor;
+      ctx.fillText(subLabel, 0, barY + barH + 5);
+
+      ctx.restore();
+    }
+
+    // =========================================================================
     // ABOVE-RETICLE PROMPTS: ROLL TO DEFLECT + ARCADE-AEROSPACE CALLOUT BANNER
     // =========================================================================
     let topCursorY = -36;
@@ -3212,7 +3366,7 @@ export class TacticalHUD {
     } else if (player.activeManeuver !== 'none') {
       const label =
         player.activeManeuver === 'loop'
-          ? 'IMMELMANN LOOP'
+          ? 'IMMELMANN 180°'
           : player.activeManeuver === 'roll_left'
             ? 'DODGE L'
             : 'DODGE R';
@@ -3523,7 +3677,8 @@ export class TacticalHUD {
               </button>
 
               <button type="button" class="touch-btn touch-btn-maneuver touch-btn-loop" data-touch="loop">
-                <span class="touch-btn-label">LOOP</span>
+                <span class="touch-speed-chev" aria-hidden="true">↻</span>
+                <span class="touch-btn-label">180°</span>
               </button>
 
               <button type="button" class="touch-btn touch-btn-maneuver touch-btn-roll" data-touch="roll">

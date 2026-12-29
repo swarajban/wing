@@ -14,8 +14,8 @@ const INITIAL_CRUISE_SPEED = 66;
 const STICK_DEADZONE = 0.08;
 const STICK_CURVE_EXPONENT = 1.35;
 
-const LOOP_DURATION = 1.45;
-const LOOP_BOOST_COST = 22;
+const LOOP_DURATION = 1.18;
+const LOOP_BOOST_COST = 18;
 const ROLL_DURATION = 0.56;
 const ROLL_STRAFE_SPEED = 44;
 
@@ -57,17 +57,7 @@ function shapeStickAxis(raw: number): number {
 }
 
 /**
- * Exact raised-cosine cumulative angle for a 360° vertical loop.
- * Integral of 2*PI*(1 - cos(2*PI*u)) over [0, u] = 2*PI*u - sin(2*PI*u).
- * Guarantees zero jerk at start/end and an exact 2*PI rotation at u = 1.
- */
-function loopAngleAt(u: number): number {
-  const t = clamp(u, 0, 1);
-  return Math.PI * 2 * t - Math.sin(Math.PI * 2 * t);
-}
-
-/**
- * Smoothstep easing for crisp 0.56s axial barrel rolls.
+ * Smoothstep easing for crisp axial barrel rolls and Immelmann 180° reversals.
  */
 function smoothstep(u: number): number {
   const t = clamp(u, 0, 1);
@@ -258,7 +248,12 @@ export class FlightController {
     tuning: FlightTuning,
     arenaCenter: THREE.Vector3,
     terrainPushout?: (pos: THREE.Vector3, margin: number, outPush: THREE.Vector3) => boolean,
-  ): { outOfBounds: boolean; maneuverStarted: ManeuverType | null; driftStarted: boolean } {
+  ): {
+    outOfBounds: boolean;
+    maneuverStarted: ManeuverType | null;
+    driftStarted: boolean;
+    terrainHit: boolean;
+  } {
     const safeDt = clamp(dt, 0.0001, 0.05);
     const safeRealDt = clamp(realDt, 0.0001, 0.05);
     // During Grid-Time, player turning uses a blend of world dt & realDt for razor-sharp slow-mo aiming
@@ -472,19 +467,30 @@ export class FlightController {
     let targetGForce = 1.0;
 
     if (state.activeManeuver === 'loop') {
-      // Exact 360° high-G vertical backflip loop
+      // True Fighter-Jet Immelmann 180° Reversal:
+      // 1) Crisp 180° half-loop straight up until inverted facing opposite direction (0.00 -> 0.64)
+      // 2) Overlapping 180° axial roll back to level upright flight (0.50 -> 1.00)
       const prevU = clamp(this.maneuverElapsed / LOOP_DURATION, 0, 1);
       this.maneuverElapsed += safeDt;
       const nextU = clamp(this.maneuverElapsed / LOOP_DURATION, 0, 1);
       state.maneuverProgress = nextU;
 
-      const dPitch = loopAngleAt(nextU) - loopAngleAt(prevU);
+      const prevPitchU = clamp(prevU / 0.64, 0, 1);
+      const nextPitchU = clamp(nextU / 0.64, 0, 1);
+      const dPitch = (smoothstep(nextPitchU) - smoothstep(prevPitchU)) * Math.PI;
       pitchRate = dPitch / safeDt;
-      // Subtle pilot yaw trim stays responsive without derailing the loop
-      yawRate = -this.smoothedStickX * tuning.yawSensitivity * 0.25;
 
-      // Apply exact quaternion rotation around local X (+ tiny yaw)
-      this.omega.set(dPitch, yawRate * turnDt, 0);
+      const prevRollU = clamp((prevU - 0.50) / 0.50, 0, 1);
+      const nextRollU = clamp((nextU - 0.50) / 0.50, 0, 1);
+      const rollSign = this.rollDir >= 0 ? -1 : 1;
+      const dRoll = (smoothstep(nextRollU) - smoothstep(prevRollU)) * Math.PI * rollSign;
+      rollRate = dRoll / safeDt;
+
+      // Subtle pilot yaw trim stays responsive without derailing the reversal
+      yawRate = -this.smoothedStickX * tuning.yawSensitivity * 0.22;
+
+      // Apply exact SO(3) quaternion pitch + roll-out rotation
+      this.omega.set(dPitch, yawRate * turnDt, dRoll);
       const angle = this.omega.length();
       if (angle > 1e-6) {
         this.omegaAxis.copy(this.omega).divideScalar(angle);
@@ -492,17 +498,17 @@ export class FlightController {
         state.quaternion.multiply(this.deltaQuat).normalize();
       }
 
-      // Relax visual wings level during the loop
-      state.bankAngle += (0 - state.bankAngle) * (1 - Math.exp(-8 * turnDt));
+      // Relax visual wings level cleanly into the roll-out
+      state.bankAngle += (0 - state.bankAngle) * (1 - Math.exp(-9 * turnDt));
 
-      // Peak G-force up to 8.5G at the inverted apex
-      const apexBell = Math.pow(Math.sin(Math.PI * nextU), 1.15);
-      targetGForce = 1.0 + 7.5 * apexBell;
+      // Peak G-force up to 8.2G through the vertical pull-up
+      const apexBell = Math.pow(Math.sin(Math.PI * nextPitchU), 1.15);
+      targetGForce = 1.0 + 7.2 * apexBell;
 
       if (nextU >= 1) {
         state.activeManeuver = 'none';
         state.maneuverProgress = 0;
-        this.maneuverCooldown = state.boostEnergy < 10 ? 0.75 : 0.35;
+        this.maneuverCooldown = state.boostEnergy < 10 ? 0.65 : 0.30;
       }
     } else {
       // Standard pure-quaternion free-flight (active also during barrel rolls & drift-flips)
@@ -723,40 +729,42 @@ export class FlightController {
       }
     }
 
-    // Terrain spire avoidance (canyon walls & coastal monoliths)
+    // Terrain / orbital obstacle avoidance (canyon walls, asteroids, and planet atmosphere boundary)
+    let terrainHit = false;
     if (terrainPushout) {
       this.terrainPush.set(0, 0, 0);
       if (terrainPushout(state.position, TERRAIN_PUSHOUT_MARGIN, this.terrainPush)) {
+        terrainHit = true;
         state.position.add(this.terrainPush);
         const pushLen = this.terrainPush.length();
         if (pushLen > 1e-5) {
           this.pushNormal.copy(this.terrainPush).divideScalar(pushLen);
 
-          // Softly deflect velocity tangent to the cliff
+          // Softly deflect velocity tangent to the cliff / rock / atmosphere boundary
           const velIntoCliff = state.velocity.dot(this.pushNormal);
           if (velIntoCliff < 0) {
-            state.velocity.addScaledVector(this.pushNormal, -velIntoCliff * 1.12);
+            state.velocity.addScaledVector(this.pushNormal, -velIntoCliff * 1.15);
           }
           if (isDrifting) {
             const driftIntoCliff = this.driftVelocity.dot(this.pushNormal);
             if (driftIntoCliff < 0) {
-              this.driftVelocity.addScaledVector(this.pushNormal, -driftIntoCliff * 1.12);
+              this.driftVelocity.addScaledVector(this.pushNormal, -driftIntoCliff * 1.15);
             }
           }
 
-          // Gently steer ship nose tangent to cliff so scraping canyon walls feels silky
+          // Gently steer ship nose tangent to obstacle so grazing feels tactile & controlled
           const noseIntoCliff = this.forward.dot(this.pushNormal);
           if (noseIntoCliff < -0.05 && state.activeManeuver !== 'loop') {
             this.desiredForward
               .copy(this.forward)
-              .addScaledVector(this.pushNormal, -noseIntoCliff + 0.12);
+              .addScaledVector(this.pushNormal, -noseIntoCliff + 0.14);
             if (this.desiredForward.lengthSq() > 1e-5) {
               this.desiredForward.normalize();
               this.cushionQuat.setFromUnitVectors(this.forward, this.desiredForward);
               this.cushionQuat.slerpQuaternions(
                 this.identityQuat,
                 this.cushionQuat,
-                clamp(8.0 * safeDt, 0, 0.35),
+                clamp(8.5 * safeDt, 0, 0.38),
               );
               state.quaternion.premultiply(this.cushionQuat).normalize();
             }
@@ -786,6 +794,6 @@ export class FlightController {
     state.gForce += (clampedG - state.gForce) * (1 - Math.exp(-8.5 * safeDt));
     this.prevSpeed = state.speed;
 
-    return { outOfBounds, maneuverStarted, driftStarted };
+    return { outOfBounds, maneuverStarted, driftStarted, terrainHit };
   }
 }
