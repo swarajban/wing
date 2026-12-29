@@ -3158,7 +3158,7 @@ export class CombatSystem {
           if (this.lockBeepTimer <= 0) {
             this.audio.playLockBeep(false, player.lockProgress);
             this.onHaptic?.('lockTick');
-            this.lockBeepTimer = 0.22 - player.lockProgress * 0.13;
+            this.lockBeepTimer = 0.19 - player.lockProgress * 0.115;
           }
         }
       } else {
@@ -3168,7 +3168,7 @@ export class CombatSystem {
           this.audio.playLockBeep(false, player.lockProgress);
           this.onHaptic?.('lockTick');
         }
-        this.lockBeepTimer = 0.22 - player.lockProgress * 0.13;
+        this.lockBeepTimer = 0.19 - player.lockProgress * 0.115;
       }
     } else {
       player.lockProgress = Math.max(0, player.lockProgress - dt * 2.4);
